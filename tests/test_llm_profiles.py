@@ -1124,18 +1124,20 @@ def test_gui_static_assets_ship_markdown_renderer(gui_server):
     assert "isTableSep" in js
 
 
-def test_gui_profile_cards_show_use_this_model_until_active(gui_server):
-    """Non-active profile cards expose a 'Use this model' button left of Test
-    that activates the profile and pins it as preferred; once active the
-    button disappears."""
+def test_gui_profile_cards_show_use_this_model_until_selected(gui_server):
+    """Profile cards expose a 'Use this model' button left of Test unless the
+    profile is both active and preferred (the model actually in use). Selecting
+    another model in the top-bar selector must bring the button back."""
     base, tmp_path, stub = gui_server
     code, html = _req(base, "GET", "/static/app.js")
     assert code == 200
     js = html if isinstance(html, str) else html.decode()
     assert '★ Use this model' in js
     assert 'data-profile-activate="${esc(p.id)}"' in js
-    # Button must be hidden for the active profile (vanishes after activation).
-    assert "p.active ? '' : `<button class=\"btn btn-sm\" data-profile-activate" in js
+    # Button hidden only when active AND pinned preferred (not merely active).
+    assert "const usingThis = !!(p.active && prov && prov.preferred);" in js
+    assert "p.active ? '' : `<button" not in js
+    assert '${usingThis ? \'\' : `<button class="btn btn-sm" data-profile-activate' in js
     # Button order: Use this model appears before the Test button.
     act_pos = js.index('data-profile-activate="${esc(p.id)}"')
     test_pos = js.index('data-profile-test="${esc(p.id)}"')
