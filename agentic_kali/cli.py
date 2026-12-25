@@ -235,6 +235,23 @@ def cmd_stop(args) -> int:
     return 0
 
 
+def cmd_chat(args) -> int:
+    from .chat import ChatSession, run_repl
+    settings = Settings()
+    scope = Scope(allowed_ips=args.allow_ip or [], allowed_domains=args.allow_domain or [],
+                  allow_localhost=not args.no_localhost)
+    ctx = build_runtime(settings, scope)
+    from .chat import _add_to_scope
+    for t in args.allow_target or []:
+        _add_to_scope(ctx, t)
+    if args.once:
+        session = ChatSession(ctx)
+        print(asyncio.run(session.handle(args.once)))
+        return 0
+    run_repl(ctx)
+    return 0
+
+
 def cmd_config(args) -> int:
     s = Settings()
     _print({"root": str(s.root), "db": str(s.db_path), "max_parallel": s.max_parallel,
@@ -295,6 +312,15 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = re_.add_subparsers(dest="research_cmd", required=True)
     sea = rsub.add_parser("search"); sea.add_argument("query"); sea.set_defaults(fn=cmd_research)
     fe = rsub.add_parser("fetch"); fe.add_argument("url"); fe.set_defaults(fn=cmd_research)
+
+    ch = sub.add_parser("chat", help="talk to the agent in plain English")
+    ch.add_argument("once", nargs="?", default="", help='one-shot, e.g. chat "find vulnerabilities in https://x"')
+    ch.add_argument("--allow-ip", action="append", default=[])
+    ch.add_argument("--allow-domain", action="append", default=[])
+    ch.add_argument("--allow-target", action="append", default=[],
+                    help="pre-authorize a target for this run (one-shot mode)")
+    ch.add_argument("--no-localhost", action="store_true")
+    ch.set_defaults(fn=cmd_chat)
 
     db = sub.add_parser("dashboard")
     db.add_argument("--host", default="127.0.0.1"); db.add_argument("--port", type=int, default=8765)

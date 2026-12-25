@@ -20,6 +20,23 @@ python3 main.py assess --objective "inventory my lab host" --target 127.0.0.1
 python3 -m pytest tests -q
 ```
 
+## Chat with it (recommended)
+
+```bash
+python3 main.py chat
+you> hey find bugs and vulnerabilities in 127.0.0.1
+agent> Scanning 127.0.0.1 within authorized scope… (agents run in parallel)
+agent> Done. Assessment A-… finished … no findings …
+you> what did you find?
+agent> Assessment A-…: 6/6 tasks completed …
+```
+
+One-shot: `python3 main.py chat "find vulnerabilities in https://your-lab-site"`
+(pre-authorize with `--allow-target <target>`). New targets outside scope
+are never scanned silently — chat asks you to confirm authorization first
+(reply `yes scan <target>`), then adds it to that session's scope.
+Follow-ups: `/help`, `/scope`, `/tools`, `/report`, `/exit`.
+
 The built-in **mock provider** makes doctor/models/assess fully functional
 offline. For real models, copy `.env.example` → `.env` and set e.g.
 `COLAB_MODEL_URL` (fresh Cloudflare-tunnel URL from your Colab notebook —
