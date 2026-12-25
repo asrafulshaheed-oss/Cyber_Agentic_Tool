@@ -6,4 +6,4 @@
 - Phase 5 Research+agents: DONE — OpenCode-style WebClient (never Crash Club), ResearchManager, 8 specialist agents, parallel fault-isolated scheduler.
 - Phase 6 Security+memory: DONE — scope/policy/PrivilegeGuard/audit, SQLite persistence, security tests.
 - Phase 7 Reporting+dashboard: DONE — md/json/html reports, FastAPI-or-stdlib dashboard, benchmarks.
-Next upgrades (see progress/): install langgraph in venv for checkpoint mirror e2e; add portable-release verifier with signature checks; live Colab URL smoke test when tunnel is up; dashboard task controls behind auth.
+Next upgrades: install langgraph in venv for checkpoint mirror e2e; add portable-release verifier with signature checks; live Colab URL smoke test when tunnel is up; dashboard task controls behind auth.

@@ -1,5 +1,5 @@
 # Benchmark Results (2026-12-25, Kali x86_64, 4 cores, Python 3.14)
-Reproduce: `python3 main.py benchmarks` and `python3 -m pytest tests -q`
+Reproduce: `python3 cyber-agent.py benchmarks` and `python3 -m pytest tests -q`
 | Benchmark | Median | Peak traced |
 |---|---|---|
 | Cache 2000 set/get ops (x5) | 0.0073 s | 180,777 B |

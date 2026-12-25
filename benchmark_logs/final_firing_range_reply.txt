@@ -1,0 +1,10 @@
+Done. Assessment A-05d378303d64 finished (6 agent tasks).
+Assessment A-05d378303d64 — 7 finding(s):
+- [high] Reflected Cross-Site Scripting (XSS) in parameter 'q' (confidence 0.95, validated)
+- [high] Reflected Cross-Site Scripting (XSS) in parameter 'q' (confidence 0.95, validated)
+- [medium] Open redirect in parameter 'url' (confidence 0.95, validated)
+- [medium] Open redirect in parameter 'url' (confidence 0.95, validated)
+- [medium] Open redirect in parameter 'url' (confidence 0.95, validated)
+- [medium] Clickjacking: page can be framed (no X-Frame-Options / frame-ancestors) (confidence 0.9, validated)
+- [low] Missing HTTP security headers (5) (confidence 0.95, validated)
+Type /report for the full evidence-backed report.

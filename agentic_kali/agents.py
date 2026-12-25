@@ -123,26 +123,44 @@ async def agent_recon(task, ctx: Context) -> dict:
 
 
 async def agent_web(task, ctx: Context) -> dict:
+    """Full evidence-backed web assessment: crawl -> passive -> LLM plan ->
+    active probes -> LLM analysis. Falls back to deterministic checks offline."""
+    import json
+
+    from .security import wrap_untrusted
+    from .websec_engine import WebSecEngine
     url = task.payload.get("url") or task.payload.get("target", "")
     aid = task.payload.get("assessment_id", "")
-    result = await _run_scoped(ctx, task, build_curl_argv(url), url, timeout=20.0)
-    headers = {}
-    for line in result.stdout.splitlines():
-        if ":" in line:
-            k, v = line.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    findings = []
-    missing_headers = [h for h in ("strict-transport-security", "x-content-type-options",
-                                   "content-security-policy") if h not in headers and url.startswith("https")]
-    evidence_ref = ""
+    ctx.policy.check_target(url)
+    on_event = getattr(ctx, "on_event", None)
+    engine = WebSecEngine(ctx, emit=(lambda ev, d: on_event(ev, f"{url}: {d}")) if on_event else None)
+    res = await engine.run(url, aid)
+    scan_ev = ""
     if aid:
-        evidence_ref = ctx.store.add_evidence(aid, "curl", url, wrap_untrusted("tool", result.stdout))
-    for h in missing_headers:
-        findings.append({"asset": url, "title": f"Missing security header: {h}",
-                         "severity": "low", "confidence": 0.6, "validation_status": "pending",
-                         "evidence_reference": evidence_ref, "source_tool": "curl"})
-    return {"url": url, "status_line": result.stdout.splitlines()[0] if result.stdout else "",
-            "headers": headers, "findings": findings, "evidence_reference": evidence_ref}
+        scan_body = wrap_untrusted("webscan", json.dumps({
+            "stats": res.get("stats", {}), "plan": res.get("plan", {}),
+            "pages": res.get("pages", []), "crawl_summary": res.get("crawl_summary", ""),
+        }, indent=2, default=str)[:150_000])
+        scan_ev = ctx.store.add_evidence(aid, "websec-scan", res["url"], scan_body)
+    findings = []
+    for f in res["findings"]:
+        proof = f.pop("proof", "")
+        f["source_tool"] = "websec"
+        if f.get("category"):
+            f["detail"] = dict(f.get("detail") or {})
+        ev = ""
+        if aid:
+            ev = ctx.store.add_evidence(aid, "websec-proof", str(f.get("asset") or url)[:300],
+                                        wrap_untrusted("tool", proof or f.get("title", "")))
+        f["evidence_reference"] = ev or scan_ev
+        if f.get("validation_status") not in ("potential", "needs-review"):
+            f["validation_status"] = "validated"
+        findings.append(f)
+    return {"url": res["url"], "findings": findings, "statistics": res.get("stats", {}),
+            "llm_summary": res.get("summary", ""), "next_steps": res.get("next_steps", []),
+            "pages": res.get("pages", []), "seed_status": res.get("seed_status", 0),
+            "seed_headers": res.get("seed_headers", {}), "plan": res.get("plan", {}),
+            "evidence_reference": scan_ev}
 
 
 async def agent_validation(task, ctx: Context) -> dict:
@@ -175,13 +193,84 @@ async def agent_reporting(task, ctx: Context) -> dict:
     return {"report_markdown": md, "findings_count": len(findings)}
 
 
+
+async def _persist_engine_result(ctx, aid: str, res: dict, ref: str) -> tuple[list[dict], str]:
+    """Store scan summary + per-finding proof evidence for any engine result."""
+    import json
+
+    from .security import wrap_untrusted
+    scan_ev = ""
+    if aid:
+        scan_ev = ctx.store.add_evidence(aid, "scan-summary", ref, wrap_untrusted(
+            "scan", json.dumps({"stats": res.get("stats", {}), "summary": res.get("summary", "")},
+                               indent=2, default=str)[:150000]))
+    findings = []
+    for f in res.get("findings") or []:
+        proof = f.pop("proof", "")
+        f.setdefault("source_tool", "engine")
+        ev = ""
+        if aid:
+            ev = ctx.store.add_evidence(aid, "proof", str(f.get("asset") or ref)[:300],
+                                        wrap_untrusted("tool", proof or f.get("title", "")))
+        f["evidence_reference"] = ev or scan_ev
+        if f.get("validation_status") not in ("potential", "needs-review"):
+            f["validation_status"] = "validated"
+        findings.append(f)
+    return findings, scan_ev
+
+
+async def agent_server(task, ctx: Context) -> dict:
+    """Server/host pentest swarm: DNS, ports/services, risky services, TLS, web engine."""
+    from .server_audit import ServerEngine
+    target = task.payload.get("target") or task.payload.get("url") or ""
+    aid = task.payload.get("assessment_id", "")
+    ctx.policy.check_target(target)
+    on_event = getattr(ctx, "on_event", None)
+    engine = ServerEngine(ctx, emit=(lambda ev, d: on_event(ev, f"{target}: {d}")) if on_event else None)
+    res = await engine.run(target, aid)
+    findings, ev = await _persist_engine_result(ctx, aid, res, res.get("url", target))
+    return {"url": res.get("url", target), "target": target, "findings": findings,
+            "statistics": res.get("stats", {}), "llm_summary": res.get("summary", ""),
+            "next_steps": res.get("next_steps", []), "evidence_reference": ev, "pages": [],
+            "seed_status": res.get("seed_status", 0), "seed_headers": {}, "plan": {}}
+
+
+async def agent_host(task, ctx: Context) -> dict:
+    """Blue-team local Linux hardening audit."""
+    from .server_audit import HostAuditEngine
+    aid = task.payload.get("assessment_id", "")
+    on_event = getattr(ctx, "on_event", None)
+    engine = HostAuditEngine(ctx, emit=(lambda ev, d: on_event(ev, d)) if on_event else None)
+    res = await engine.run(aid)
+    findings, ev = await _persist_engine_result(ctx, aid, res, res.get("url", "local://host"))
+    return {"url": res.get("url"), "findings": findings, "statistics": res.get("stats", {}),
+            "llm_summary": res.get("summary", ""), "next_steps": res.get("next_steps", []),
+            "evidence_reference": ev, "pages": [], "seed_status": 200, "seed_headers": {}, "plan": {}}
+
+
+async def agent_code(task, ctx: Context) -> dict:
+    """Software/source-code vulnerability audit (static)."""
+    from .server_audit import CodeAuditEngine
+    aid = task.payload.get("assessment_id", "")
+    path = task.payload.get("path") or task.payload.get("target") or ""
+    on_event = getattr(ctx, "on_event", None)
+    engine = CodeAuditEngine(ctx, emit=(lambda ev, d: on_event(ev, d)) if on_event else None)
+    res = await engine.run(path, aid)
+    findings, ev = await _persist_engine_result(ctx, aid, res, res.get("url", "file://code"))
+    return {"url": res.get("url"), "findings": findings, "statistics": res.get("stats", {}),
+            "llm_summary": res.get("summary", ""), "next_steps": res.get("next_steps", []),
+            "evidence_reference": ev, "pages": [], "seed_status": 200, "seed_headers": {}, "plan": {}}
+
 HANDLERS = {
     "environment": agent_environment,
     "tool_discovery": agent_tool_discovery,
     "research": agent_research,
-    "recon": agent_recon,
-    "network": agent_recon,
+    "recon": agent_server,
+    "network": agent_server,
+    "server": agent_server,
     "web": agent_web,
+    "host": agent_host,
+    "code": agent_code,
     "validation": agent_validation,
     "reporting": agent_reporting,
     # installation is handled via installer plans (dry-run default), see cli/orchestrator

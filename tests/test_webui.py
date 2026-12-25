@@ -1,0 +1,420 @@
+"""Browser GUI (ARTEX-style webui) integration tests — offline, localhost only."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _seed_db(db_path: Path) -> str:
+    from agentic_kali.store import Store
+    st = Store(db_path)
+    aid = st.create_assessment("seed assessment", {"targets": ["http://example.test"]})
+    ev = st.add_evidence(aid, "websec-proof", "http://example.test/search", "payload reflected raw")
+    st.add_finding(aid, {
+        "asset": "http://example.test/search", "title": "Reflected XSS in q", "severity": "high",
+        "confidence": 0.95, "validation_status": "validated", "category": "xss",
+        "cwe": "CWE-79", "owasp": "A03:2021 Injection", "explanation": "Input is echoed unescaped",
+        "impact": "Scripts run in victim browser", "remediation": "Encode output and add CSP",
+        "detail": {"param": "q", "payload": "<svg/onload=alert(1)>", "evidence": "payload reflected raw",
+                   "url": "http://example.test/search?q=x"}, "evidence_reference": ev, "source_tool": "websec"})
+    st.add_evidence(aid, "summary", "executive",
+                    json.dumps({"summary": "Seed summary for GUI", "next_steps": ["Fix XSS"]}))
+    st.put_task(aid, {"task_id": "t1", "agent_type": "web", "objective": "web assessment",
+                      "status": "completed", "payload": {},
+                      "result": {"statistics": {"http_requests": 12, "pages_crawled": 2,
+                                                "injection_points": 1, "elapsed_s": 3.2, "crawl_s": 0.5,
+                                                "llm_plan": {"provider": "token_harbor", "model": "m",
+                                                             "latency_ms": 1000, "tokens": 50}},
+                                 "findings": []}, "attempts": 1})
+    st.set_assessment_status(aid, "complete")
+    sid = st.create_session("Seeded conversation")
+    st.add_message(sid, "user", "find bugs in http://example.test")
+    st.add_message(sid, "assistant", "Done. Assessment " + aid)
+    st.set_session_meta(sid, "assessment_ids", [aid])
+    st.set_session_meta(sid, "last_assessment_id", aid)
+    st.close()
+    return aid
+
+
+def _req(base, method, path, body=None, header=True):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    if header:
+        headers["X-Requested-With"] = "agentic-kali"
+    req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read()
+            ct = r.headers.get("Content-Type", "")
+            return r.status, (json.loads(raw) if "json" in ct else raw.decode())
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw.decode(errors="replace")
+
+
+@pytest.fixture()
+def gui_server(tmp_path):
+    port = _free_port()
+    db = tmp_path / "webui.db"
+    aid = _seed_db(db)
+    (tmp_path / ".env").write_text("SECRET_KEY=topsecret\n")
+    (tmp_path / "notes.txt").write_text("hello workspace\n")
+    env = dict(os.environ)
+    env.update({"AGENTIC_KALI_OFFLINE": "1", "AGENTIC_KALI_DATA_DIR": str(tmp_path),
+                "AGENTIC_KALI_DB": str(db), "AGENTIC_KALI_WORKSPACE": str(tmp_path),
+                "PYTHONUNBUFFERED": "1"})
+    proc = subprocess.Popen([sys.executable, str(ROOT / "cyber-agent.py"), "gui", "--foreground",
+                             "--no-open", "--port", str(port)], cwd=str(ROOT), env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(60):
+            try:
+                code, data = _req(base, "GET", "/health")
+                if code == 200 and data.get("ok"):
+                    break
+            except Exception:
+                pass
+            if proc.poll() is not None:
+                pytest.fail("GUI server exited early")
+            time.sleep(0.25)
+        else:
+            pytest.fail("GUI server did not become ready")
+        yield base, aid, tmp_path, env
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+
+
+def test_gui_static_state_and_security_headers(gui_server):
+    base, aid, tmp_path, _ = gui_server
+    code, html = _req(base, "GET", "/")
+    assert code == 200 and "CYBER" in html and "/static/app.js" in html
+    code, css = _req(base, "GET", "/static/app.css")
+    assert code == 200 and "--accent" in css
+    code, js = _req(base, "GET", "/static/app.js")
+    assert code == 200 and "sendMessage" in js and "renderMarkdown" in js
+    code, st = _req(base, "GET", "/api/state")
+    assert code == 200 and st["permission"] == "auto"
+    assert st["models"]["providers"][0]["name"] == "mock"   # offline mode
+    assert any(a["id"] == aid for a in st["assessments"])
+    # CSRF protection on mutations
+    code, err = _req(base, "POST", "/api/chat", {"text": "hi"}, header=False)
+    assert code == 403
+
+
+def test_gui_chat_job_sessions_and_rename(gui_server):
+    base, aid, tmp_path, _ = gui_server
+    code, res = _req(base, "POST", "/api/chat", {"session_id": None, "text": "which tools are missing?"})
+    assert code == 200 and res["job_id"]
+    job = None
+    for _ in range(80):
+        code, job = _req(base, "GET", "/api/jobs/" + res["job_id"])
+        if job["status"] != "running":
+            break
+        time.sleep(0.2)
+    assert job and job["status"] == "done", job
+    assert "Missing" in job["reply"] and "Installed" in job["reply"]
+    sid = job["session_id"]
+    assert sid and sid.startswith("ses_")
+    code, sess = _req(base, "GET", "/api/sessions/" + sid)
+    assert code == 200 and len(sess["messages"]) == 2
+    code, out = _req(base, "POST", f"/api/sessions/{sid}/rename", {"title": "Renamed from GUI"})
+    assert code == 200 and out["ok"]
+    code, out = _req(base, "DELETE", f"/api/sessions/{sid}")
+    assert code == 200 and out["ok"]
+    code, _ = _req(base, "GET", "/api/sessions/" + sid)
+    assert code == 404
+    # empty prompt rejected
+    code, err = _req(base, "POST", "/api/chat", {"text": "   "})
+    assert code == 400
+
+
+def test_gui_findings_assessment_report_and_stats(gui_server):
+    base, aid, tmp_path, _ = gui_server
+    code, data = _req(base, "GET", "/api/findings")
+    assert code == 200 and data["total"] == 1 and data["counts"]["high"] == 1
+    f = data["findings"][0]
+    assert f["assessment_id"] == aid and f["title"] == "Reflected XSS in q"
+    assert f["remediation"] == "Encode output and add CSP"
+    code, detail = _req(base, "GET", "/api/assessments/" + aid)
+    assert code == 200 and detail["summary"] == "Seed summary for GUI"
+    assert "Encode output" in detail["report_md"] and "Reflected XSS in q" in detail["report_html"]
+    assert detail["tasks"] and detail["tasks"][0]["agent_type"] == "web"
+    assert detail["metrics"] and detail["metrics"][0]["http_requests"] == 12
+    code, rep = _req(base, "GET", f"/api/report/{aid}?format=html")
+    assert code == 200 and "Seed summary for GUI" in rep and "Reflected XSS" in rep
+    code, rep = _req(base, "GET", f"/api/report/{aid}?format=json")
+    assert code == 200 and rep["id"] == aid and "markdown" in rep
+    code, st = _req(base, "GET", "/api/stats")
+    assert code == 200 and st["store"]["findings"] == 1 and "by_model" in st["usage"]
+
+
+def test_gui_models_effort_permission_validation(gui_server):
+    base, aid, tmp_path, _ = gui_server
+    code, data = _req(base, "GET", "/api/models")
+    assert code == 200 and any(p["name"] == "mock" for p in data["providers"])
+    assert "search" in data and data["effort_options"] == ["off", "low", "medium", "high", "xhigh"]
+    code, out = _req(base, "POST", "/api/effort", {"effort": "max"})
+    assert code == 200 and out["effort"] == "xhigh"
+    code, err = _req(base, "POST", "/api/effort", {"effort": "bogus"})
+    assert code == 400
+    code, out = _req(base, "POST", "/api/permission", {"permission": "ask"})
+    assert code == 200 and out["permission"] == "ask"
+    code, err = _req(base, "POST", "/api/permission", {"permission": "root"})
+    assert code == 400
+    code, err = _req(base, "POST", "/api/models/connect", {"url": "ftp://invalid"})
+    assert code == 400
+    code, err = _req(base, "POST", "/api/models/prefer", {"name": "does-not-exist"})
+    assert code == 400
+
+
+def test_gui_workspace_shell_guards(gui_server):
+    base, aid, tmp_path, env = gui_server
+    code, doc = _req(base, "GET", "/api/workspace?path=")
+    assert code == 200 and doc["type"] == "directory"
+    assert "notes.txt" in doc["entries"] and ".env" not in doc["entries"]
+    code, err = _req(base, "GET", "/api/workspace?path=.env")
+    assert code == 400
+    code, err = _req(base, "GET", "/api/workspace?path=../x")
+    assert code == 400
+    code, doc = _req(base, "GET", "/api/workspace?path=notes.txt")
+    assert code == 200 and doc["type"] == "file"
+    code, out = _req(base, "POST", "/api/workspace/write", {"path": "newfile.txt", "content": "saved from gui\n"})
+    assert code == 200 and out["bytes"] == len("saved from gui\n")
+    assert (tmp_path / "newfile.txt").read_text() == "saved from gui\n"
+    code, err = _req(base, "POST", "/api/workspace/write", {"path": "../escape.txt", "content": "no"})
+    assert code == 400
+    # shell requires non-ask permission and blocks root/destructive commands
+    _req(base, "POST", "/api/permission", {"permission": "auto"})
+    code, out = _req(base, "POST", "/api/shell", {"command": "echo gui_shell_ok"})
+    assert code == 200 and "gui_shell_ok" in out["output"] and out["exit_code"] == 0
+    code, err = _req(base, "POST", "/api/shell", {"command": "sudo id"})
+    assert code == 403
+    code, err = _req(base, "POST", "/api/shell", {"command": "rm -rf /"})
+    assert code == 403
+    _req(base, "POST", "/api/permission", {"permission": "ask"})
+    code, err = _req(base, "POST", "/api/shell", {"command": "echo nope"})
+    assert code == 403
+
+
+def test_cli_default_command_background_launcher(monkeypatch, tmp_path):
+    import agentic_kali.webui as webui
+    import agentic_kali.cli as cli
+    monkeypatch.setenv("AGENTIC_KALI_OFFLINE", "1")
+    monkeypatch.setenv("AGENTIC_KALI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTIC_KALI_DB", str(tmp_path / "g.db"))
+    monkeypatch.setenv("AGENTIC_KALI_WORKSPACE", str(tmp_path))
+    called = {}
+
+    def fake_serve(**kw):
+        called.update(kw)
+
+    monkeypatch.setattr(webui, "serve_webui", fake_serve)
+    # foreground path calls serve_webui directly (blocking mode)
+    assert cli.main(["gui", "--foreground", "--no-open", "--port", "8899",
+                     "--allow-domain", "example.com", "--effort", "max"]) == 0
+    assert called.get("open_browser") is False and int(called["port"]) == 8899
+    assert called.get("default_targets") == ["http://example.com"] and called.get("effort") == "max"
+    called.clear()
+    assert cli.main(["tui", "--foreground", "--no-open", "--port", "8898"]) == 0
+    assert called.get("open_browser") is False and int(called["port"]) == 8898
+
+    # default (no args) and tui without --foreground use the detached background launcher
+    launched = {}
+
+    def fake_launch(a):
+        launched["args"] = a
+        return 0
+
+    monkeypatch.setattr(cli, "_launch_gui_background", fake_launch)
+    assert cli.main([]) == 0
+    assert launched["args"].cmd == "gui" and launched["args"].foreground is False
+    launched.clear()
+    assert cli.main(["tui", "--no-open"]) == 0
+    assert launched["args"].cmd == "tui" and int(launched["args"].port) == 8787
+    # --stop is handled before argparse requires a subcommand
+    stopped = {}
+
+    def fake_stop(settings):
+        stopped["called"] = True
+        return {"stopped": False, "message": "No GUI server is running."}
+
+    monkeypatch.setattr(webui, "stop_webui", fake_stop)
+    assert cli.main(["--stop"]) == 0 and stopped.get("called")
+
+
+def test_background_gui_start_already_running_and_stop(tmp_path):
+    """Real lifecycle: `cyber-agent.py gui` returns the terminal, `--stop` stops it."""
+    import urllib.request
+    base_port = _free_port()
+    db = tmp_path / "bg.db"
+    env = dict(os.environ)
+    env.update({"AGENTIC_KALI_OFFLINE": "1", "AGENTIC_KALI_DATA_DIR": str(tmp_path),
+                "AGENTIC_KALI_DB": str(db), "AGENTIC_KALI_WORKSPACE": str(tmp_path),
+                "PYTHONUNBUFFERED": "1"})
+    entry = str(ROOT / "cyber-agent.py")
+    state_path = tmp_path / "webui.json"
+
+    def health(url):
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=1.0) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    try:
+        t0 = time.time()
+        start = subprocess.run([sys.executable, entry, "gui", "--no-open", "--port", str(base_port)],
+                               cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30)
+        elapsed = time.time() - t0
+        assert start.returncode == 0, start.stderr + start.stdout
+        assert "python3 cyber-agent.py --stop" in start.stdout
+        assert "background" in start.stdout.lower()
+        assert elapsed < 15, f"launcher blocked too long: {elapsed:.1f}s"
+        state = json.loads(state_path.read_text())
+        url = state["url"]
+        assert health(url), "background GUI did not become healthy"
+        assert state["pid"] > 0
+        # second start detects the running server instead of spawning a duplicate
+        dup = subprocess.run([sys.executable, entry, "gui", "--no-open", "--port", str(base_port)],
+                             cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=20)
+        assert dup.returncode == 0 and "already running" in dup.stdout.lower()
+        assert json.loads(state_path.read_text())["pid"] == state["pid"]
+        # stop it
+        stop = subprocess.run([sys.executable, entry, "--stop"], cwd=str(ROOT), env=env,
+                              capture_output=True, text=True, timeout=15)
+        assert stop.returncode == 0 and "Stopped" in stop.stdout, stop.stdout + stop.stderr
+        deadline = time.time() + 5
+        while time.time() < deadline and health(url):
+            time.sleep(0.15)
+        assert not health(url)
+        assert not state_path.exists()
+        # the compatibility shim also accepts --stop
+        stop2 = subprocess.run([sys.executable, str(ROOT / "main.py"), "--stop"], cwd=str(ROOT),
+                               env=env, capture_output=True, text=True, timeout=15)
+        assert stop2.returncode == 0 and "No GUI server" in stop2.stdout
+    finally:
+        try:
+            if state_path.exists():
+                pid = int(json.loads(state_path.read_text()).get("pid") or 0)
+                if pid:
+                    os.kill(pid, 15)
+        except Exception:
+            pass
+
+
+def _poll_job(base, job_id):
+    job = None
+    for _ in range(100):
+        code, job = _req(base, "GET", "/api/jobs/" + job_id)
+        if code == 200 and job.get("status") != "running":
+            return job
+        time.sleep(0.15)
+    return job
+
+
+def test_gui_history_persisted_and_delete_cascade(gui_server):
+    base, aid, tmp_path, env = gui_server
+    code, data = _req(base, "GET", "/api/sessions")
+    assert code == 200 and len(data["sessions"]) == 1
+    sess = data["sessions"][0]
+    assert sess["title"] == "Seeded conversation" and sess["messages"] == 2
+    assert sess["finding_count"] == 1 and sess["assessment_ids"] == [aid]
+    code, detail = _req(base, "GET", "/api/sessions/" + sess["id"])
+    assert detail["assessment_ids"] == [aid] and detail["finding_count"] == 1
+    assert detail["assessments"][0]["id"] == aid and detail["assessments"][0]["findings"] == 1
+    # deleting the conversation also removes its linked findings/report
+    code, out = _req(base, "DELETE", "/api/sessions/" + sess["id"])
+    assert code == 200 and out["deleted_findings"] == 1
+    code, f = _req(base, "GET", "/api/findings")
+    assert f["total"] == 0
+    code, a = _req(base, "GET", "/api/assessments")
+    assert a["assessments"] == []
+    # clear all history endpoint still works (and is non-destructive when empty)
+    code, out = _req(base, "POST", "/api/history/clear", {})
+    assert code == 200 and out["ok"] is True and "deleted" in out
+
+
+def test_gui_slash_connect_models_effort_and_disconnect(gui_server):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    base, aid, tmp_path, env = gui_server
+
+    class FakeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{
+                    "id": "Test-Colab-Model", "context_length": 131072,
+                    "supported_parameters": ["reasoning_effort"],
+                    "reasoning": {"efforts": ["low", "high", "xhigh"], "can_disable": True}}]}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            else:
+                self.send_response(404); self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        provider_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        code, res = _req(base, "POST", "/api/chat", {"text": f"/connect {provider_url} mycolab --api-key supersecret-xyz"})
+        job = _poll_job(base, res["job_id"])
+        assert job["status"] == "done", job
+        assert "Connected mycolab" in job["reply"] and "Test-Colab-Model" in job["reply"], job["reply"]
+        sid = job["session_id"]
+        assert sid
+        # secret never persists in messages or replies
+        code, detail = _req(base, "GET", "/api/sessions/" + sid)
+        blob = json.dumps(detail)
+        assert "supersecret-xyz" not in blob and "[REDACTED]" in blob
+        reg_path = tmp_path / "model_servers.json"
+        assert reg_path.is_file()
+        reg = json.loads(reg_path.read_text())["servers"]
+        assert any(x["name"] == "mycolab" and x["api_key"] == "supersecret-xyz" for x in reg)
+
+        # models view + state reflect the newly connected server via service hooks
+        code, st = _req(base, "GET", "/api/state")
+        assert any(p["name"] == "mycolab" and p["reachable"] for p in st["models"]["providers"])
+        assert st["models"]["preferred"] == "mycolab"
+
+        code, res = _req(base, "POST", "/api/chat", {"session_id": sid, "text": "/effort low"})
+        job = _poll_job(base, res["job_id"])
+        assert "set to low" in job["reply"]
+        code, st = _req(base, "GET", "/api/state")
+        assert st["effort"] == "low"
+
+        code, res = _req(base, "POST", "/api/chat", {"session_id": sid, "text": "/models mycolab"})
+        job = _poll_job(base, res["job_id"])
+        assert "Pinned preferred model: mycolab" in job["reply"]
+
+        code, res = _req(base, "POST", "/api/chat", {"session_id": sid, "text": "/disconnect mycolab"})
+        job = _poll_job(base, res["job_id"])
+        assert "Removed model server: mycolab" in job["reply"]
+        code, st = _req(base, "GET", "/api/state")
+        assert not any(p["name"] == "mycolab" for p in st["models"]["providers"])
+    finally:
+        srv.shutdown()

@@ -1,0 +1,12 @@
+Done. Assessment A-e14eb8f1be0d finished (6 agent tasks).
+Assessment A-e14eb8f1be0d — 9 finding(s):
+- [high] Reflected Cross-Site Scripting (XSS) in parameter 'name' (confidence 0.95, validated)
+- [high] Reflected Cross-Site Scripting (XSS) in parameter 'query' (confidence 0.95, validated)
+- [high] SQL injection authentication bypass in login form (uid) (confidence 0.85, validated)
+- [medium] Clickjacking: page can be framed (no X-Frame-Options / frame-ancestors) (confidence 0.9, validated)
+- [low] Missing HTTP security headers (4) (confidence 0.95, validated)
+- [low] Weak cookie attributes on 1 cookie(s) (confidence 0.85, validated)
+- [low] POST form(s) without visible anti-CSRF token (3) (confidence 0.5, potential)
+- [info] Server software/version disclosed in response headers (confidence 0.8, validated)
+- [info] Potentially sensitive information in HTML comments (confidence 0.6, potential)
+Type /report for the full evidence-backed report.

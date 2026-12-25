@@ -1,21 +1,34 @@
 """Hybrid model gateway: local / cloud / Colab, env-configured, with fallback.
 
 OpenAI-compatible contract (also what the Colab-OpenCode provider probes):
-  GET  /v1/models   -> model ids
+  GET  /v1/models   -> model ids (+ reasoning effort metadata, context length)
   GET  /props       -> context, vision, effort levels (llama.cpp servers)
-  POST /v1/chat/completions (stream optional)
+  POST /v1/chat/completions (stream optional, reasoning_effort supported)
 
 Providers are probed in parallel; routing picks the first healthy provider
-that meets a task's needs, else the next. MockProvider makes the whole
-system testable offline. Secrets come from env, are never logged/returned.
+that meets a task's needs, else the next. Multiple API keys per provider are
+tried in order on auth/quota errors (401/402/403/429). MockProvider makes the
+whole system testable offline and is never chosen while a real provider is
+healthy. Secrets come from env, are never logged/returned.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+import urllib.error
 from dataclasses import dataclass, field
 from urllib.request import Request, urlopen
+
+# Effort aliases accepted by the UI/CLI. Token Harbor's top tier is "xhigh";
+# users often write "max" (task wording: "xhigh / max").
+_EFFORT_ALIASES = {"max": "xhigh", "maximum": "xhigh", "auto": ""}
+_KEY_RETRY_STATUS = {401, 402, 403, 429}
+
+
+def normalize_effort(effort: str | None) -> str:
+    e = (effort or "").strip().lower()
+    return _EFFORT_ALIASES.get(e, e)
 
 
 @dataclass
@@ -37,6 +50,16 @@ class ChatResult:
     model: str
     usage: dict = field(default_factory=dict)
     latency_ms: float = 0.0
+    reasoning: str = ""
+    tool_calls: list = field(default_factory=list)
+
+
+class ProviderHTTPError(RuntimeError):
+    """HTTP error with status only; response body truncated (no secrets)."""
+
+    def __init__(self, status: int, detail: str = ""):
+        self.status = status
+        super().__init__(f"HTTP {status}: {detail[:300]}")
 
 
 class Provider:
@@ -46,7 +69,7 @@ class Provider:
         raise NotImplementedError
 
     async def chat(self, messages: list[dict], *, temperature: float = 0.2,
-                   max_tokens: int = 1024) -> ChatResult:
+                   max_tokens: int = 1024, **kw) -> ChatResult:
         raise NotImplementedError
 
     async def chat_stream(self, messages, **kw):
@@ -65,9 +88,10 @@ class MockProvider(Provider):
 
     async def health(self) -> ModelCapabilities:
         return ModelCapabilities(model=self.model, context_window=32768, max_output=4096,
-                                 vision=False, efforts=["off", "low", "high"], reachable=True)
+                                 vision=False, efforts=["off", "low", "medium", "high", "xhigh"],
+                                 reachable=True)
 
-    async def chat(self, messages, *, temperature=0.2, max_tokens=1024) -> ChatResult:
+    async def chat(self, messages, *, temperature=0.2, max_tokens=1024, **kw) -> ChatResult:
         self.calls += 1
         last = messages[-1]["content"] if messages else ""
         # Structured-output friendly: if caller asks for JSON, return JSON.
@@ -84,24 +108,104 @@ def _http(method: str, url: str, body: dict | None, headers: dict, timeout: floa
     """Blocking HTTP via stdlib only; always called in a thread. O(response)."""
     data = json.dumps(body).encode() if body else None
     req = Request(url, data=data, method=method, headers={"Content-Type": "application/json", **headers})
-    with urlopen(req, timeout=timeout) as r:  # noqa: S310 - operator-configured endpoints only
-        return json.loads(r.read().decode(errors="replace") or "{}")
+    try:
+        with urlopen(req, timeout=timeout) as r:  # noqa: S310 - operator-configured endpoints only
+            return json.loads(r.read().decode(errors="replace") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(600).decode(errors="replace")
+        except Exception:
+            detail = ""
+        # Never echo authorization headers; response bodies from providers are safe-ish but capped.
+        raise ProviderHTTPError(e.code, detail) from None
 
 
 class OpenAICompatProvider(Provider):
     """Generic OpenAI-compatible adapter: LM Studio, llama.cpp, Ollama,
-    OpenRouter, Token Harbor, Colab llama-server tunnels, OpenAI."""
+    OpenRouter, Token Harbor, Colab llama-server tunnels, OpenAI.
+
+    Supports ordered API-key fallback on quota/auth errors and per-call
+    reasoning_effort (low/medium/high/xhigh). Keys never appear in repr/logs.
+    """
 
     def __init__(self, name: str, base_url: str, api_key: str | None = None,
-                 model: str = "", timeout: float = 60.0):
+                 model: str = "", timeout: float = 60.0,
+                 fallback_keys: list[str] | None = None, effort: str = ""):
         self.name = name
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key  # never repr/logged
+        self._fallback_keys = [k for k in (fallback_keys or []) if k and k != api_key]
         self.model = model
         self.timeout = timeout
+        self.effort = normalize_effort(effort)
+        self._active_key_idx = 0
 
-    def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+    def __repr__(self) -> str:  # secret-free
+        return f"OpenAICompatProvider(name={self.name!r}, base_url={self.base_url!r}, model={self.model!r})"
+
+    def _keys(self) -> list[str | None]:
+        keys: list[str | None] = [self._api_key] + list(self._fallback_keys)
+        seen, out = set(), []
+        for k in keys:
+            if k not in seen:
+                seen.add(k); out.append(k)
+        return out or [None]
+
+    def _headers(self, key: str | None = None) -> dict:
+        k = key if key is not None else self._keys()[0]
+        return {"Authorization": f"Bearer {k}"} if k else {}
+
+    def _with_key_retry(self, fn):
+        """Run fn(headers) trying primary then fallback keys on auth/quota errors."""
+        keys = self._keys()
+        # If a previous call already moved to a fallback key, start from it.
+        start = min(self._active_key_idx, len(keys) - 1)
+        order = list(range(start, len(keys))) + list(range(0, start))
+        last: Exception | None = None
+        for pos, idx in enumerate(order):
+            try:
+                out = fn(self._headers(keys[idx]))
+                self._active_key_idx = idx
+                return out
+            except ProviderHTTPError as e:
+                last = e
+                if e.status in _KEY_RETRY_STATUS and pos + 1 < len(order):
+                    self._active_key_idx = order[pos + 1]
+                    continue
+                raise
+            except urllib.error.URLError as e:
+                last = e
+                # Network failures are endpoint-level, not key-level.
+                raise
+        raise last or RuntimeError("no API keys available")
+
+    @staticmethod
+    def _models_list(payload) -> list[dict]:
+        if isinstance(payload, list):
+            return [m for m in payload if isinstance(m, dict)]
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, list):
+                return [m for m in data if isinstance(m, dict)]
+            models = payload.get("models")
+            if isinstance(models, list):
+                return [m for m in models if isinstance(m, dict)]
+        return []
+
+    def _pick_model_entry(self, entries: list[dict]) -> dict:
+        if not entries:
+            return {}
+        want = self.model.strip()
+        if want:
+            for e in entries:
+                if e.get("id") == want:
+                    return e
+            base = want.split(":", 1)[0]
+            for e in entries:
+                mid = str(e.get("id") or "")
+                if mid.split(":", 1)[0] == base:
+                    return e
+        return entries[0]
 
     async def _call(self, fn):
         return await asyncio.to_thread(fn)
@@ -110,96 +214,170 @@ class OpenAICompatProvider(Provider):
         t0 = time.monotonic()
         caps = ModelCapabilities(model=self.model)
         try:
-            models = await self._call(lambda: _http("GET", f"{self.base_url}/models", None, self._headers(), min(self.timeout, 10)))
-            data = models.get("data") or []
-            if data:
-                first = data[0]
-                caps.model = self.model or first.get("id", "")
-                meta = first.get("meta") or {}
-                caps.context_window = int(meta.get("n_ctx") or 0)
-                mods = (first.get("architecture") or {}).get("input_modalities") or []
+            models = await self._call(lambda: self._with_key_retry(
+                lambda h: _http("GET", f"{self.base_url}/models", None, h, min(self.timeout, 15))))
+            entries = self._models_list(models)
+            entry = self._pick_model_entry(entries)
+            if entry:
+                caps.model = self.model or str(entry.get("id") or "")
+                caps.context_window = int(entry.get("context_length") or 0)
+                meta = entry.get("meta") or {}
+                caps.context_window = caps.context_window or int(meta.get("n_ctx") or 0)
+                mods = (entry.get("architecture") or {}).get("input_modalities") or []
                 caps.vision = "image" in mods
-            try:  # llama.cpp /props (Colab notebooks expose this)
-                props = await self._call(lambda: _http("GET", f"{self.base_url.removesuffix('/v1')}/props", None, self._headers(), min(self.timeout, 10)))
-                caps.model = caps.model or props.get("model_alias", "")
-                gen = props.get("default_generation_settings") or {}
-                caps.context_window = caps.context_window or int(gen.get("n_ctx") or 0)
-                caps.max_output = int((props.get("ui_settings") or {}).get("max_tokens") or 0)
-                caps.vision = caps.vision or bool((props.get("modalities") or {}).get("vision"))
-                caps.efforts = ((props.get("chat_template_caps") or {}).get("reasoning_effort_levels") or [])
-            except Exception:
-                pass
-            caps.reachable = True
+                rsn = entry.get("reasoning") or {}
+                efforts = rsn.get("efforts") or rsn.get("supported_efforts") or []
+                if efforts:
+                    caps.efforts = [str(x) for x in efforts]
+                    if rsn.get("can_disable"):
+                        caps.efforts = list(caps.efforts) + ["off"]
+                if "reasoning_effort" not in (entry.get("supported_parameters") or []):
+                    caps.efforts = []
+            if not caps.model and entries:
+                caps.model = str(entries[0].get("id") or "")
+            if (not caps.context_window) or (not caps.efforts and
+                                              "supported_parameters" not in (entry or {})):
+                try:  # llama.cpp /props (Colab notebooks expose this)
+                    props = await self._call(lambda: self._with_key_retry(
+                        lambda h: _http("GET", f"{self.base_url.removesuffix('/v1')}/props", None, h,
+                                        min(self.timeout, 8))))
+                    caps.model = caps.model or props.get("model_alias", "")
+                    gen = props.get("default_generation_settings") or {}
+                    caps.context_window = int(gen.get("n_ctx") or 0)
+                    caps.max_output = int((props.get("ui_settings") or {}).get("max_tokens") or 0)
+                    caps.vision = caps.vision or bool((props.get("modalities") or {}).get("vision"))
+                    if not caps.efforts:
+                        caps.efforts = ((props.get("chat_template_caps") or {})
+                                        .get("reasoning_effort_levels") or [])
+                except Exception:
+                    pass
+            caps.reachable = bool(entries or caps.model)
+            if not entries and not caps.model and self.model:
+                # Some non-standard servers omit /models but chat still works.
+                caps.model = self.model
+                caps.reachable = True
+        except ProviderHTTPError as e:
+            caps.error = f"HTTP {e.status}: {str(e)[:200]}"
         except Exception as e:  # dead tunnel / expired Colab URL lands here
             caps.error = f"{type(e).__name__}: {e}"[:200]
         caps.latency_ms = round((time.monotonic() - t0) * 1000, 1)
         return caps
 
-    async def chat(self, messages, *, temperature=0.2, max_tokens=1024) -> ChatResult:
-        t0 = time.monotonic()
+    def _body(self, messages, *, temperature, max_tokens, effort, stream=False,
+              tools=None, tool_choice=None) -> dict:
+        body = {"model": self.model, "messages": messages, "temperature": temperature,
+                "max_tokens": max_tokens}
+        chosen = normalize_effort(effort) if effort is not None else self.effort
+        if chosen and chosen != "off":
+            body["reasoning_effort"] = chosen
+        if tools:
+            body["tools"] = tools
+            if tool_choice:
+                body["tool_choice"] = tool_choice
+        if stream:
+            body["stream"] = True
+        return body
+
+    async def _resolve_model(self) -> str:
         model = self.model
         if not model:
             caps = await self.health()
             model = caps.model
             if not model:
                 raise RuntimeError(f"provider {self.name}: no model discovered and none configured")
-        body = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
-        resp = await self._call(lambda: _http("POST", f"{self.base_url}/chat/completions", body, self._headers(), self.timeout))
+            self.model = model
+        return model
+
+    async def chat(self, messages, *, temperature=0.2, max_tokens=1024,
+                   effort: str | None = None, tools=None, tool_choice=None, **kw) -> ChatResult:
+        t0 = time.monotonic()
+        model = await self._resolve_model()
+        body = self._body(messages, temperature=temperature, max_tokens=max_tokens,
+                          effort=effort, tools=tools, tool_choice=tool_choice)
+        body["model"] = model
+        resp = await self._call(lambda: self._with_key_retry(
+            lambda h: _http("POST", f"{self.base_url}/chat/completions", body, h, self.timeout)))
         choice = (resp.get("choices") or [{}])[0]
-        text = ((choice.get("message") or {}).get("content") or "")
+        msg = choice.get("message") or {}
+        text = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        tool_calls = msg.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            tool_calls = []
         return ChatResult(text=text, provider=self.name, model=model,
                           usage=resp.get("usage") or {},
-                          latency_ms=round((time.monotonic() - t0) * 1000, 1))
+                          latency_ms=round((time.monotonic() - t0) * 1000, 1),
+                          reasoning=reasoning or "", tool_calls=tool_calls)
 
-    async def chat_stream(self, messages, *, temperature=0.2, max_tokens=1024):
-        """SSE streaming (OpenAI-compatible). Falls back to plain chat on any error."""
-        model = self.model
-        if not model:
-            caps = await self.health()
-            model = caps.model
-            if not model:
-                raise RuntimeError(f"provider {self.name}: no model discovered")
-        body = {"model": model, "messages": messages, "temperature": temperature,
-                "max_tokens": max_tokens, "stream": True}
-        queue: asyncio.Queue = asyncio.Queue()
+    async def chat_stream(self, messages, *, temperature=0.2, max_tokens=1024,
+                          effort: str | None = None, **kw):
+        """SSE streaming (OpenAI-compatible) with key fallback before first token."""
+        model = await self._resolve_model()
+        body = self._body(messages, temperature=temperature, max_tokens=max_tokens,
+                          effort=effort, stream=True)
+        body["model"] = model
+        keys = self._keys()
+        start = min(self._active_key_idx, len(keys) - 1)
+        order = list(range(start, len(keys))) + list(range(0, start))
+        last_err: Exception | None = None
+        for idx in order:
+            queue: asyncio.Queue = asyncio.Queue()
 
-        def _produce():
-            try:
-                data = json.dumps(body).encode()
-                req = Request(f"{self.base_url}/chat/completions", data=data, method="POST",
-                              headers={"Content-Type": "application/json", **self._headers()})
-                with urlopen(req, timeout=self.timeout) as r:  # noqa: S310
-                    for raw in r:
-                        line = raw.decode(errors="replace").strip()
-                        if line.startswith("data:"):
-                            payload = line[5:].strip()
-                            if payload == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(payload)
-                                delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                                if delta:
-                                    queue.put_nowait(delta)
-                            except Exception:
-                                continue
-            except Exception as e:
-                queue.put_nowait(RuntimeError(str(e)))
-            finally:
-                queue.put_nowait(None)
+            def _produce(key=keys[idx]):
+                try:
+                    data = json.dumps(body).encode()
+                    req = Request(f"{self.base_url}/chat/completions", data=data, method="POST",
+                                  headers={"Content-Type": "application/json", **self._headers(key)})
+                    with urlopen(req, timeout=self.timeout) as r:  # noqa: S310
+                        for raw in r:
+                            line = raw.decode(errors="replace").strip()
+                            if line.startswith("data:"):
+                                payload = line[5:].strip()
+                                if payload == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(payload)
+                                    delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+                                    text = delta.get("content") or delta.get("reasoning_content") or ""
+                                    if text:
+                                        queue.put_nowait(text)
+                                except Exception:
+                                    continue
+                except urllib.error.HTTPError as e:
+                    if e.code in _KEY_RETRY_STATUS:
+                        queue.put_nowait(("__key_error__", e.code))
+                    else:
+                        queue.put_nowait(RuntimeError(f"HTTP {e.code}"))
+                except Exception as e:
+                    queue.put_nowait(RuntimeError(str(e)))
+                finally:
+                    queue.put_nowait(None)
 
-        task = asyncio.ensure_future(asyncio.to_thread(_produce))
-        got_any = False
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            if isinstance(item, RuntimeError):
-                if not got_any:
-                    raise item
-                break
-            got_any = True
-            yield item
-        await task
+            task = asyncio.ensure_future(asyncio.to_thread(_produce))
+            got_any = False
+            retry = False
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, tuple) and item and item[0] == "__key_error__":
+                    retry = True
+                    last_err = ProviderHTTPError(item[1], "stream rejected")
+                    break
+                if isinstance(item, RuntimeError):
+                    if not got_any:
+                        last_err = item
+                        retry = True
+                    break
+                got_any = True
+                yield item
+            await task
+            if got_any:
+                self._active_key_idx = idx
+                return
+            if not retry:
+                return
+        raise last_err or RuntimeError("all providers failed (stream)")
 
 
 @dataclass
@@ -208,10 +386,12 @@ class RouteRequest:
     needs_vision: bool = False
     needs_tools: bool = False
     privacy_local_only: bool = False  # never route sensitive evidence remotely
+    effort: str = ""                  # per-call reasoning effort override
+    purpose: str = ""                 # plan | analysis | summary | chat | ... (for usage stats)
 
 
 class ModelRouter:
-    """Health-aware fallback routing. Complexity: O(#providers) per route."""
+    """Health-aware fallback routing. Complexity: O(P log P) per route, P=#providers."""
 
     LOCAL_NAMES = {"mock", "local", "lmstudio", "ollama", "llamacpp"}
 
@@ -219,13 +399,21 @@ class ModelRouter:
         self.providers = providers
         self._health: dict[str, ModelCapabilities] = {}
         self.usage: dict[str, int] = {}
+        self.metrics: dict[str, dict] = {}
         self.preferred: str = ""  # pinned via TUI/CLI /models — like OpenCode model picker
+        self.effort_override: str = ""  # set by /effort (xhigh/max/low/off); empty = provider default
+        self.on_usage = None  # optional callback(provider, model, usage, latency_ms, purpose)
 
     async def refresh_health(self) -> dict[str, ModelCapabilities]:
         caps = await asyncio.gather(*(p.health() for p in self.providers), return_exceptions=True)
         for p, c in zip(self.providers, caps):
             self._health[p.name] = c if isinstance(c, ModelCapabilities) else ModelCapabilities(error=str(c))
         return dict(self._health)
+
+    def _real_healthy(self, privacy: bool = False) -> bool:
+        return any(p.name != "mock" and (not privacy or p.name in self.LOCAL_NAMES)
+                   and (self._health.get(p.name) or ModelCapabilities()).reachable
+                   for p in self.providers)
 
     def _score(self, p: Provider, req: RouteRequest) -> tuple[int, float]:
         caps = self._health.get(p.name)
@@ -238,28 +426,65 @@ class ModelRouter:
             penalty -= 100  # user-pinned server goes first (still health-gated above)
         if req.privacy_local_only and p.name not in self.LOCAL_NAMES:
             penalty += 1000
-        if req.complexity == "complex" and p.name in self.LOCAL_NAMES:
-            penalty += 1  # prefer stronger remote for hard reasoning, if healthy
-        if req.complexity == "simple" and p.name not in self.LOCAL_NAMES:
-            penalty += 1  # cheap/local first for simple work
+        if p.name == "mock" and self._real_healthy(req.privacy_local_only):
+            penalty += 500  # mock is only an explicit fallback when a real model is up
+        elif req.complexity == "complex" and p.name in self.LOCAL_NAMES and p.name != "mock":
+            penalty += 1    # prefer stronger remote for hard reasoning, if healthy
+        elif req.complexity == "simple" and p.name not in self.LOCAL_NAMES:
+            penalty += 1    # cheap/local-first for simple work when a local real model exists
         return (penalty, caps.latency_ms)
 
     def ordered(self, req: RouteRequest) -> list[Provider]:
         return sorted(self.providers, key=lambda p: self._score(p, req))
 
+    def _record(self, name: str, r: ChatResult | None = None, failed: bool = False,
+                purpose: str = ""):
+        m = self.metrics.setdefault(name, {"calls": 0, "failures": 0, "prompt_tokens": 0,
+                                           "completion_tokens": 0, "total_tokens": 0,
+                                           "latency_ms_total": 0.0, "last_latency_ms": 0.0})
+        if failed:
+            m["failures"] += 1
+            return
+        m["calls"] += 1
+        usage = (r.usage if r else {}) or {}
+        m["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+        m["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        m["total_tokens"] += int(usage.get("total_tokens") or 0)
+        if r:
+            m["latency_ms_total"] = round(m["latency_ms_total"] + r.latency_ms, 1)
+            m["last_latency_ms"] = r.latency_ms
+        self.usage[name] = self.usage.get(name, 0) + int(usage.get("total_tokens") or 0)
+        if usage and self.on_usage and r is not None:
+            try:
+                self.on_usage(name, r.model, usage, r.latency_ms, purpose)
+            except Exception:
+                pass
+
+    def _call_kw(self, req: RouteRequest, kw: dict) -> dict:
+        chosen = req.effort or self.effort_override
+        if chosen and "effort" not in kw:
+            kw = dict(kw)
+            kw["effort"] = chosen
+        return kw
+
     async def chat(self, messages, req: RouteRequest | None = None, **kw) -> ChatResult:
         req = req or RouteRequest()
         if not self._health:
             await self.refresh_health()
+        kw = self._call_kw(req, kw)
         last_err: Exception | None = None
         for p in self.ordered(req):
             try:
                 r = await p.chat(messages, **kw)
-                self.usage[p.name] = self.usage.get(p.name, 0) + int((r.usage or {}).get("total_tokens") or 0)
+                self._record(p.name, r, purpose=req.purpose)
                 return r
             except Exception as e:
                 last_err = e
-                self._health[p.name] = ModelCapabilities(model=getattr(p, "model", ""), error=str(e)[:200])
+                self._record(p.name, failed=True)
+                caps = self._health.get(p.name)
+                if caps:
+                    caps.error = str(e)[:200]
+                    caps.reachable = False
                 continue
         raise RuntimeError(f"all providers failed; last error: {last_err}")
 
@@ -268,6 +493,7 @@ class ModelRouter:
         req = req or RouteRequest()
         if not self._health:
             await self.refresh_health()
+        kw = self._call_kw(req, kw)
         last_err: Exception | None = None
         for p in self.ordered(req):
             got = False
@@ -276,11 +502,13 @@ class ModelRouter:
                     got = True
                     yield chunk
                 if got:
+                    self._record(p.name, ChatResult(text="", provider=p.name, model=""))
                     return
             except Exception as e:
                 last_err = e
                 if got:
                     return
+                self._record(p.name, failed=True)
                 continue
         raise RuntimeError(f"all providers failed (stream); last error: {last_err}")
 
@@ -295,11 +523,19 @@ def build_router(settings) -> ModelRouter:
             providers.append(srv.to_provider(timeout=settings.model_timeout))
     except Exception:
         pass
+    if getattr(settings, "offline", False):
+        # Offline/test mode: registry servers (explicitly added by the user) + mock only.
+        providers.append(MockProvider())
+        return ModelRouter(providers)
     for spec in settings.provider_envs():
         if spec["kind"] == "mock":
             providers.append(MockProvider())
         else:
             providers.append(OpenAICompatProvider(
                 spec["name"], spec["base_url"], spec.get("api_key"),
-                spec.get("model", ""), timeout=settings.model_timeout))
-    return ModelRouter(providers)
+                spec.get("model", ""), timeout=settings.model_timeout,
+                fallback_keys=spec.get("fallback_keys"),
+                effort=spec.get("effort", "")))
+    router = ModelRouter(providers)
+    router.preferred = getattr(settings, "default_provider", "") or ""
+    return router

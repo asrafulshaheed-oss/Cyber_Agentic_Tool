@@ -1,0 +1,9 @@
+Done. Assessment A-ed5a819dd5b8 finished (6 agent tasks).
+Assessment A-ed5a819dd5b8 — 6 finding(s):
+- [high] Directory listing enabled with sensitive files exposed (confidence 0.95, validated)
+- [high] Broken access control: sensitive user records exposed via API after login bypass (confidence 0.9, validated)
+- [high] Broken access control: sensitive user records exposed via API after login bypass (confidence 0.9, validated)
+- [high] SQL injection authentication bypass in JSON login API (/rest/user/login) (confidence 0.9, validated)
+- [low] Missing HTTP security headers (3) (confidence 0.95, validated)
+- [info] Public API endpoints discovered from client JavaScript (confidence 0.9, validated)
+Type /report for the full evidence-backed report.

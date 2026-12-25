@@ -1,4 +1,20 @@
+# Local secrets / runtime configuration (only .env.example is committed)
 .env
+.env.*
+!.env.example
+
+# Runtime data: SQLite database, conversations, reports, model registry, logs
 data/
+
+# Python / tooling caches and build output
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# OS/editor noise
+.DS_Store

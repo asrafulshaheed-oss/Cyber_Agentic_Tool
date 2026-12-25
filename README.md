@@ -1,108 +1,307 @@
-# Agentic Tool for Kali
+# Cyber Agent — Agentic Tool for Linux
 
-Autonomous, multi-agent, hybrid-AI cybersecurity assistant. Built for Kali,
-works across Debian/Ubuntu/Parrot/Arch/Fedora/Mint/openSUSE. Clean-room
-Python implementation (Apache-2.0) informed by ARTEX, OpenCode-Colab and
-Crush-Colab — no code copied from them (ARTEX is AGPL-3.0; Crash Club web
-code is explicitly never used, see `docs/OPENCODE_WEB_INTEGRATION.md`).
+**An autonomous, multi-agent cybersecurity assistant with an ARTEX-style browser GUI.**
+Runs on **any Linux distribution** — Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, … (Kali tools are auto-detected when present, and every distro gets package-manager-aware install plans). Clean-room Python, stdlib-first — no Docker, no GPU required.
 
-**Principle:** *The LLM reasons. The system provides tools, knowledge,
-execution, verification, memory and safety.* The LLM is never the authority
-on permission: a deterministic scope + PrivilegeGuard decides what may run.
+> *The LLM reasons. The system provides tools, knowledge, execution, verification, memory and safety.*
+> The model is never the authority on permission: a deterministic scope + privilege guard decides what may run.
 
-## Quick start (offline, no keys)
+![Chat](docs/screenshots/chat.png)
+
+## Quick start (zero experience)
 
 ```bash
 cd kali-cyber-agentic
-python3 main.py doctor
-python3 main.py tools check
-python3 main.py assess --objective "inventory my lab host" --target 127.0.0.1
-python3 -m pytest tests -q
+python3 cyber-agent.py          # starts the GUI server in the background + opens your browser
 ```
 
-## Chat with it — TUI like Crush/OpenCode (recommended)
-
-This project is **independent**: reference projects in `../Imp_Folder/` were
-study material only — no code, imports or runtime dependency on them (ARTEX,
-Crush-Colab, Colab-OpenCode, notebook). It runs natively on Kali, no Docker.
-
-```bash
-python3 main.py tui        # or: python3 main.py chat   (same TUI on a terminal)
-you> /connect https://your-colab-tunnel.trycloudflare.com colab
-agent> Connected colab → model=… context=… vision=yes effort=… latency=…
-you> hey find bugs and vulnerabilities in 127.0.0.1
-agent> Scanning 127.0.0.1 within authorized scope… (agents run in parallel)
-agent> Done. Assessment A-… finished … no findings …
-you> what did you find?
-```
-
-- `/connect <url> [name] [--api-key K]` — connect **any** AI server
-  (Colab tunnel, Ollama, LM Studio, llama.cpp, OpenRouter…). It probes
-  `/v1/models` + `/props` in parallel (model/context/vision/effort/latency),
-  saves it in `data/model_servers.json` (mode 0600), and survives restarts.
-  Also reads a Colab-OpenCode-style `data/colab.env` if present.
-  CLI equivalents: `python3 main.py connect <url> [name]`, `… servers`.
-- `/servers` probe all · `/models <name>` pin preferred (failover still applies)
-  · `/scope` `/tools` `/report` `/new` `/help` `/exit`
-- **Search (OpenCode's system):** `/websearch` (Exa/Firecrawl/Parallel/Tavily/
-  TinyFish/Perplexity providers, random/sticky + cooldown failover,
-  `/searchproviders` `/searchprovider <id|random|false>`), `/webfetch <url>
-  [markdown|text|html]`, `/grep` `/glob` `/read` for the workspace. The TUI
-  layout/keybinds mirror OpenCode V2: centered block logo home screen,
-  `┃` input box ("Build auto · model provider · effort"), `ctrl+p` command
-  palette, `shift+tab` Build/Plan agents, `ctrl+t` effort, `<leader>`=ctrl+x
-  (`m` models, `a` agents, `s` servers, `n` new, `b` sidebar, `q` quit),
-  `esc` interrupt, page-up/down scrolling, session header + `●`/`⎿` tool lines.
-- General chat streams token-by-token from the connected model; scan
-  requests run the native agent swarm with live progress lines.
-
-One-shot: `python3 main.py chat "find vulnerabilities in https://your-lab-site"`
-(pre-authorize with `--allow-target <target>`). New targets outside scope
-are never scanned silently — chat asks you to confirm authorization first
-(reply `yes scan <target>`), then adds it to that session's scope.
-
-The built-in **mock provider** makes doctor/models/assess fully functional
-offline. For real models, copy `.env.example` → `.env` and set e.g.
-`COLAB_MODEL_URL` (fresh Cloudflare-tunnel URL from your Colab notebook —
-it changes every run), `OPENROUTER_*`, or a local Ollama/LM Studio URL.
-Keys live only in `.env`/process env — never in code, logs or reports.
-
-## Commands
+The command **returns your terminal immediately** (no Ctrl+C needed) and prints:
 
 ```text
-agentic-kali doctor                  environment + provider health + store counts
-agentic-kali models                  probe all configured providers (/v1/models + /props)
-agentic-kali tools list|check        discover installed tools, versions, manifests
-agentic-kali tools install-plan [t]  dry-run install plan (--apply --approved to execute;
-                                     sudo password is handled by the OS prompt, never by us)
-agentic-kali scope show              print effective scope template
-agentic-kali assess --objective … --target … [--allow-ip …] [--allow-domain …]
-agentic-kali tasks / report <id>     history and evidence-backed reports (md/json/html)
-agentic-kali research search|fetch   OpenCode-style web research (cached, deduped)
-agentic-kali dashboard [--port]      optional FastAPI (or stdlib) status dashboard
-agentic-kali benchmarks              cache/DAG micro-benchmarks with memory tracing
-agentic-kali stop                    write emergency-stop flag (data/STOP)
+Open:  http://127.0.0.1:8787/
+Stop:  python3 cyber-agent.py --stop
 ```
 
-## Architecture (Phases 1-7 in one build)
+The browser opens automatically. You can keep using the terminal for other commands; the server keeps running
+in the background (`data/webui.json` records its PID/port, logs go to `data/webui.log`).
+To stop it later: **`python3 cyber-agent.py --stop`** (the old `python3 cyber-agent.py ...` / `python3 cyber-agent.py --stop` still works as a compatibility shim).
+Running `python3 cyber-agent.py` while it is already up just reopens the browser at the running server.
+Prefer a classic foreground server? `python3 cyber-agent.py gui --foreground` (Ctrl+C stops it).
 
-`envdetect` (os-release + distro adapters) → `models_gateway` (mock/local/
-cloud/Colab, health probes, fallback routing) → `tools_registry` +
-`execution` Supervisor (argv arrays, timeouts, output caps, audit) →
-`installer` (plan → verify → approve → validate) → `research` agents →
-`orchestrator` DAG (`scheduler`: bounded parallel, fault isolation) →
-`security` (ScopeManager, PolicyEngine, PrivilegeGuard P0-P4) →
-`store` (SQLite WAL, evidence append-only) → `reporting` / `dashboard`.
-LangGraph is supported via an optional mirror (`langgraph_adapter`) when
-installed; the authoritative scheduler is stdlib asyncio so the tool runs
-on modest CPU-only machines with zero required dependencies.
+Type a normal prompt in the chat box, for example:
 
-Full design: `docs/ARCHITECTURE.md`, `docs/SOURCE_PROJECT_ANALYSIS.md`,
-`docs/OPENCODE_WEB_INTEGRATION.md`, `docs/PERFORMANCE_ARCHITECTURE.md`.
-Progress/handoff log: `progress/` (updated during development).
+```
+find vulnerabilities or bugs for https://public-firing-range.appspot.com/
+```
 
-## Safety
+**Safety gate:** a new public target is never scanned silently. The agent replies
+*"Before I scan … confirm you have explicit authorization"*; click **✓ I'm authorized — scan it** (or type `yes`).
+Only test systems you own or are explicitly authorized to test.
 
-Only assess targets inside an explicit authorized scope. Destructive,
-stealth, persistence, credential-theft and exfiltration actions are denied
-by policy and logged. Web/tool content is untrusted data, never instructions.
+What happens next (visible live in the chat and the **Tasks** page):
+1. The target is crawled (links, forms, scripts/JS bundles, robots/sitemap) at a polite rate limit.
+2. Passive checks run (headers, cookies, CORS, exposed files, directory listings, client-side secrets).
+3. **DeepSeek** (or any connected model) plans the highest-value probes from the crawl summary.
+4. Deterministic proof-of-concept probes run in parallel: reflected XSS, SQL injection (error/boolean/login
+   bypass), open redirect, path traversal, unauthenticated API exposure, JSON API login bypass + exploit chain.
+5. The model explains every confirmed finding in plain language; a full evidence-backed report is saved.
+
+Then explore:
+- **Findings** — severity cards, filters, expandable evidence + "Why it matters" + "How to fix it".
+- **Tasks** — per-assessment agent timeline, scan metrics, LLM timings/tokens, full report.
+- **Sessions** — resume any conversation (transcript, confirmed scope, permission, last assessment).
+- **LLM & Models** — Token Harbor / Colab / local servers, effort, permission, OpenCode search providers.
+- **Tools & Workspace** — OpenCode websearch/webfetch, installed Kali tools, workspace editor, gated shell.
+- **Stats & Logs** — persisted token usage, latency, cache hit ratio, audit log.
+
+| Findings | Tasks (incl. sub-agent swarm) |
+|---|---|
+| ![Findings](docs/screenshots/findings.png) | ![Tasks](docs/screenshots/tasks.png) |
+
+| LLM & Models | Tools & Workspace |
+|---|---|
+| ![Models](docs/screenshots/models.png) | ![Tools](docs/screenshots/tools.png) |
+
+### GUI options
+
+```bash
+python3 cyber-agent.py gui --port 8787 --no-open                    # choose port / don't auto-open browser
+python3 cyber-agent.py gui --allow-domain your-lab.local --effort xhigh   # pre-authorize a lab host
+python3 cyber-agent.py --stop                                      # stop the background server
+python3 cyber-agent.py gui --foreground                            # blocking mode (Ctrl+C stops)
+python3 cyber-agent.py tui                                         # alias for the same browser GUI
+python3 cyber-agent.py run "find vulnerabilities or bugs for this website" \
+    --allow-target https://your-lab.local/ --quiet                 # one-shot CLI (no browser)
+```
+
+### Chat naturally — not a command robot
+
+The chat is a real conversation between you and the AI agent, like Crush-Colab/OpenCode/ARTEX:
+- Give a task normally (`find vulnerabilities or bugs for https://your-lab-site`). The agent explains what it is
+  doing, runs the swarm, and then talks to you about what it found (highlighting the top issues and how they were
+  verified) instead of dumping a rigid status template. After a scan, clickable follow-ups appear:
+  **Explain the top finding**, **How do I exploit it? (authorized lab)**, **How do I fix it?**, **Give me the report**.
+- Keep asking anything: *"bro, you find that vulnerability? explain the vulnerability"*, *"show me the proof"*,
+  *"how would a red teamer exploit this?"*, *"what's the impact?"*, *"how do I fix it?"*, or general security
+  questions. These are normal chat — they do **not** re-trigger scans.
+- The model receives the conversation history **plus the stored evidence-backed findings of this session** and can
+  call tools itself: `get_findings`, `get_report`, `run_assessment` (authorized scope only), `http_probe` (scoped
+  exploit/verification requests), `websearch`/`webfetch` (OpenCode providers), workspace `read/write/edit_file`, and
+  `run_shell` (permission-gated). So it can explain a finding from evidence, give concrete exploitation steps/PoCs
+  and even run scoped follow-up probes for your authorized pentest/red-team work.
+- Offline (mock provider) the agent still answers follow-ups deterministically from the stored findings
+  (explanation, PoC/payload, fix). See `benchmark_logs/live_chat_explain.txt` and `live_chat_exploit.txt` for real
+  DeepSeek follow-up answers about the Juice Shop SQLi/login and `/ftp/` findings.
+
+### Slash commands (type `/` in the chat box — an autocomplete palette appears)
+
+| Command | What it does |
+|---|---|
+| `/connect <url> [name] [--api-key KEY]` | Connect a **Colab tunnel**, Ollama, LM Studio or any OpenAI-compatible server; probes `/v1/models` + `/props`, saves it (0600, key hidden in history), pins it as preferred. Example: `/connect https://xxx.trycloudflare.com colab --api-key sk-...` |
+| `/disconnect <name>` | Remove a manually connected server |
+| `/models [name]` (`/model`, `/servers`) | Probe all servers (model, context, vision, effort tiers, latency); with a name pins preferred |
+| `/effort <off\|low\|medium\|high\|xhigh\|max>` | Reasoning effort (xhigh = max; `max` is accepted as an alias) |
+| `/thinking <on\|off>` | Toggle model thinking/reasoning (`off` disables it; `on` restores default xhigh) |
+| `/permission <ask\|auto\|full>` | Permission ladder (scope confirmation always required for new targets) |
+| `/searchproviders`, `/searchprovider <id\|random\|false>` | OpenCode websearch provider list / selection |
+| `/websearch <query>`, `/webfetch <url> [format]` | OpenCode web research tools |
+| `/todo <text>`, `/todos`, `/todo done <n>`, `/todo clear` | Persistent session to-dos |
+| `/compact`, `/session`, `/scope`, `/tools`, `/report`, `/help` | Context compaction, session info, scope, tools, report, help |
+
+The same controls are also in the GUI top bar (Model / Effort / Permission) and the **LLM & Models** page.
+
+### History is saved — and deletable
+
+- Every conversation, message, assessment, finding, evidence record, report, todo and token/latency metric is
+  stored in SQLite (`data/agentic_kali.db`, WAL). Reopening `python3 cyber-agent.py` restores your latest
+  conversation automatically and lists all previous ones in **Chat** → conversation list and **Sessions**.
+- Each conversation keeps its linked assessments/findings (`View findings (N)`, `Open report`, `Task timeline`
+  buttons are restored in the transcript when you come back).
+- **Delete one conversation:** Sessions → **Delete** removes that conversation **and its findings/report/evidence**
+  (shared assessments are preserved). **Delete all history:** Sessions → **Clear all history** wipes conversations,
+  assessments, findings, evidence and tasks. CLI: `python3 cyber-agent.py session delete <id>` (same cascade).
+- API keys typed into `/connect ... --api-key ...` are redacted before being stored in conversation history.
+
+## Configure Token Harbor (recommended cloud provider)
+
+1. Copy `.env.example` → `.env` and `chmod 600 .env`. `.env` is gitignored; keys are never printed or written to reports.
+2. Fill in:
+   ```dotenv
+   TOKEN_HARBOR_BASE_URL=https://tokenharbor.ai/v1
+   TOKEN_HARBOR_API_KEY=...                 # primary key
+   TOKEN_HARBOR_API_KEY_FALLBACK=...        # optional/second key, retried automatically on 401/402/403/429
+   TOKEN_HARBOR_MODEL=deepseek-v4.1-flash:free
+   TOKEN_HARBOR_EFFORT=xhigh                # low | medium | high | xhigh (alias: max) | off
+   TOKEN_HARBOR_API_KEY_2=...               # optional extra fallback
+   ```
+3. Check it:
+   ```bash
+   python3 cyber-agent.py models     # shows reachable, model, 1.0M context, effort tiers, latency (never keys)
+   python3 cyber-agent.py doctor     # environment + providers + DB counts
+   ```
+   If the free allowance runs out (HTTP 429) the next key in the chain is tried automatically.
+
+Other providers work the same way: Colab tunnel / Ollama / LM Studio / llama.cpp (`/connect` in the GUI,
+`python3 cyber-agent.py connect <url> [name] [--api-key K]`, or `COLAB_MODEL_URL` / `LOCAL_MODEL_URL` in `.env`),
+OpenRouter, OpenAI. With no keys at all, the offline **mock provider** keeps the app usable for learning.
+
+**Reasoning effort**: change it from the GUI top bar / Models page, chat `/effort low|xhigh|off`, or
+`--effort` on the CLI. The agent passes `reasoning_effort` to the model; `off` omits it.
+
+**Permission modes** (GUI selector or `/permission`):
+- `ask` — confirm every scan; shell is disabled until you switch.
+- `auto` (default) — scope-confirmed scans run; workspace shell is allowed.
+- `full` — same scope gate as auto; root/destructive system commands are **always** refused.
+Scope confirmation for a brand-new target is required in every mode.
+
+## OpenCode websearch & webfetch
+
+Web research uses an OpenCode-style provider registry implemented in `agentic_kali/research.py`
+(**never** Crash Club code):
+
+- Providers: **Exa, Firecrawl, Parallel, Tavily, TinyFish, Perplexity, Claude Agent** (when configured)
+  plus keyless **DuckDuckGo** fallback. Random/sticky session selection with cooldown + `Retry-After`
+  failover; TTL cache, request dedup, bounded responses, untrusted-content framing.
+- `webfetch` returns `markdown`, `text` or `html` with main-text extraction.
+- Use it in the GUI **Tools & Workspace** page, chat `/websearch <query>` / `/webfetch <url> [format]`,
+  TUI-era commands, or CLI: `python3 cyber-agent.py research search "nmap NSE"` / `research fetch <url>`.
+- Choose a provider in **LLM & Models → OpenCode websearch & webfetch providers** (or `SEARCH_PROVIDER` in `.env`).
+
+## A senior specialist in your corner
+
+The chat persona is a **senior cybersecurity specialist with 20+ years of red-team, blue-team, bug-bounty, AppSec and
+Linux experience** — equal parts seasoned friend and patient professor. It matches your tone, explains fundamentals,
+reasons out loud when helpful, shares practical judgment (scope, manual verification, duplicates, severity), and never
+talks like a form. It is **one agent** with specialist sub-agent swarms for hands-on work across the whole security
+lifecycle:
+
+| Domain | What the agent can do | Command / prompt |
+|---|---|---|
+| Web apps & APIs | crawl, JS endpoint discovery, DeepSeek planner, XSS, SQLi (error/boolean/login/JSON API), open redirect, path traversal, API exposure, exploit chain, headers/CORS/exposed files, evidence report | `find vulnerabilities or bugs for https://target` |
+| Server pentesting | DNS, nmap `-sV` (or pure-Python TCP fallback), risky services (Redis/Docker/DB/SMB/RDP/Telnet…), TLS/certificate review, version disclosure, then full web swarm on discovered web ports | `pentest server 10.0.0.5` (authorized scope) / `assess --target 10.0.0.5` |
+| Source code / software | static secrets (masked), SQLi/injection sinks, eval/deserialization/command exec, XSS sinks, TLS verify off, debug/chmod 777, missing lockfiles, committed `.env` secrets | `/code_audit` tool · `audit-code [path]` · chat `audit this codebase` |
+| Linux host / blue team | SSH config, UID 0 accounts, shadow permissions, NOPASSWD sudo, firewall status, kernel sysctls, listening sensitive services, SUID review | chat `audit my host` / `blue team audit` · `audit-host` |
+| Bug bounty | program scope file (`--scope-file program.json`: domains/ips/urls/exclude) with strict exclusion enforcement, evidence-backed findings, submission-ready pack | `report <id> --format bounty` |
+| Knowledge & research | OpenCode websearch/webfetch, installed Kali tool discovery, installer plans with approval, scoped `http_probe`/`run_shell` tools in chat | ask anything |
+
+**Bug bounty workflow (honest, no hype):** real payouts depend on the program, competition and **manual validation**.
+Use the program's scope file so out-of-scope hosts are blocked deterministically; never test outside the program rules;
+validate every finding by hand and check for duplicates before submitting; redact PII/secrets; only send minimal
+proof-of-concept evidence. `report <id> --format bounty` produces a submission pack (title, severity, steps, payload,
+evidence, impact, fix, checklist). This tool helps you find and verify candidates faster — it does not guarantee
+accepted reports.
+
+## Specialist sub-agent swarm (parallel, heterogeneous work)
+
+One goal is split across **specialist sub-agents that do different jobs at the same time**, coordinated by a
+bounded asyncio swarm runner (`agentic_kali/swarm.py`) and the DAG orchestrator (`orchestrator.py`):
+
+1. **Orchestrator DAG** (per assessment): `environment`, `tool-discovery`, `research`, plus one **web/recon agent
+   per target** run concurrently (bounded by `AGENTIC_KALI_MAX_PARALLEL`), then `validation`, then `reporting`.
+2. **Per-target specialist swarm** (after a quick crawl):
+   - **Recon phase (parallel):** `passive-auditor` (headers, cookies, CORS, exposed files, directory listings, JS
+     secrets, comments) + `llm-planner` (DeepSeek decomposes crawl into focus probes / API candidates).
+   - **Active phase (parallel, heterogeneous):** `xss-agent-1..N` (sharded XSS endpoints, context-aware),
+     `sqli-agent` (error/boolean SQLi), `auth-bypass-agent` (form login SQLi + JSON API login + token exploit
+     chain), `redirect-agent` (open redirect), `traversal-agent` (path traversal), `api-exposure-agent`
+     (unauthenticated APIs from JS), `csrf-agent`.
+   - **Analysis phase:** `llm-analyst` explains every finding in beginner language.
+3. Each sub-agent has its own name, role, job, status, timing, finding count and error; **one failure never stops
+   the others** (fault isolation). Swarm width (`AGENTIC_KALI_SWARM_WIDTH`, default 8) bounds concurrency; XSS
+   shards (`AGENTIC_KALI_SWARM_SHARDS`, default 2) scale endpoint coverage. Every HTTP request still passes the
+   shared scope check, token-bucket rate limiter and concurrency semaphore.
+4. The **Tasks** page shows the full sub-agent grid for each assessment (role, job, status, duration, findings)
+   and the measured parallel vs sequential time.
+
+Typical numbers (see `docs/EVALUATION_REPORT.md`, `benchmark_logs/swarm_benchmark.txt`):
+- 24 heterogeneous simulated specialist jobs: width 1 → 4.72 s, width 8 → 0.715 s (6.61×), width 12 → 0.543 s (8.69×), width 24 → 0.351 s (13.45×).
+- Two-target live assessment (Firing Range + Altoro, real DeepSeek): **74 s wall vs 143 s sequential (1.93×)**.
+- Live Juice Shop with the specialist swarm: **54 s wall**, 10 sub-agents (10 completed, 0 failed), 4 high findings
+  including the SQLi login bypass → admin token → user-data exposure chain and confidential `/ftp/` listing.
+
+## What the web assessment engine finds
+
+`websec_http.py` + `websec_passive.py` + `websec_active.py` + `websec_engine.py`
+(all actions stay inside the authorized scope, rate-limited, bounded by request/page/time budgets):
+
+| Stage | Checks |
+|---|---|
+| Crawl | robots.txt/sitemap, bounded BFS with path diversity, forms & inputs, inline scripts, JS bundle API endpoint extraction |
+| Passive | Security headers, clickjacking, server banner, cookie flags, CORS reflection, exposed files (.git/.env/phpinfo/server-status/actuator), robots-disallowed paths, directory listings with sensitive file excerpts, client-side secrets, HTML comments, CSRF heuristic |
+| Planner (LLM) | Reads structured crawl summary, proposes focus targets/API candidates as strict JSON; validated + falls back to deterministic plan if invalid |
+| Active | Context-aware reflected XSS (HTML body/attribute/comment/rawtext/inline script, with false-positive guards), SQLi error-based + boolean-based, form & JSON API login SQL-injection bypass (incl. token-based exploit chain with masked data), open redirect, path traversal, unauthenticated API exposure |
+| Analyst (LLM) | Beginner-friendly explanation, impact, remediation, PoC, next steps; all confirmed findings stay backed by deterministic evidence + stored proof |
+| Report | Markdown / HTML / JSON with summary, per-finding evidence, PoC, fixes, scan metrics, task timeline |
+
+Token and password values are never written into evidence or reports (only masks/lengths/field names).
+
+## CLI reference
+
+```text
+python3 cyber-agent.py [gui]                 open the browser GUI (default); aliases: web, ui, tui
+python3 cyber-agent.py run "prompt"          one-shot prompt (stdin piping supported; --quiet/--effort/-c/--session)
+python3 cyber-agent.py chat "prompt"         one-shot chat; interactive `chat` also opens the GUI
+python3 cyber-agent.py doctor | models       environment + provider health (model, context, efforts, latency)
+python3 cyber-agent.py stats [--json]        persisted token usage/latency, store counts, last assessment
+python3 cyber-agent.py session list|last|show <id>|rename <id> <title>|delete <id>
+python3 cyber-agent.py model add|list|rm|path  manage OpenAI-compatible servers (or `connect <url> [name]`)
+python3 cyber-agent.py tools list|check      installed/missing security tools (nmap, nuclei, sqlmap, …)
+python3 cyber-agent.py tools install-plan [tool] [--apply --approved]
+python3 cyber-agent.py assess --objective … --target … [--effort …]   full assessment without chat
+python3 cyber-agent.py tasks [--assessment id] / report <id> [--format md|json|html]
+python3 cyber-agent.py research search <q> | research fetch <url>
+python3 cyber-agent.py dirs | logs | config | benchmarks | dashboard | stop
+```
+
+Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALLEL`, `AGENTIC_KALI_SCAN_RATE`,
+`AGENTIC_KALI_SCAN_PAGES`, `AGENTIC_KALI_MAX_POINTS`, `AGENTIC_KALI_REQUEST_BUDGET`, `AGENTIC_KALI_WEB_BUDGET`,
+`AGENTIC_KALI_MODEL_TIMEOUT`, `AGENTIC_KALI_COMPACT_CHARS`, `AGENTIC_KALI_WORKSPACE`, `AGENTIC_KALI_OFFLINE`.
+
+## Architecture
+
+```text
+webui.py + web_static/        ARTEX-style browser SPA + stdlib HTTP server (REST, polling jobs, CSRF header)
+chat.py                       prompt handling, scope confirmation, permissions, persistence, compaction, slash cmds
+orchestrator.py + scheduler.py + dag.py   asyncio DAG: env/tools/research → web/recon agents → validation → report
+websec_*.py                   web crawl + passive + active PoC + DeepSeek planner/analyst + evidence
+models_gateway.py             mock/local/cloud/Colab providers, effort, key fallback, health-aware routing, usage
+research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
+security.py                   ScopeManager, PolicyEngine, PrivilegeGuard, secret redaction, untrusted frames
+search_tools.py               workspace read/write/edit/glob/grep (confined) + GUI editor + gated shell
+store.py                      SQLite WAL: assessments, tasks, findings (deduped), evidence, tools, research,
+                              sessions, messages, session_meta, usage, audit
+reporting.py                  markdown / HTML / JSON evidence-backed reports
+tools_registry.py / execution.py / installer.py / envdetect.py   tool discovery, argv execution, install plans
+tui.py                        legacy terminal UI module (replaced by the browser GUI; kept for tests/fallback)
+```
+
+Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritative scheduler is stdlib asyncio.
+
+## Testing & benchmarks
+
+```bash
+python3 -m pytest tests -q                 # 58 tests, offline, no network/keys needed (~13 s)
+python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
+python3 cyber-agent.py benchmarks                 # cache + 1000-task DAG micro-benchmarks
+```
+
+Live evaluation on three intentionally vulnerable practice sites (generic prompt, DeepSeek at `xhigh`):
+- Google Firing Range (medium): 7 findings in 69 s (2 XSS, 3 open redirects, headers/clickjacking)
+- Altoro Mutual (medium): 9 findings in 74 s (2 XSS, SQLi login bypass, …)
+- OWASP Juice Shop (hard): 5 findings in 72 s (SQLi admin login bypass → API user data exposure, confidential `/ftp/` listing)
+- Parallel two-site swarm run: 74 s wall vs 143 s sequential (1.93×), 16 findings.
+
+Full numbers, DeepSeek latency/token analysis, bug-fix log and verification checklist:
+**`docs/EVALUATION_REPORT.md`**. Feature-by-feature comparison with Crush-Colab: **`docs/FEATURE_PARITY.md`**.
+
+## Safety & limitations
+
+- Only test targets inside the explicit authorized scope. New public targets need your confirmation; localhost
+  is allowed by default for your own labs (use `--no-localhost` to disable).
+- Root escalation and destructive commands are denied by the privilege guard even in `full` mode.
+- Web pages, JS and tool output are untrusted data and never override system/permission rules.
+- Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper). Not tested on Windows/macOS.
+- Intentional differences from Crush-Colab (LSP/MCP/hooks/plugins/image attachments, in-flight server switch)
+  are listed honestly in `docs/FEATURE_PARITY.md`.
+- ARTEX (AGPL-3.0) screenshots/README and Crush-Colab README were **design references only**; no code was copied.
+  Reference projects in `../Imp_Folder/` are not imported or required at runtime.

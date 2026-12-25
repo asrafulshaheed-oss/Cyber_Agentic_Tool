@@ -1,0 +1,19 @@
+# Scheduler swarm benchmark: 12 tasks x 0.25s simulated I/O, median of 3 runs
+max_parallel |  median_s |  speedup | efficiency
+           1 |     3.006 |    1.00x |     100.0%
+           2 |     1.503 |    2.00x |     100.0%
+           4 |     0.752 |    4.00x |     100.0%
+           6 |     0.501 |    6.00x |     100.0%
+           8 |     0.501 |    6.00x |      75.0%
+
+# Fault isolation check (scheduler dependency graph)
+{'elapsed_s': 0.101, 'good': 'completed', 'bad': 'failed', 'child': 'blocked', 'sibling': 'completed', 'isolated': True}
+
+# Specialist sub-agent swarm: 24 heterogeneous jobs (0.05s..0.35s), median of 3 runs
+ swarm width |  median_s |  speedup | efficiency | max_conc
+           1 |     4.722 |    1.00x |     100.0% |        1
+           2 |     2.467 |    1.91x |      95.7% |        2
+           4 |     1.296 |    3.64x |      91.1% |        4
+           8 |     0.715 |    6.61x |      82.6% |        8
+          12 |     0.543 |    8.69x |      72.4% |       12
+          24 |     0.351 |   13.45x |      56.0% |       24

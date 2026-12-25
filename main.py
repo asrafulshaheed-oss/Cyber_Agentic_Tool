@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Entry point: python main.py doctor | python main.py assess ..."""
+"""Compatibility shim — the real entry point is now `cyber-agent.py`.
+
+`python3 main.py ...` keeps working (including `python3 main.py --stop`).
+"""
 import sys
 from pathlib import Path
 

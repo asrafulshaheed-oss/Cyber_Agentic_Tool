@@ -1,0 +1,1128 @@
+"""ARTEX-style browser GUI backend for Agentic Tool for Kali (stdlib only).
+
+Serves a single-page app (web_static/) and a small JSON API over localhost.
+No extra dependencies are required: a threaded HTTP server plus one asyncio
+event-loop thread drives ChatSession/Orchestrator/WebSecEngine jobs.
+
+Security: binds 127.0.0.1 by default, mutating requests require the custom
+header `X-Requested-With: agentic-kali` (blocks cross-site form CSRF), and
+scope/permission checks remain in ChatSession/PolicyEngine (the browser is
+never trusted for authorization).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import signal
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .config import Settings
+from .model_registry import ModelRegistry, ModelServer
+from .models_gateway import build_router, normalize_effort
+from .reporting import build_report, to_html, to_markdown
+from .search_tools import WorkspaceError, read_file, write_file
+from .security import Scope, scope_from_file
+
+_STATIC = Path(__file__).resolve().parent / "web_static"
+_BASH_BLOCK_RE = re.compile(
+    r"(?i)(^|[;&|(]\s*)(sudo|su|doas|pkexec|runuser)\b|"
+    r"(rm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)|mkfs(\.|\s|$)|dd\s+if=|shutdown|reboot|halt|poweroff)")
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def _normalize_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if url and "://" not in url:
+        url = "http://" + url
+    if url.endswith("/v1/chat/completions"):
+        url = url[: -len("/chat/completions")]
+    if url and not url.endswith("/v1"):
+        url = url + "/v1"
+    return url
+
+
+def _task_metrics(tasks: list[dict]) -> list[dict]:
+    metrics = []
+    for t in tasks:
+        raw = t.get("result_json")
+        if not raw or t.get("agent_type") != "web":
+            continue
+        try:
+            res = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        if isinstance(res, dict) and res.get("statistics"):
+            metrics.append(res["statistics"])
+    return metrics
+
+
+class WebUIService:
+    """Shared state for the browser GUI. Async methods run on `self.loop`."""
+
+    def __init__(self, settings: Settings | None = None, default_targets: list[str] | None = None,
+                 effort: str = "", scope_file: str = ""):
+        from .cli import build_runtime
+        self._build_runtime = build_runtime
+        self.settings = settings or Settings()
+        self.default_targets = list(default_targets or [])
+        self.effort = normalize_effort(effort) if effort else ""
+        self.permission = "auto"
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._scope_template = Scope(allow_localhost=True)
+        if scope_file:
+            try:
+                self._scope_template = scope_from_file(scope_file, allow_localhost=False)
+            except Exception as e:
+                self._scope_template = Scope(allow_localhost=True)
+                self.scope_file_error = f"{type(e).__name__}: {e}"
+        else:
+            self.scope_file_error = ""
+        self.root_ctx = build_runtime(self.settings, self._fresh_scope())
+        self._apply_default_scope(self.root_ctx)
+        self.root_ctx.default_targets = self.default_targets
+        if self.effort:
+            self.root_ctx.router.effort_override = self.effort
+        self.store = self.root_ctx.store
+        self.sessions: dict[str, dict] = {}
+        self.jobs: dict[str, dict] = {}
+        self.preferred = getattr(self.root_ctx.router, "preferred", "") or ""
+        self._models_cache = {"ts": 0.0, "data": None}
+        self._models_lock = asyncio.Lock()
+        self._tools_cache = {"ts": 0.0, "data": None}
+
+    # -- helpers -----------------------------------------------------------
+    def run_async(self, coro, timeout: float = 60.0):
+        if self.loop is None:
+            return asyncio.run(coro)
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+
+    def _apply_default_scope(self, ctx) -> None:
+        """Add CLI pre-authorized targets (--allow-target/--allow-domain/--allow-ip)
+        to a session's scope. Hostnames are also allow-listed so http↔https
+        redirects on that same pre-authorized host work."""
+        if not self.default_targets:
+            return
+        from .chat import _add_to_scope
+        scope = ctx.scope_manager.scope
+        for t in self.default_targets:
+            try:
+                _add_to_scope(ctx, t)
+                if t.startswith(("http://", "https://")):
+                    host = (urllib.parse.urlsplit(t).hostname or "").lower()
+                    if host and host not in scope.allowed_domains:
+                        scope.allowed_domains.append(host)
+            except Exception:
+                pass
+
+    def _chat_model_changed(self, prefer: str | None = None) -> None:
+        """Called by ChatSession after /connect or /disconnect (keeps GUI + all sessions in sync)."""
+        if prefer:
+            self.preferred = prefer
+        self._rebuild_routers(prefer=self.preferred or None)
+
+    def _fresh_scope(self) -> Scope:
+        t = self._scope_template
+        return Scope(allowed_ips=list(t.allowed_ips), allowed_domains=list(t.allowed_domains),
+                     allowed_urls=list(t.allowed_urls), allow_localhost=t.allow_localhost,
+                     rate_limit_per_sec=t.rate_limit_per_sec, exclusions=list(t.exclusions),
+                     window_start=t.window_start, window_end=t.window_end)
+
+    def _new_ctx(self):
+        ctx = self._build_runtime(self.settings, self._fresh_scope())
+        self._apply_default_scope(ctx)
+        ctx.default_targets = self.default_targets
+        ctx.router.effort_override = self.effort
+        if self.preferred:
+            ctx.router.preferred = self.preferred
+        # Hooks so slash commands typed in chat update the whole GUI/service.
+        ctx.on_model_config_changed = self._chat_model_changed
+        ctx.on_preferred_model_changed = self.prefer_model
+        ctx.on_effort_changed = self.set_effort
+        ctx.on_permission_changed = self.set_permission
+        ctx.on_search_provider_changed = self.set_search_provider
+        return ctx
+
+    async def _entry(self, session_id: str | None) -> dict:
+        from .chat import ChatSession
+        if session_id and session_id in self.sessions:
+            return self.sessions[session_id]
+        if session_id:
+            if not self.store.get_session(session_id):
+                raise KeyError(f"session not found: {session_id}")
+            ctx = self._new_ctx()
+            chat = ChatSession(ctx, emit=lambda *a: None, session_id=session_id)
+        else:
+            ctx = self._new_ctx()
+            chat = ChatSession(ctx, emit=lambda *a: None)
+            chat.permission = self.permission
+        entry = {"ctx": ctx, "session": chat, "lock": asyncio.Lock()}
+        if session_id:
+            self.sessions[session_id] = entry
+        return entry
+
+    def _rebuild_routers(self, prefer: str | None = None) -> None:
+        def rebuild(ctx):
+            old = ctx.router
+            new = build_router(self.settings)
+            new.effort_override = self.effort or getattr(old, "effort_override", "")
+            new.preferred = prefer or self.preferred or getattr(old, "preferred", "")
+            try:
+                new.on_usage = ctx.store.add_usage
+            except Exception:
+                pass
+            ctx.router = new
+        rebuild(self.root_ctx)
+        for entry in list(self.sessions.values()):
+            try:
+                rebuild(entry["ctx"])
+            except Exception:
+                pass
+        self._models_cache["ts"] = 0.0
+
+    def _provider_default_effort(self) -> str:
+        for spec in self.settings.provider_envs():
+            if spec["name"] == "token_harbor" and spec.get("effort"):
+                return spec["effort"]
+        for spec in self.settings.provider_envs():
+            if spec.get("effort"):
+                return spec["effort"]
+        return "xhigh"
+
+    # -- model servers / settings ------------------------------------------
+    async def get_models(self, force: bool = False) -> dict:
+        async with self._models_lock:
+            now = time.time()
+            if not force and self._models_cache["data"] and now - self._models_cache["ts"] < 45:
+                return self._models_cache["data"]
+            router = self.root_ctx.router
+            try:
+                health = await asyncio.wait_for(router.refresh_health(), timeout=25)
+            except Exception:
+                health = dict(getattr(router, "_health", {}) or {})
+            env_names = {s["name"] for s in self.settings.provider_envs()}
+            providers = []
+            for p in router.providers:
+                c = health.get(p.name) or (getattr(router, "_health", {}) or {}).get(p.name)
+                providers.append({
+                    "name": p.name,
+                    "kind": "mock" if p.name == "mock" else ("env" if p.name in env_names else "registry"),
+                    "reachable": bool(c and c.reachable),
+                    "model": (c.model if c else "") or getattr(p, "model", ""),
+                    "context_window": int(c.context_window if c else 0),
+                    "vision": bool(c.vision if c else False),
+                    "efforts": list(c.efforts if c else []),
+                    "latency_ms": float(c.latency_ms if c else 0.0),
+                    "error": (c.error if c else "") or "",
+                    "preferred": p.name == (self.preferred or router.preferred),
+                })
+            try:
+                svc = getattr(getattr(self.root_ctx, "research", None), "web", None)
+                svc = getattr(svc, "service", None)
+                if svc is None:
+                    from .research import WebSearchService
+                    svc = WebSearchService(data_dir=self.settings.data_dir)
+                sprov = {"selection": svc.selection if svc.selection is not False else "false",
+                         "status": svc.status()}
+            except Exception as e:
+                sprov = {"selection": "", "status": [], "error": str(e)[:120]}
+            data = {
+                "providers": providers,
+                "preferred": self.preferred or router.preferred,
+                "effort": self.effort or self._provider_default_effort(),
+                "effort_override": self.effort,
+                "default_effort": self._provider_default_effort(),
+                "effort_options": ["off", "low", "medium", "high", "xhigh"],
+                "permission": self.permission,
+                "search": sprov,
+            }
+            self._models_cache = {"ts": now, "data": data}
+            return data
+
+    async def connect_model(self, url: str, name: str = "", api_key: str = "") -> dict:
+        url = _normalize_url(url)
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        reg = ModelRegistry(self.settings.data_dir)
+        name = (name or "").strip() or f"server-{len(reg.load()) + 1}"
+        srv = ModelServer(name=name, base_url=url, api_key=api_key or "")
+        reg.add(srv)
+        self.preferred = name
+        self._rebuild_routers(prefer=name)
+        data = await self.get_models(force=True)
+        prov = next((p for p in data["providers"] if p["name"] == name), None)
+        if prov and prov["reachable"] and prov["model"]:
+            srv.model = prov["model"]
+            reg.add(srv)
+        return {"ok": bool(prov and prov["reachable"]), "provider": prov, "models": data}
+
+    def prefer_model(self, name: str) -> dict:
+        names = [p.name for p in self.root_ctx.router.providers]
+        if name not in names:
+            raise ValueError(f"unknown model server: {name}")
+        self.preferred = name
+        self.root_ctx.router.preferred = name
+        for entry in self.sessions.values():
+            entry["ctx"].router.preferred = name
+        self._models_cache["ts"] = 0.0
+        return {"preferred": name}
+
+    def remove_model(self, name: str) -> dict:
+        reg = ModelRegistry(self.settings.data_dir)
+        before = {s.name for s in reg.load()}
+        if name not in before:
+            raise ValueError("only manually connected servers can be removed")
+        reg.remove(name)
+        if self.preferred == name:
+            self.preferred = ""
+        self._rebuild_routers(prefer=self.preferred or None)
+        return {"removed": name}
+
+    def set_effort(self, effort: str) -> dict:
+        e = normalize_effort(effort)
+        if e not in ("off", "low", "medium", "high", "xhigh"):
+            raise ValueError("effort must be off|low|medium|high|xhigh|max")
+        self.effort = e
+        self.root_ctx.router.effort_override = e
+        for entry in self.sessions.values():
+            entry["ctx"].router.effort_override = e
+        self._models_cache["ts"] = 0.0
+        return {"effort": e}
+
+    def set_permission(self, mode: str) -> dict:
+        if mode not in ("ask", "auto", "full"):
+            raise ValueError("permission must be ask|auto|full")
+        self.permission = mode
+        for entry in self.sessions.values():
+            chat = entry["session"]
+            chat.permission = mode
+            chat._persist_meta()
+        return {"permission": mode}
+
+    def set_search_provider(self, selection: str) -> dict:
+        sel = (selection or "").strip().lower()
+        svc = None
+        try:
+            svc = self.root_ctx.research.web.service
+        except Exception:
+            svc = None
+        if svc is None:
+            from .research import WebSearchService
+            svc = WebSearchService(data_dir=self.settings.data_dir)
+        valid = {p.id for p in svc.providers} | {"random", "false", "off"}
+        if sel not in valid:
+            raise ValueError(f"unknown search provider: {selection}")
+        value = False if sel in ("false", "off") else sel
+        svc.set_selection(value)
+        os.environ["SEARCH_PROVIDER"] = sel  # persist across new runtimes in this process
+        for entry in list(self.sessions.values()):
+            try:
+                s2 = entry["ctx"].research.web.service
+                s2.set_selection(value)
+                entry["ctx"].research.cache.clear()
+            except Exception:
+                pass
+        try:
+            self.root_ctx.research.cache.clear()
+        except Exception:
+            pass
+        self._models_cache["ts"] = 0.0
+        return {"selection": sel}
+
+    # -- chat jobs ----------------------------------------------------------
+    async def _start_chat(self, session_id: str | None, text: str) -> dict:
+        if not (text or "").strip():
+            raise ValueError("message must not be empty")
+        job_id = "job_" + uuid.uuid4().hex[:12]
+        job = {"id": job_id, "session_id": session_id or "", "status": "running", "events": [],
+               "reply": "", "error": "", "assessment_id": "", "created": time.time(),
+               "finished": 0.0}
+        self.jobs[job_id] = job
+        asyncio.create_task(self._run_job(job, session_id, text))
+        return {"job_id": job_id, "session_id": session_id or ""}
+
+    def start_chat(self, session_id: str | None, text: str) -> dict:
+        return self.run_async(self._start_chat(session_id, text), timeout=20)
+
+    async def _run_job(self, job: dict, session_id: str | None, text: str) -> None:
+        try:
+            entry = await self._entry(session_id)
+            chat = entry["session"]
+
+            def emit(*args):
+                msg = " ".join(str(a) for a in args).strip()
+                if msg:
+                    job["events"].append(msg[:500])
+                    if len(job["events"]) > 300:
+                        job["events"] = job["events"][-300:]
+            chat.emit = emit
+            async with entry["lock"]:
+                reply = await chat.handle(text)
+            job["reply"] = reply
+            job["session_id"] = chat.session_id or job["session_id"]
+            job["assessment_id"] = chat.last_assessment_id
+            if chat.session_id:
+                self.sessions.setdefault(chat.session_id, entry)
+            job["status"] = "done"
+        except Exception as e:
+            job["status"] = "error"
+            job["error"] = f"{type(e).__name__}: {e}"[:500]
+        finally:
+            job["finished"] = time.time()
+            if len(self.jobs) > 80:
+                old = sorted(self.jobs, key=lambda k: self.jobs[k]["created"])[:-60]
+                for k in old:
+                    self.jobs.pop(k, None)
+
+    def job(self, job_id: str) -> dict:
+        job = self.jobs.get(job_id)
+        if not job:
+            raise KeyError("job not found")
+        out = dict(job)
+        out["events"] = list(job["events"])
+        return out
+
+    # -- sessions -----------------------------------------------------------
+    def list_sessions(self) -> list[dict]:
+        rows = self.store.list_sessions(100)
+        counts = {r[0]: r[1] for r in self.store.conn.execute(
+            "SELECT assessment_id, COUNT(*) FROM findings GROUP BY assessment_id").fetchall()}
+        out = []
+        for r in rows:
+            meta = self.store.session_meta_all(r["id"])
+            aids = meta.get("assessment_ids") or []
+            if not isinstance(aids, list):
+                aids = []
+            last = str(meta.get("last_assessment_id") or "")
+            if last and last not in aids:
+                aids = list(aids) + [last]
+            r = dict(r)
+            r["assessment_ids"] = [str(a) for a in aids]
+            r["assessment_count"] = len(r["assessment_ids"])
+            r["finding_count"] = sum(int(counts.get(a, 0)) for a in r["assessment_ids"])
+            out.append(r)
+        return out
+
+    def session_detail(self, sid: str) -> dict:
+        sess = self.store.get_session(sid)
+        if not sess:
+            raise KeyError("session not found")
+        meta = self.store.session_meta_all(sid)
+        todos = meta.get("todos", [])
+        aids = meta.get("assessment_ids") or []
+        if not isinstance(aids, list):
+            aids = []
+        last = str(meta.get("last_assessment_id") or "")
+        if last and last not in aids:
+            aids = list(aids) + [last]
+        aids = [str(a) for a in aids]
+        findings_counts = {r[0]: r[1] for r in self.store.conn.execute(
+            "SELECT assessment_id, COUNT(*) FROM findings GROUP BY assessment_id").fetchall()}
+        linked = []
+        for aid in aids:
+            a = self.store.get_assessment(aid)
+            if a:
+                linked.append({"id": aid, "objective": a.get("objective", ""),
+                               "status": a.get("status", ""), "created": a.get("created"),
+                               "findings": int(findings_counts.get(aid, 0))})
+        return {"id": sess["id"], "title": sess["title"], "created": sess["created"],
+                "updated": sess["updated"], "messages": sess["messages"],
+                "permission": meta.get("permission", self.permission),
+                "last_assessment_id": last,
+                "assessment_ids": aids, "assessments": linked,
+                "finding_count": int(sum(x["findings"] for x in linked)),
+                "todos": todos if isinstance(todos, list) else []}
+
+    def rename_session(self, sid: str, title: str) -> dict:
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("title must not be empty")
+        if not self.store.rename_session(sid, title):
+            raise KeyError("session not found")
+        return {"ok": True, "title": title}
+
+    def delete_session(self, sid: str) -> dict:
+        # count linked findings before the store cascade-removes the session + its assessments
+        meta = self.store.session_meta_all(sid) or {}
+        aids = meta.get("assessment_ids") or []
+        if not isinstance(aids, list):
+            aids = []
+        counts = {r[0]: r[1] for r in self.store.conn.execute(
+            "SELECT assessment_id, COUNT(*) FROM findings GROUP BY assessment_id").fetchall()}
+        deleted_findings = sum(int(counts.get(a, 0)) for a in aids)
+        if not self.store.delete_session(sid):
+            raise KeyError("session not found")
+        entry = self.sessions.pop(sid, None)
+        if entry:
+            try:
+                entry["ctx"].store.close()
+            except Exception:
+                pass
+        self._models_cache["ts"] = 0.0
+        return {"ok": True, "deleted_findings": deleted_findings}
+
+    def clear_history(self) -> dict:
+        """Delete every conversation + assessment/finding/evidence/task row."""
+        for entry in list(self.sessions.values()):
+            try:
+                entry["ctx"].store.close()
+            except Exception:
+                pass
+        self.sessions.clear()
+        self.jobs.clear()
+        counts = self.store.clear_history()
+        self._models_cache["ts"] = 0.0
+        return {"ok": True, "deleted": counts}
+
+    # -- assessments & findings --------------------------------------------
+    def assessments_summary(self, limit: int = 30) -> list[dict]:
+        rows = self.store.list_assessments(limit)
+        out = []
+        for r in rows:
+            aid = r["id"]
+            findings = self.store.list_findings(aid)
+            tasks = self.store.list_tasks(aid)
+            sev: dict[str, int] = {}
+            for f in findings:
+                s = str(f.get("severity", "info")).lower()
+                sev[s] = sev.get(s, 0) + 1
+            out.append({**r, "findings": len(findings), "severity": sev,
+                        "tasks": {s: sum(1 for t in tasks if t.get("status") == s)
+                                  for s in ("completed", "failed", "blocked", "pending", "running")},
+                        "task_count": len(tasks)})
+        return out
+
+    def assessment_detail(self, aid: str) -> dict:
+        a = self.store.get_assessment(aid)
+        if not a:
+            raise KeyError("assessment not found")
+        findings = self.store.list_findings(aid)
+        evidence = self.store.list_evidence(aid)
+        tasks = self.store.list_tasks(aid)
+        report = build_report({"id": aid, "objective": a.get("objective", ""),
+                               "status": a.get("status", "")}, findings, evidence, tasks)
+        task_rows = []
+        for t in tasks:
+            raw = t.get("result_json")
+            res = {}
+            if raw:
+                try:
+                    res = json.loads(raw) if isinstance(raw, str) else raw
+                except Exception:
+                    res = {}
+            duration = None
+            if t.get("created") and t.get("updated"):
+                duration = round(max(0.0, float(t["updated"]) - float(t["created"])), 2)
+            if (duration is None or duration <= 0.01) and isinstance(res, dict):
+                st = res.get("statistics") or {}
+                try:
+                    if st.get("elapsed_s") is not None:
+                        duration = round(float(st["elapsed_s"]), 2)
+                except Exception:
+                    pass
+                if duration is None:
+                    duration = None
+            if duration is not None and duration <= 0.01:
+                duration = None
+            task_rows.append({
+                "id": t.get("id"), "agent_type": t.get("agent_type"),
+                "objective": t.get("objective"), "status": t.get("status"),
+                "error": t.get("error", ""), "duration_s": duration,
+                "findings_count": len(res.get("findings") or []) if isinstance(res, dict) else 0,
+                "statistics": (res.get("statistics") if isinstance(res, dict) else None),
+                "llm_summary": (res.get("llm_summary") or "")[:1200] if isinstance(res, dict) else "",
+            })
+        sev: dict[str, int] = {}
+        for f in findings:
+            s = str(f.get("severity", "info")).lower()
+            sev[s] = sev.get(s, 0) + 1
+        return {"assessment": a, "findings": report["findings"], "severity": sev,
+                "summary": report.get("summary", ""), "next_steps": report.get("next_steps", []),
+                "metrics": report.get("metrics", []), "tasks": task_rows,
+                "evidence_count": len(evidence), "report_md": to_markdown(report),
+                "report_html": to_html(report)}
+
+    def all_findings(self, aid: str | None = None) -> dict:
+        findings = []
+        if aid:
+            a = self.store.get_assessment(aid)
+            if not a:
+                raise KeyError("assessment not found")
+            for f in self.store.list_findings(aid):
+                findings.append({**f, "assessment_id": aid, "assessment_objective": a.get("objective", ""),
+                                 "assessment_created": a.get("created")})
+        else:
+            for a in self.store.list_assessments(30):
+                for f in self.store.list_findings(a["id"]):
+                    findings.append({**f, "assessment_id": a["id"],
+                                     "assessment_objective": a.get("objective", ""),
+                                     "assessment_created": a.get("created")})
+        findings.sort(key=lambda f: (_SEV_ORDER.get(str(f.get("severity", "info")).lower(), 9),
+                                     -(f.get("assessment_created") or 0)))
+        counts: dict[str, int] = {}
+        for f in findings:
+            s = str(f.get("severity", "info")).lower()
+            counts[s] = counts.get(s, 0) + 1
+        return {"findings": findings, "counts": counts, "total": len(findings)}
+
+    def report(self, aid: str) -> dict:
+        d = self.assessment_detail(aid)
+        return {"id": aid, "markdown": d["report_md"], "html": d["report_html"],
+                "objective": d["assessment"].get("objective", "")}
+
+    def state(self, session_id: str | None = None) -> dict:
+        models = self.run_async(self.get_models(force=False), timeout=35)
+        todos = []
+        if session_id:
+            try:
+                todos = self.store.get_session_meta(session_id, "todos", []) or []
+            except Exception:
+                todos = []
+        return {
+            "version": "0.2.0",
+            "session_id": session_id or "",
+            "effort": models["effort"],
+            "effort_options": models["effort_options"],
+            "permission": self.permission,
+            "models": models,
+            "sessions": self.list_sessions(),
+            "assessments": self.assessments_summary(20),
+            "counts": self.store.counts(),
+            "default_targets": self.default_targets,
+            "workspace": str(self.settings.root),
+            "todos": todos if isinstance(todos, list) else [],
+        }
+
+    # -- tools / workspace / web / shell / stats ---------------------------
+    async def _tools(self) -> list[dict]:
+        from . import tools_registry
+        now = time.time()
+        if self._tools_cache["data"] and now - self._tools_cache["ts"] < 120:
+            return self._tools_cache["data"]
+        manifests = await tools_registry.discover(self.root_ctx.env_info)
+        data = [m.to_dict() for m in manifests]
+        for m in manifests:
+            try:
+                self.store.put_tool(m.to_dict())
+            except Exception:
+                pass
+        self._tools_cache = {"ts": now, "data": data}
+        return data
+
+    def tools(self) -> list[dict]:
+        return self.run_async(self._tools(), timeout=30)
+
+    async def websearch(self, query: str) -> dict:
+        query = (query or "").strip()
+        if not query:
+            raise ValueError("query must not be empty")
+        web = self.root_ctx.research.web
+        results = await web.websearch(query, max_results=8)
+        return {"query": query, "provider": getattr(web, "last_provider", "") or "auto",
+                "results": [r.to_dict() for r in results]}
+
+    async def webfetch(self, url: str, fmt: str = "markdown") -> dict:
+        url = (url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        fmt = fmt if fmt in ("markdown", "text", "html") else "markdown"
+        f = await self.root_ctx.research.web.webfetch(url, format=fmt)
+        return f.to_dict()
+
+    def _workspace_guard(self, path: str) -> str:
+        """Hide/deny dotfiles, VCS metadata and runtime data in the browser workspace."""
+        rel = (path or "").replace("\\", "/").strip("/")
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            raise ValueError("path outside workspace")
+        blocked_names = {".git", ".pytest_cache", "__pycache__", "data", "node_modules"}
+        for p in parts:
+            low = p.lower()
+            if p in blocked_names:
+                raise ValueError("this path is not exposed in the browser workspace")
+            if (low == ".env" or low.startswith(".env.")) and low != ".env.example":
+                raise ValueError("secret/configuration files are not exposed in the browser workspace")
+        return rel
+
+    def workspace(self, path: str = "") -> dict:
+        rel = self._workspace_guard(path)
+        try:
+            doc = read_file(self.settings.root, rel)
+        except (FileNotFoundError, ValueError, WorkspaceError) as e:
+            raise ValueError(str(e))
+        if doc.get("type") == "directory":
+            entries = []
+            for e in doc.get("entries", []):
+                name = e.rstrip("/")
+                low = name.lower()
+                if name in {".git", ".pytest_cache", "__pycache__", "data", "node_modules", ".venv"}:
+                    continue
+                if (low == ".env" or low.startswith(".env.")) and low != ".env.example":
+                    continue
+                entries.append(e)
+            doc["entries"] = entries
+        return doc
+
+    def workspace_read(self, path: str = "") -> dict:
+        return self.workspace(path)
+
+    def workspace_write(self, path: str, content: str) -> dict:
+        rel = self._workspace_guard(path)
+        if not rel:
+            raise ValueError("path is required")
+        if len(content or "") > 400_000:
+            raise ValueError("content too large for the editor")
+        try:
+            return write_file(self.settings.root, rel, content or "")
+        except (FileNotFoundError, ValueError, WorkspaceError) as e:
+            raise ValueError(str(e))
+
+    async def _shell(self, command: str) -> dict:
+        command = (command or "").strip()
+        if not command:
+            raise ValueError("command must not be empty")
+        if self.permission == "ask":
+            raise PermissionError("permission mode is 'ask' — switch to auto/full to run shell commands")
+        if _BASH_BLOCK_RE.search(command):
+            raise PermissionError("root escalation / destructive system commands are blocked")
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "TERM"}
+        env = {k: v for k, v in os.environ.items() if k in allowed}
+        t0 = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-lc", command, cwd=str(self.settings.root),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+            out, _ = await asyncio.wait_for(proc.communicate(),
+                                            timeout=float(getattr(self.settings, "tool_timeout", 120)))
+            code = proc.returncode if proc.returncode is not None else -1
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise ValueError("command timed out")
+        try:
+            self.store.audit("gui", "bash", command[:500])
+        except Exception:
+            pass
+        text = out[:60000].decode(errors="replace")
+        return {"command": command, "exit_code": code, "output": text,
+                "duration_s": round(time.monotonic() - t0, 2)}
+
+    def shell(self, command: str) -> dict:
+        return self.run_async(self._shell(command), timeout=150)
+
+    def stats(self) -> dict:
+        cache = getattr(getattr(self.root_ctx, "research", None), "cache", None)
+        cm = getattr(cache, "metrics", None)
+        return {
+            "store": self.store.counts(),
+            "usage": self.store.usage_summary(),
+            "sessions": len(self.store.list_sessions(1000)),
+            "assessments": self.assessments_summary(10),
+            "live_metrics": getattr(self.root_ctx.router, "metrics", {}),
+            "cache": ({"hits": cm.hits, "misses": cm.misses, "evictions": cm.evictions,
+                       "sets": cm.sets, "hit_ratio": cm.hit_ratio, "size": len(cache)}
+                      if cm is not None else {}),
+            "logs": self.store.recent_audit(40),
+        }
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+class _Handler(BaseHTTPRequestHandler):
+    service: WebUIService = None  # type: ignore[assignment]
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, code: int, obj) -> None:
+        self._send(code, json.dumps(obj, default=str).encode(), "application/json; charset=utf-8")
+
+    def _error(self, code: int, msg: str) -> None:
+        self._json(code, {"error": msg})
+
+    def _read_json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 2_000_000:
+            raise ValueError("request body too large")
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            data = json.loads(raw.decode() or "{}")
+        except Exception:
+            raise ValueError("invalid JSON body")
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _check_mutation(self) -> bool:
+        if (self.headers.get("X-Requested-With") or "") != "agentic-kali":
+            self._error(403, "missing X-Requested-With header (cross-site request blocked)")
+            return False
+        origin = self.headers.get("Origin") or ""
+        if origin:
+            host = self.headers.get("Host") or ""
+            if urllib.parse.urlsplit(origin).netloc != host:
+                self._error(403, "cross-origin request blocked")
+                return False
+        return True
+
+    def _static(self, name: str, ctype: str) -> None:
+        p = _STATIC / name
+        if not p.is_file():
+            self._error(404, "not found")
+            return
+        self._send(200, p.read_bytes(), ctype)
+
+    def do_GET(self):
+        try:
+            u = urllib.parse.urlsplit(self.path)
+            path = urllib.parse.unquote(u.path)
+            q = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+            svc = self.service
+            if path == "/":
+                self._static("index.html", "text/html; charset=utf-8")
+            elif path == "/static/app.css":
+                self._static("app.css", "text/css; charset=utf-8")
+            elif path == "/static/app.js":
+                self._static("app.js", "application/javascript; charset=utf-8")
+            elif path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon")
+            elif path == "/health":
+                self._json(200, {"ok": True})
+            elif path == "/api/state":
+                self._json(200, svc.state(q.get("session_id") or None))
+            elif path == "/api/models":
+                self._json(200, svc.run_async(svc.get_models(force=q.get("force") == "1"), timeout=40))
+            elif path == "/api/sessions":
+                self._json(200, {"sessions": svc.list_sessions()})
+            elif path.startswith("/api/sessions/"):
+                self._json(200, svc.session_detail(path.split("/", 3)[3]))
+            elif path.startswith("/api/jobs/"):
+                self._json(200, svc.job(path.split("/", 3)[3]))
+            elif path == "/api/assessments":
+                self._json(200, {"assessments": svc.assessments_summary(50)})
+            elif path.startswith("/api/assessments/"):
+                self._json(200, svc.assessment_detail(path.split("/", 3)[3]))
+            elif path == "/api/findings":
+                self._json(200, svc.all_findings(q.get("assessment") or None))
+            elif path.startswith("/api/report/"):
+                aid = path.split("/", 3)[3]
+                rep = svc.report(aid)
+                if q.get("format") == "html":
+                    self._send(200, rep["html"].encode(), "text/html; charset=utf-8")
+                elif q.get("format") == "json":
+                    self._json(200, rep)
+                else:
+                    self._send(200, rep["markdown"].encode(), "text/markdown; charset=utf-8")
+            elif path == "/api/tools":
+                self._json(200, {"tools": svc.tools()})
+            elif path == "/api/workspace":
+                self._json(200, svc.workspace(q.get("path") or ""))
+            elif path == "/api/workspace/read":
+                self._json(200, svc.workspace_read(q.get("path") or ""))
+            elif path == "/api/stats":
+                self._json(200, svc.stats())
+            elif path == "/api/logs":
+                self._json(200, {"logs": svc.store.recent_audit(80)})
+            else:
+                self._error(404, "not found")
+        except KeyError as e:
+            self._error(404, str(e))
+        except ValueError as e:
+            self._error(400, str(e))
+        except PermissionError as e:
+            self._error(403, str(e))
+        except Exception as e:
+            self._error(500, f"{type(e).__name__}: {e}")
+
+    def do_POST(self):
+        try:
+            if not self._check_mutation():
+                return
+            u = urllib.parse.urlsplit(self.path)
+            path = urllib.parse.unquote(u.path)
+            svc = self.service
+            body = self._read_json()
+            if path == "/api/chat":
+                self._json(200, svc.start_chat(body.get("session_id") or None, str(body.get("text") or "")))
+            elif path == "/api/models/connect":
+                self._json(200, svc.run_async(svc.connect_model(
+                    str(body.get("url") or ""), str(body.get("name") or ""),
+                    str(body.get("api_key") or "")), timeout=60))
+            elif path == "/api/models/prefer":
+                self._json(200, svc.prefer_model(str(body.get("name") or "")))
+            elif path == "/api/models/remove":
+                self._json(200, svc.remove_model(str(body.get("name") or "")))
+            elif path == "/api/effort":
+                self._json(200, svc.set_effort(str(body.get("effort") or "")))
+            elif path == "/api/permission":
+                self._json(200, svc.set_permission(str(body.get("permission") or "")))
+            elif path == "/api/search-provider":
+                self._json(200, svc.set_search_provider(str(body.get("selection") or "")))
+            elif path == "/api/websearch":
+                self._json(200, svc.run_async(svc.websearch(str(body.get("query") or "")), timeout=45))
+            elif path == "/api/webfetch":
+                self._json(200, svc.run_async(svc.webfetch(
+                    str(body.get("url") or ""), str(body.get("format") or "markdown")), timeout=45))
+            elif path == "/api/shell":
+                self._json(200, svc.shell(str(body.get("command") or "")))
+            elif path == "/api/history/clear":
+                self._json(200, svc.clear_history())
+            elif path == "/api/workspace/write":
+                self._json(200, svc.workspace_write(str(body.get("path") or ""),
+                                                    str(body.get("content") or "")))
+            elif path.startswith("/api/sessions/") and path.endswith("/rename"):
+                sid = path.split("/")[3]
+                self._json(200, svc.rename_session(sid, str(body.get("title") or "")))
+            else:
+                self._error(404, "not found")
+        except KeyError as e:
+            self._error(404, str(e))
+        except ValueError as e:
+            self._error(400, str(e))
+        except PermissionError as e:
+            self._error(403, str(e))
+        except Exception as e:
+            self._error(500, f"{type(e).__name__}: {e}")
+
+    def do_DELETE(self):
+        try:
+            if not self._check_mutation():
+                return
+            path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            if path.startswith("/api/sessions/"):
+                self._json(200, self.service.delete_session(path.split("/", 3)[3]))
+            else:
+                self._error(404, "not found")
+        except KeyError as e:
+            self._error(404, str(e))
+        except Exception as e:
+            self._error(500, f"{type(e).__name__}: {e}")
+
+
+# ---------------------------------------------------------------------------
+# background server lifecycle (state file, health probe, stop)
+# ---------------------------------------------------------------------------
+def state_file_path(data_dir) -> Path:
+    return Path(data_dir) / "webui.json"
+
+
+def read_state_file(data_dir) -> dict | None:
+    p = state_file_path(data_dir)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_state_file(data_dir, state: dict) -> None:
+    p = state_file_path(data_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    os.replace(tmp, p)
+
+
+def clear_state_file(data_dir, pid: int | None = None) -> None:
+    p = state_file_path(data_dir)
+    if not p.exists():
+        return
+    if pid is not None:
+        cur = read_state_file(data_dir) or {}
+        try:
+            if int(cur.get("pid") or -1) != int(pid):
+                return
+        except Exception:
+            pass
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # A zombie (defunct) process still answers kill(0); treat it as dead.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        if ") Z" in stat:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def process_is_agentic(pid: int) -> bool:
+    """Best-effort ownership check so `--stop` never kills an unrelated reused PID."""
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="replace").lower()
+    except Exception:
+        return False
+    return any(tok in cmd for tok in ("cyber-agent", "agentic_kali", "agentic-kali", "main.py"))
+
+
+def probe_health(url: str, timeout: float = 1.0) -> bool:
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=timeout) as r:  # noqa: S310 localhost
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def get_running_gui(settings: Settings) -> dict | None:
+    """Return live server state if the recorded background GUI is running and healthy."""
+    state = read_state_file(settings.data_dir)
+    if not state:
+        return None
+    try:
+        pid = int(state.get("pid") or 0)
+    except Exception:
+        pid = 0
+    url = str(state.get("url") or "")
+    if pid_alive(pid) and process_is_agentic(pid) and url and probe_health(url):
+        return state
+    return None
+
+
+def stop_webui(settings: Settings) -> dict:
+    """Stop the background GUI server recorded in data/webui.json."""
+    state = read_state_file(settings.data_dir)
+    if not state:
+        return {"stopped": False, "message": "No GUI server is running."}
+    try:
+        pid = int(state.get("pid") or 0)
+    except Exception:
+        pid = 0
+    if pid and pid_alive(pid) and process_is_agentic(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(60):  # up to ~6 s graceful shutdown
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            time.sleep(0.2)
+        clear_state_file(settings.data_dir, pid)
+        alive = pid_alive(pid)
+        return {"stopped": not alive, "pid": pid,
+                "message": (f"Stopped Cyber Agent GUI server (pid {pid})." if not alive
+                            else f"Tried to stop GUI server (pid {pid}) but it is still alive.")}
+    clear_state_file(settings.data_dir)
+    return {"stopped": False, "pid": pid,
+            "message": "No GUI server is running (removed stale state file)."}
+
+
+def serve_webui(settings: Settings | None = None, host: str = "127.0.0.1", port: int = 8787,
+                open_browser: bool = True, default_targets: list[str] | None = None,
+                effort: str = "", scope_file: str = "") -> None:
+    """Run the browser GUI server (blocking). Writes data/webui.json while alive."""
+    settings = settings or Settings()
+    service = WebUIService(settings=settings, default_targets=default_targets, effort=effort,
+                           scope_file=scope_file)
+    loop = asyncio.new_event_loop()
+    service.loop = loop
+    t = threading.Thread(target=loop.run_forever, name="agentic-kali-webui", daemon=True)
+    t.start()
+
+    class Handler(_Handler):
+        pass
+    Handler.service = service
+
+    server = None
+    chosen_port = port
+    for p in range(port, port + 15):
+        try:
+            server = ThreadingHTTPServer((host, p), Handler)
+            chosen_port = p
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise RuntimeError(f"could not bind {host}:{port}..{port + 15}")
+    server.daemon_threads = True
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = f"http://{display_host}:{chosen_port}/"
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    write_state_file(settings.data_dir, {
+        "pid": os.getpid(), "host": display_host, "port": chosen_port, "url": url,
+        "started": time.time(), "workspace": str(settings.root),
+        "log": str(settings.data_dir / "webui.log"),
+    })
+    # Graceful shutdown on SIGTERM (this is what `cyber-agent.py --stop` sends).
+    try:
+        if threading.current_thread() is threading.main_thread():
+            def _on_sigterm(signum, frame):
+                raise KeyboardInterrupt
+            signal.signal(signal.SIGTERM, _on_sigterm)
+            signal.signal(signal.SIGINT, _on_sigterm)
+    except Exception:
+        pass
+    print("┌─────────────────────────────────────────────────────────────┐")
+    print("│  Cyber Agent — ARTEX-style browser GUI (any Linux distro)   │")
+    print("└─────────────────────────────────────────────────────────────┘")
+    print(f"  Open: {url}")
+    print("  API:  /api/state · /api/chat · /api/models · /api/findings")
+    print("  Data:", settings.data_dir)
+    if open_browser:
+        print("  Press Ctrl+C to stop the server (or run: python3 cyber-agent.py --stop).\n", flush=True)
+    else:
+        print("  Background server — stop with: python3 cyber-agent.py --stop\n", flush=True)
+    if open_browser:
+        threading.Timer(0.7, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        print("\nStopping Cyber Agent GUI…")
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:
+            pass
+        clear_state_file(settings.data_dir, os.getpid())

@@ -1,0 +1,91 @@
+# Feature Parity — Crush-Colab features in Agentic Tool for Kali
+
+Goal: everything Crush-Colab offers for an agentic CLI should exist here, adapted to an
+ARTEX-style **browser GUI** (newest user requirement), with **websearch/webfetch from the
+OpenCode provider system** (`agentic_kali/research.py`), never from Crash Club / crush web code.
+
+Legend: ✅ implemented and tested · ◐ adapted/partial with documented difference · — intentionally not included
+(not needed for the cybersecurity workflow; listed honestly).
+
+## 1. Servers, models, providers
+
+| Crush-Colab capability | Here | Status |
+|---|---|---|
+| `model add/list/rm/path` server list | `python3 cyber-agent.py model add|list|rm|path`, GUI **LLM & Models**, chat slash commands `/connect <url> [name] [--api-key KEY]`, `/disconnect`, `/models [name]`, `/servers`; registry `data/model_servers.json` (0600, gitignored) + `data/colab.env` reader | ✅ |
+| Any OpenAI-compatible endpoint (Colab tunnel, Ollama, LM Studio, llama.cpp, OpenRouter, Token Harbor, OpenAI) | `OpenAICompatProvider` in `models_gateway.py`; env table in `config.py`; `/v1/models` + `/props` probing | ✅ |
+| Auto-detect model, context window, max output, vision, reasoning tiers, latency | `health()` parses `/v1/models` metadata (context, supported_parameters, reasoning.efforts/can_disable, modalities) and `/props` for llama.cpp; cached 45 s in GUI | ✅ |
+| Server list status / `--json` / `rm --noconnect` | `model list [--json] [--no-probe]`, GUI provider cards with online/offline, latency, effort tiers; manual remove | ◐ (`rm --noconnect --wait` not implemented; GUI shows status) |
+| `/connect` interactive + `/model` picker | Chat slash `/connect` (URL, name, `--api-key`, redacted from history, probe + pin), `/disconnect`, `/models [name]`; GUI connect form + model `<select>`; CLI `connect`/`model` | ✅ |
+| Multi-key / free-tier quota fallback | Token Harbor primary + `TOKEN_HARBOR_API_KEY_FALLBACK`; `OpenAICompatProvider` retries next key on HTTP 401/402/403/429 and remembers active key (unit-tested) | ✅ |
+| Server dies → switch + auto-continue in-flight turn | Router health-aware fallback between providers per call; in-flight turn is not migrated mid-stream | ◐ |
+
+## 2. Reasoning effort
+
+| Capability | Here | Status |
+|---|---|---|
+| `/effort` offers exactly tiers accepted by server | GUI selectors (`#sel-effort`, Models page), chat `/effort`, `/thinking on|off`, TUI `/effort`, CLI `--effort`; `/models` returns `efforts` from server; `off` omits `reasoning_effort`; `max` alias → `xhigh` | ✅ |
+| Send effort to model | `body["reasoning_effort"]` in `OpenAICompatProvider._body`; verified live with Token Harbor `deepseek-v4.1-flash:free` at `xhigh` | ✅ |
+| Per-server independent tiers | models page shows each provider's accepted tiers | ✅ |
+| Thinking off | `off` omits `reasoning_effort`; Token Harbor advertises `can_disable` | ✅ |
+
+## 3. Sessions, persistence, compaction
+
+| Capability | Here | Status |
+|---|---|---|
+| Persistent sessions / transcript / context resume | SQLite `sessions`, `messages`, `session_meta`, `usage` tables; `session list|last|show|rename|delete`, `run -c/--session`, GUI auto-resumes latest conversation + lists all history, restores transcript, confirmed scope, permission, all linked assessment IDs, todos | ✅ |
+| Delete conversation history + linked findings | Sessions → Delete cascades session messages + its linked assessments/findings/evidence/tasks (shared assessments kept); "Clear all history" wipes all history/findings; CLI `session delete` cascades | ✅ |
+| Auto-compact at threshold + `/compact` | `ChatSession.should_compact()` threshold `AGENTIC_KALI_COMPACT_CHARS` (16000), `compact()` summarizes older turns via model (offline deterministic fallback), keeps recent 4 turns verbatim, `/compact` manual; checkpoint JSON under `data/compactions/` (last 5 kept) | ✅ |
+| Stale tool output pruned / replaced transcript on disk | Original messages stay in SQLite; compaction checkpoints preserve replaced turns; tool progress events are summarized/collapsed in GUI | ◐ |
+| Auto-continue on token-limit truncation / server switch | Planner/analyst replies that are truncated fall back to deterministic checks; no silent continuation loop. Planner token limit raised to 4500 after a real truncation finding | ◐ |
+| Loop bounds | Bounded web crawl/points/requests/time; bounded LLM calls (planner + analyst + summary); plan JSON validated; no free tool-call loop | ✅ |
+| `/btw` side-question, image attachments, worktree | — (not needed for web security assessments) | — |
+
+## 4. Permissions & safety
+
+| Capability | Here | Status |
+|---|---|---|
+| Permission ladder (`ask` / `auto` / `full`) | GUI selector, Models page, chat slash `/permission`, `ChatSession.permission`, persisted per session; **ask** confirms every scan and blocks shell until switched; **auto** scope-confirmed scans run; **full** same scope gate | ✅ |
+| New-target scope confirmation always required | `ChatSession` extracts targets, asks "Before I scan … confirm authorization", GUI shows one-click "✓ I'm authorized — scan it" quick reply; GUI/CLI never scan an unconfirmed public target | ✅ |
+| Root escalation always blocked/asks | `PrivilegeGuard` + shell guard blocks `sudo/su/doas/pkexec/runuser`, `rm -rf /`, `mkfs`, `dd if=`, shutdown/reboot in TUI, GUI and service shell | ✅ |
+| File tools confined to workspace | `search_tools._resolve` rejects traversal; GUI workspace additionally hides/denies `.env*` (except `.env.example`), `.git`, `data/`, caches | ✅ |
+| YOLO flags (`-y`/`-yy`) | Not needed; scope/privilege gates are deterministic and cannot be bypassed by a flag | — |
+
+## 5. Orchestration: parallel subagents
+
+| Capability | Here | Status |
+|---|---|---|
+| Parallel subagents | asyncio DAG `TaskGraph` + bounded `Scheduler`; env/tool/research tasks in parallel, then per-target web/recon agents in parallel, then validation/reporting; measured 2-target live run wall 74 s vs 143 s sequential (1.93×). **Per-target specialist swarm** (`swarm.py`): `llm-planner` + `passive-auditor`; then `xss-agent-1..N` (sharded), `sqli-agent`, `auth-bypass-agent`, `redirect-agent`, `traversal-agent`, `api-exposure-agent`, `csrf-agent` all run concurrently with different jobs, bounded width `AGENTIC_KALI_SWARM_WIDTH` (default 8), fault isolation; then `llm-analyst`. Live Juice Shop swarm run: 10 sub-agents, 0 failures, 54 s. Swarm benchmark: 24 heterogeneous jobs width 1→4.72 s vs width 8→0.715 s (6.61×) vs width 24→0.351 s (13.45×). GUI Tasks page renders the sub-agent grid | ✅ |
+| Parent/child agent dependency handling | Dependencies + blocked/failed isolation (unit-tested; benchmark fault-isolation check) | ✅ |
+| Fan-out sized to server slots | Bounded by `AGENTIC_KALI_MAX_PARALLEL` and per-target HTTP semaphore/rate limiter (server slot metadata not exposed by Token Harbor) | ◐ |
+| Agent dispatch/send/status like Crush | No interactive subagent chat messages; GUI Tasks page shows live agent timeline/stats per assessment | ◐ |
+
+## 6. Tools
+
+| Area | Here | Status |
+|---|---|---|
+| Files: read/write/edit/glob/grep | `search_tools.py` (`read_file`, `write_file`, `edit_file`, `glob_search`, `grep_search`), GUI Workspace, TUI `/read` `/write` `/edit` `/glob` `/grep` | ✅ |
+| Shell: commands, timeout, output cap, audit | GUI Shell panel (`/api/shell`), TUI `/bash` / `!cmd`, `Supervisor` for security tools; scrubbed env, timeouts, output caps, SQLite audit log; no background job streaming | ◐ |
+| Web: websearch + webfetch via **OpenCode** providers | `research.py` provider registry: Exa, Firecrawl, Parallel, Tavily, TinyFish, Perplexity, Claude Agent + keyless DuckDuckGo; sticky session, cooldown/Retry-After failover, TTL cache, dedup; webfetch markdown/text/html with extraction; GUI Tools page, chat `/websearch` `/webfetch`, CLI `research search|fetch`; DuckDuckGo redirect URLs decoded | ✅ |
+| Code intelligence (LSP), MCP, hooks, skills, plugins | — (out of scope for web pentest agent; no code copied from reference projects) | — |
+| Planning: todo list | `/todo <text>`, `/todo done n`, `/todo undo n`, `/todo clear`, `/todos`; persisted in `session_meta`; shown in GUI conversation panel | ✅ |
+| Built-in Crush slash commands (`/commit`, `/review`, …) | Replaced by security workflow commands (`/websearch`, `/webfetch`, `/compact`, `/permission`, `/todo`, `/report`, `/effort`, `/scope`, `/tools`) | ◐ |
+| Natural conversational agent + tools | Chat is normal multi-turn conversation with session history + stored findings context; LLM tool-calling loop: `get_findings`, `get_report`, `run_assessment` (scope-gated), `http_probe` (scope-gated exploit/verify), `websearch`/`webfetch`, workspace file tools, `run_shell` (permission/privilege-gated); follow-up questions never trigger scans; natural post-scan reply + GUI follow-up chips; offline deterministic fallback | ✅ |
+| Beyond web: server / host / code / bug bounty | ServerEngine (DNS, ports/services, risky services, TLS/certs, web swarm), HostAuditEngine (blue-team Linux hardening), CodeAuditEngine (secrets, injection sinks, software/config), senior red+blue-team persona in chat, `--scope-file` program scope with exclusions, `report --format bounty` submission pack, `audit-host`/`audit-code` commands | ✅ |
+| Web vulnerability assessment (our differentiator) | `websec_http`, `websec_passive`, `websec_active`, `websec_engine`: crawler + JS endpoint extraction, passive checks, DeepSeek planner, active PoCs (XSS/SQLi/login bypass/open redirect/traversal/API exposure/CSRF), DeepSeek analyst, evidence + reports | ✅ |
+
+## 7. UI / CLI / platform
+
+| Capability | Here | Status |
+|---|---|---|
+| Background GUI + stop | `python3 cyber-agent.py` (any Linux distro) starts the server detached in the background, waits for health, opens the default browser and returns the terminal; prints `Stop: python3 cyber-agent.py --stop`; PID/URL in `data/webui.json`, logs in `data/webui.log`; duplicate start reuses running server; `--foreground` blocks; `tui` alias; `main.py` compatibility shim (incl. `python3 main.py --stop`) | ✅ |
+| Iterative browser GUI (ARTEX theme, dark default) | `webui.py` (stdlib HTTP server + asyncio loop, REST + polling jobs) + `web_static/` SPA: sidebar Functions/System, Chat with conversation list + bubbles + tool activity + `/` slash autocomplete palette, Tasks timeline + **sub-agent swarm grid**, Findings stat cards/filters/expandable evidence, Sessions (finding counts, delete/clear history), LLM & Models, Tools & Workspace, Stats & Logs; dark theme default + light toggle; mobile layout | ✅ |
+| `run` one-shot / piped prompt / `--quiet` / `--effort` | `agentic-kali run "prompt" [--quiet] [--allow-target/--allow-domain/--allow-ip] [--effort] [-c/--session]`; generic prompt works when target pre-authorized on CLI | ✅ |
+| `stats`, `usage`, `logs`, `dirs`, `session` | `stats [--json]` (persisted tokens/latency per model + purpose, store, last assessment), `logs`, `dirs`, `session …`; GUI Stats & Logs | ✅ |
+| `-D/--data-dir`, `-C/--cwd` | Environment variables `AGENTIC_KALI_DATA_DIR` / `AGENTIC_KALI_DB` / `AGENTIC_KALI_WORKSPACE`; `dirs` prints them | ◐ |
+| Any Linux distribution | os-release detection + package adapters (Debian/Ubuntu/Kali, Arch, Fedora, openSUSE, generic); stdlib only for core + GUI + background/stop lifecycle; works identically on non-Kali distros; Kali tools are auto-discovered when present | ✅ |
+| Windows/macOS | Target is Linux; not tested on Windows/macOS | — |
+
+## Notes on independence
+ARTEX screenshots and Crush-Colab README were used for **design reference only**. No ARTEX (AGPL-3.0) or
+Crush code was copied; the GUI, web engine and agent logic are clean-room Python. Websearch/webfetch
+providers are the OpenCode-style system in `agentic_kali/research.py`; Crash Club web code is never imported.

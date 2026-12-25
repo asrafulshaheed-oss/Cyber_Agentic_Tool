@@ -1,0 +1,14 @@
+{
+  "cache_2000_ops_x5": {
+    "repeats": 5,
+    "median_s": 0.007417,
+    "min_s": 0.007353,
+    "peak_traced_bytes": 180777
+  },
+  "dag_1000_chain": {
+    "repeats": 3,
+    "median_s": 0.013853,
+    "min_s": 0.013621,
+    "peak_traced_bytes": 685789
+  }
+}

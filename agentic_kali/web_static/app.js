@@ -1,0 +1,1498 @@
+/* Agentic Kali — ARTEX-style browser GUI (vanilla JS, no build step, no CDN). */
+'use strict';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const fmtNum = (n) => Number(n || 0).toLocaleString('en-US');
+const fmtCtx = (n) => {
+  n = Number(n || 0);
+  if (!n) return '—';
+  if (n >= 1000000) return (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + 'M ctx';
+  if (n >= 1000) return Math.round(n / 1000) + 'k ctx';
+  return n + ' ctx';
+};
+const fmtTime = (ts) => {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+};
+const fmtAgo = (ts) => {
+  if (!ts) return '';
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+};
+const sevBadge = (s) => `<span class="badge ${esc(String(s || 'info').toLowerCase())}">${esc(s || 'info')}</span>`;
+const statusBadge = (s) => {
+  let cls = 'neutral';
+  const v = String(s || '').toLowerCase();
+  if (['validated', 'completed', 'complete', 'done'].includes(v)) cls = 'validated';
+  else if (['potential', 'pending', 'running'].includes(v)) cls = 'potential';
+  else if (['failed', 'blocked', 'needs-review', 'error'].includes(v)) cls = 'failed';
+  return `<span class="badge ${cls}">${esc(v === 'complete' ? 'completed' : (s || '—'))}</span>`;
+};
+
+const SLASH_COMMANDS = [
+  ['/connect', 'Connect a Colab tunnel / Ollama / LM Studio / OpenAI-compatible server: <url> [name] [--api-key KEY]'],
+  ['/disconnect', 'Remove a manually connected model server: <name>'],
+  ['/models', 'Probe model servers & capabilities; /models <name> pins the preferred server'],
+  ['/servers', 'Same as /models'],
+  ['/effort', 'Set reasoning effort: off | low | medium | high | xhigh | max'],
+  ['/thinking', 'Toggle thinking/reasoning: on | off'],
+  ['/permission', 'Permission mode: ask | auto | full'],
+  ['/searchproviders', 'List OpenCode websearch providers + connection status'],
+  ['/searchprovider', 'Select websearch provider: <exa…|duckduckgo|random|false>'],
+  ['/websearch', 'Search the web through the OpenCode provider system: <query>'],
+  ['/webfetch', 'Fetch a URL as markdown/text/html: <url> [format]'],
+  ['/scope', 'Show current authorized scope'],
+  ['/tools', 'Show installed and missing security tools'],
+  ['/report', 'Show the last assessment summary'],
+  ['/compact', 'Compact the conversation into a summary'],
+  ['/todo', 'Add a to-do: /todo <text> · /todo done <n> · /todo clear'],
+  ['/todos', 'List session to-dos'],
+  ['/session', 'Show current session info'],
+  ['/help', 'Show all commands and examples'],
+];
+
+const S = {
+  route: 'chat',
+  sessionId: null,
+  state: null,
+  models: null,
+  sessions: [],
+  assessments: [],
+  selectedAssessment: '',
+  assessmentDetail: null,
+  findings: [],
+  findingCounts: {},
+  findingFilter: {sev: 'all', q: '', aid: ''},
+  busy: false,
+  jobId: null,
+  pollTimer: null,
+  wsPath: '',
+  wsFile: '',
+  tools: null,
+  stats: null,
+  pending: null,
+};
+
+function toast(msg, isError = false) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast' + (isError ? ' error' : '');
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.hidden = true; }, isError ? 5200 : 3000);
+}
+
+async function api(path, opts = {}) {
+  const init = {method: opts.method || 'GET', headers: {'X-Requested-With': 'agentic-kali'}};
+  if (opts.body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(opts.body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch (e) {
+    throw new Error('Cannot reach the local Agentic Kali server: ' + e.message);
+  }
+  const ct = res.headers.get('content-type') || '';
+  let data = null;
+  if (ct.includes('application/json')) {
+    data = await res.json().catch(() => null);
+  } else {
+    data = await res.text().catch(() => '');
+  }
+  if (!res.ok) {
+    const msg = data && typeof data === 'object' ? data.error : (typeof data === 'string' && data) || ('HTTP ' + res.status);
+    throw new Error(msg || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+/* ------------------------------ markdown ------------------------------ */
+function inlineMd(s) {
+  return s
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+function renderMdChunk(chunk) {
+  const lines = chunk.split('\n');
+  let html = '';
+  let list = null;
+  const flush = () => { if (list) { html += `</${list}>`; list = null; } };
+  for (const raw of lines) {
+    const line = esc(raw);
+    if (/^\s*$/.test(raw)) { flush(); continue; }
+    let m;
+    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) {
+      flush();
+      const lvl = Math.min(5, m[1].length + 1);
+      html += `<h${lvl}>${inlineMd(m[2])}</h${lvl}>`;
+    } else if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) {
+      if (list !== 'ul') { flush(); html += '<ul>'; list = 'ul'; }
+      html += `<li>${inlineMd(m[1])}</li>`;
+    } else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+      if (list !== 'ol') { flush(); html += '<ol>'; list = 'ol'; }
+      html += `<li>${inlineMd(m[1])}</li>`;
+    } else {
+      flush();
+      html += `<p>${inlineMd(line)}</p>`;
+    }
+  }
+  flush();
+  return html;
+}
+function renderMarkdown(text) {
+  const parts = String(text ?? '').split(/```/);
+  let out = '';
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const code = parts[i].replace(/^[a-zA-Z0-9_+-]*\n/, '');
+      out += `<pre><code>${esc(code)}</code></pre>`;
+    } else {
+      out += renderMdChunk(parts[i]);
+    }
+  }
+  return out;
+}
+
+/* ------------------------------ sidebar / state ------------------------------ */
+function renderSidebar() {
+  const models = S.models || (S.state && S.state.models);
+  if (models) {
+    const providers = models.providers || [];
+    const pref = providers.find((p) => p.name === models.preferred)
+      || providers.find((p) => p.reachable && p.name !== 'mock')
+      || providers.find((p) => p.reachable) || providers[0];
+    if (pref) {
+      const dot = $('#side-dot');
+      dot.className = 'dot ' + (pref.reachable ? 'online' : 'offline');
+      $('#side-model').textContent = pref.name + (pref.preferred ? ' ★' : '');
+      $('#side-model-sub').textContent = (pref.model || 'no model') + (pref.reachable ? '' : ' · offline');
+    }
+  }
+  const assessments = (S.state && S.state.assessments) || S.assessments || [];
+  const totalFindings = assessments.reduce((a, x) => a + Number(x.findings || 0), 0);
+  $('#nav-task-count').textContent = assessments.length ? String(assessments.length) : '';
+  $('#nav-finding-count').textContent = totalFindings ? String(totalFindings) : '';
+}
+
+function renderSelectors() {
+  const models = S.models || (S.state && S.state.models);
+  if (!models) return;
+  const selModel = $('#sel-model');
+  if (selModel) {
+    const providers = models.providers || [];
+    selModel.innerHTML = providers.map((p) =>
+      `<option value="${esc(p.name)}">${esc(p.name)}${p.reachable ? '' : ' (offline)'}</option>`).join('');
+    if (providers.some((p) => p.name === models.preferred)) selModel.value = models.preferred;
+  }
+  const selEffort = $('#sel-effort');
+  if (selEffort) {
+    const options = models.effort_options || ['off', 'low', 'medium', 'high', 'xhigh'];
+    selEffort.innerHTML = options.map((e) => `<option value="${esc(e)}">${esc(e)}${e === 'xhigh' ? ' (max)' : ''}</option>`).join('');
+    selEffort.value = models.effort || models.default_effort || 'xhigh';
+  }
+  const selPerm = $('#sel-permission');
+  if (selPerm) {
+    const perm = (S.state && S.state.permission) || models.permission || 'auto';
+    selPerm.value = perm;
+  }
+}
+
+function renderConvList() {
+  const list = $('#conv-list');
+  if (!list) return;
+  const sessions = S.sessions || [];
+  $('#conv-count').textContent = sessions.length ? `${sessions.length} total` : '0 total';
+  if (!sessions.length) {
+    list.innerHTML = '<div class="conv-empty">No conversations yet. Type a message to start one.</div>';
+    return;
+  }
+  list.innerHTML = sessions.map((s) => `
+    <div class="conv-item ${s.id === S.sessionId ? 'active' : ''}" data-id="${esc(s.id)}">
+      <div class="ci-title">${esc(s.title || 'New session')}</div>
+      <div class="ci-meta"><span>${esc(fmtAgo(s.updated))}</span><span>·</span><span>${s.messages || 0} msg</span></div>
+    </div>`).join('');
+}
+
+function scrollChat() {
+  const el = $('#chat-scroll');
+  if (el) el.scrollTop = el.scrollHeight;
+}
+
+function autoGrow() {
+  const ta = $('#chat-input');
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(160, ta.scrollHeight) + 'px';
+}
+
+function updateEmptyState() {
+  const has = $$('#messages .msg-row').length > 0;
+  const empty = $('#chat-empty');
+  if (empty) empty.style.display = has ? 'none' : '';
+}
+
+function renderTodos(todos) {
+  const el = $('#todos-panel');
+  if (!el) return;
+  const list = Array.isArray(todos) ? todos : [];
+  if (!list.length) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  el.innerHTML = `<div class="td-head">To-dos (${list.filter((t) => t.done).length}/${list.length})</div>` +
+    list.map((t) => `<div class="td-item ${t.done ? 'done' : ''}"><span>${t.done ? '☑' : '☐'}</span><span>${esc(t.text || '')}</span></div>`).join('');
+}
+
+function newConversation() {
+  S.sessionId = null;
+  S.busy = false;
+  S.jobId = null;
+  if (S.pollTimer) clearTimeout(S.pollTimer);
+  S.pollTimer = null;
+  const msgs = $('#messages');
+  if (msgs) msgs.innerHTML = '';
+  const qr = $('#quick-replies');
+  if (qr) { qr.hidden = true; qr.innerHTML = ''; }
+  hideSlashPopup();
+  renderTodos([]);
+  updateEmptyState();
+  renderConvList();
+  const perm = $('#sel-permission');
+  if (perm && S.state) perm.value = S.state.permission || 'auto';
+  const ta = $('#chat-input');
+  if (ta) { ta.value = ''; autoGrow(); ta.focus(); }
+  setBusy(false);
+  scrollChat();
+}
+
+function setBusy(busy) {
+  S.busy = busy;
+  const btn = $('#btn-send');
+  if (btn) btn.disabled = busy;
+  const st = $('#composer-status');
+  if (st) st.textContent = busy ? '◌ Agent working…' : '● Ready';
+}
+
+function messageRow(role, content, metaText = '') {
+  const row = document.createElement('div');
+  row.className = 'msg-row ' + role;
+  if (role === 'user') {
+    row.innerHTML = `<div class="msg-bubble">${esc(content)}</div><div class="msg-meta">${esc(metaText || fmtTime(Date.now() / 1000))}</div>`;
+  } else {
+    row.innerHTML = `<div class="msg-avatar">CA</div><div class="msg-main"><div class="msg-card">${renderMarkdown(content)}</div>
+      <div class="msg-meta">${esc(metaText || ('Cyber Agent · ' + fmtTime(Date.now() / 1000)))}</div></div>`;
+  }
+  return row;
+}
+
+function appendUser(text) {
+  const empty = $('#chat-empty');
+  if (empty) empty.style.display = 'none';
+  const row = messageRow('user', text, fmtTime(Date.now() / 1000));
+  $('#messages').appendChild(row);
+  scrollChat();
+}
+
+function appendPending() {
+  const row = document.createElement('div');
+  row.className = 'msg-row assistant';
+  row.innerHTML = `
+    <div class="msg-avatar">CA</div>
+    <div class="msg-main">
+      <div class="msg-card">
+        <div class="events-box">
+          <div class="events-head"><span class="spinner"></span><span class="ev-title">Agent working…</span></div>
+          <div class="events-list"></div>
+        </div>
+        <div class="answer"></div>
+      </div>
+      <div class="msg-meta">Thinking, planning and running tools…</div>
+    </div>`;
+  $('#messages').appendChild(row);
+  scrollChat();
+  return {
+    row,
+    card: row.querySelector('.msg-card'),
+    eventsBox: row.querySelector('.events-box'),
+    evTitle: row.querySelector('.ev-title'),
+    evList: row.querySelector('.events-list'),
+    spinner: row.querySelector('.spinner'),
+    answer: row.querySelector('.answer'),
+    meta: row.querySelector('.msg-meta'),
+  };
+}
+
+function renderJobEvents(refs, events) {
+  if (!refs || !refs.evList) return;
+  const clean = (events || []).map((e) => String(e).replace(/^\s*[·•]\s*/, '').trim()).filter(Boolean);
+  if (!clean.length) return;
+  refs.evTitle.textContent = `Agent working… (${clean.length} step${clean.length === 1 ? '' : 's'})`;
+  const last = clean.slice(-10);
+  refs.evList.innerHTML = last.map((e) => `<div class="ev">${esc(e)}</div>`).join('');
+  refs.evList.scrollTop = refs.evList.scrollHeight;
+  scrollChat();
+}
+
+function finishAssistant(refs, reply, {error = false, meta = '', events = [], actionsHtml = '', busySeconds = 0} = {}) {
+  if (!refs) return;
+  refs.spinner.remove();
+  if (refs.eventsBox) {
+    const clean = (events || []).map((e) => String(e).replace(/^\s*[·•]\s*/, '').trim()).filter(Boolean);
+    if (clean.length && !error) {
+      const details = document.createElement('details');
+      details.className = 'events-box';
+      details.innerHTML = `<summary class="events-head" style="cursor:pointer;margin:0">Agent activity (${clean.length} steps)</summary>
+        <div class="events-list" style="margin-top:6px">${clean.slice(-40).map((e) => `<div class="ev">${esc(e)}</div>`).join('')}</div>`;
+      refs.eventsBox.replaceWith(details);
+    } else {
+      refs.eventsBox.remove();
+    }
+  }
+  if (error) {
+    refs.card.classList.add('error');
+    refs.answer.innerHTML = `<b>Something went wrong.</b><br>${esc(reply)}`;
+  } else {
+    refs.answer.innerHTML = renderMarkdown(reply);
+    if (actionsHtml) {
+      const actions = document.createElement('div');
+      actions.className = 'msg-actions';
+      actions.innerHTML = actionsHtml;
+      refs.answer.appendChild(actions);
+    }
+  }
+  refs.meta.textContent = meta || (`Cyber Agent · ${fmtTime(Date.now() / 1000)}` + (busySeconds ? ` · ${busySeconds.toFixed(1)}s` : ''));
+  scrollChat();
+}
+
+function setQuickReplies(items) {
+  const qr = $('#quick-replies');
+  if (!qr) return;
+  if (!items || !items.length) { qr.hidden = true; qr.innerHTML = ''; return; }
+  qr.hidden = false;
+  qr.innerHTML = items.map((it, i) => `<button class="quick-btn ${it.secondary ? 'secondary' : ''}" data-q="${i}">${esc(it.label)}</button>`).join('');
+  qr._items = items;
+}
+
+async function refreshSessions() {
+  try {
+    const data = await api('/api/sessions');
+    S.sessions = data.sessions || [];
+    if (S.state) S.state.sessions = S.sessions;
+    renderConvList();
+    if (S.route === 'sessions') renderSessionsPage();
+  } catch (e) { /* non-fatal */ }
+}
+
+async function openSession(sid, silent = false) {
+  let d;
+  try {
+    d = await api('/api/sessions/' + encodeURIComponent(sid));
+  } catch (e) {
+    if (!silent) toast(e.message, true);
+    return;
+  }
+  if (S.jobId) { toast('Wait for the current agent turn to finish before switching conversations.', true); return; }
+  S.sessionId = sid;
+  const msgs = $('#messages');
+  msgs.innerHTML = '';
+  const list = d.messages || [];
+  list.forEach((m, idx) => {
+    if (m.role === 'user') {
+      msgs.appendChild(messageRow('user', m.content, fmtTime(m.created)));
+    } else {
+      const row = messageRow('assistant', m.content, 'Cyber Agent · ' + fmtTime(m.created));
+      if (idx === list.length - 1 && d.last_assessment_id) {
+        const actions = document.createElement('div');
+        actions.className = 'msg-actions';
+        const nf = d.finding_count != null ? ` (${d.finding_count})` : '';
+        actions.innerHTML = `<button class="btn btn-sm" data-open-findings="${esc(d.last_assessment_id)}">View findings${esc(nf)}</button>
+          <button class="btn btn-sm" data-open-report="${esc(d.last_assessment_id)}">Open report ↗</button>
+          <button class="btn btn-sm" data-open-tasks="${esc(d.last_assessment_id)}">Task timeline</button>`;
+        row.querySelector('.msg-main').appendChild(actions);
+      }
+      msgs.appendChild(row);
+    }
+  });
+  if (d.permission && ['ask', 'auto', 'full'].includes(d.permission)) {
+    const sel = $('#sel-permission');
+    if (sel) sel.value = d.permission;
+    if (S.state) S.state.permission = d.permission;
+  }
+  updateEmptyState();
+  renderTodos(d.todos || []);
+  renderConvList();
+  setQuickReplies([]);
+  setBusy(false);
+  scrollChat();
+  const ta = $('#chat-input');
+  if (ta && !silent) ta.focus();
+}
+
+async function finalizeDone(job, refs, started) {
+  const reply = job.reply || '';
+  const secs = ((job.finished || Date.now() / 1000) - started);
+  finishAssistant(refs, reply, {meta: `Cyber Agent · ${fmtTime(Date.now() / 1000)} · ${secs.toFixed(1)}s`, events: job.events || []});
+  setBusy(false);
+  S.jobId = null;
+  if (job.session_id) S.sessionId = job.session_id;
+  const aid = job.assessment_id || '';
+  if (aid && (reply.startsWith('Done. Assessment') || reply.includes('finding(s)'))) {
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    actions.innerHTML = `<button class="btn btn-sm" data-open-findings="${esc(aid)}">View findings (${esc(aid)})</button>
+      <button class="btn btn-sm" data-open-report="${esc(aid)}">Open report ↗</button>
+      <button class="btn btn-sm" data-open-tasks="${esc(aid)}">Task timeline</button>`;
+    refs.answer.appendChild(actions);
+  }
+  if (reply.startsWith('Before I scan ')) {
+    setQuickReplies([
+      {label: "✓ I'm authorized — scan it", send: 'yes'},
+      {label: 'Cancel', secondary: true, send: ''},
+    ]);
+  } else if (reply.includes("Permission mode is 'ask'")) {
+    setQuickReplies([
+      {label: '✓ Yes, proceed', send: 'yes'},
+      {label: 'Cancel', secondary: true, send: ''},
+    ]);
+  } else if (aid || (S.sessionId && reply.match(/finding/i))) {
+    setQuickReplies([
+      {label: 'Explain the top finding', send: 'Explain the top finding in simple terms'},
+      {label: 'How do I exploit it? (authorized lab)', send: 'How can I exploit the top finding in this authorized lab?'},
+      {label: 'How do I fix it?', send: 'How do I fix the top finding?'},
+      {label: 'Give me the report', send: 'what did you find?', secondary: true},
+    ]);
+  } else {
+    setQuickReplies([]);
+  }
+  refreshSessions();
+  try {
+    const st = await api('/api/state' + (S.sessionId ? '?session_id=' + encodeURIComponent(S.sessionId) : ''));
+    S.state = st; S.models = st.models; S.assessments = st.assessments || [];
+    renderSidebar(); renderBadges(); renderTodos(st.todos || []);
+  } catch (e) { /* ignore */ }
+  renderSelectors();
+  if (S.route === 'models') renderModelsPage();
+  scrollChat();
+}
+
+function finalizeJobError(refs, message, started) {
+  const secs = ((Date.now() / 1000) - started);
+  finishAssistant(refs, message || 'Unknown error', {error: true, meta: `Error · ${secs.toFixed(1)}s`, busySeconds: secs});
+  setBusy(false);
+  S.jobId = null;
+  setQuickReplies([]);
+  toast(message || 'Agent job failed', true);
+}
+
+function pollJob(jobId, refs, started) {
+  const tick = async () => {
+    if (S.jobId !== jobId) return;
+    let job;
+    try {
+      job = await api('/api/jobs/' + encodeURIComponent(jobId));
+    } catch (e) {
+      finalizeJobError(refs, e.message, started);
+      return;
+    }
+    renderJobEvents(refs, job.events || []);
+    if (job.status === 'running') {
+      S.pollTimer = setTimeout(tick, 420);
+      return;
+    }
+    if (job.status === 'done') await finalizeDone(job, refs, started);
+    else finalizeJobError(refs, job.error || 'Unknown error', started);
+  };
+  S.pollTimer = setTimeout(tick, 120);
+}
+
+function hideSlashPopup() {
+  const el = $('#slash-popup');
+  if (el) { el.hidden = true; el.innerHTML = ''; }
+  S._slashMatches = [];
+}
+
+function renderSlashPopup() {
+  const el = $('#slash-popup');
+  const ta = $('#chat-input');
+  if (!el || !ta) return;
+  const v = ta.value || '';
+  if (!v.startsWith('/') || /\s/.test(v)) { hideSlashPopup(); return; }
+  const matches = SLASH_COMMANDS.filter(([cmd]) => cmd.startsWith(v.toLowerCase()));
+  if (!matches.length) { hideSlashPopup(); return; }
+  S._slashMatches = matches;
+  el.innerHTML = matches.map(([cmd, desc]) =>
+    `<div class="slash-item" data-cmd="${esc(cmd)}"><code>${esc(cmd)}</code><span>${esc(desc)}</span></div>`).join('');
+  el.hidden = false;
+}
+
+function applySlashCommand(cmd) {
+  const ta = $('#chat-input');
+  if (!ta) return;
+  ta.value = cmd === '/help' ? '/help' : cmd + ' ';
+  hideSlashPopup();
+  ta.focus();
+  autoGrow();
+  if (cmd === '/help') sendMessage('/help');
+}
+
+async function sendMessage(textOverride) {
+  if (S.busy) { toast('The agent is still working — wait for the current turn to finish.'); return; }
+  const ta = $('#chat-input');
+  const text = String(textOverride !== undefined ? textOverride : (ta ? ta.value : '')).trim();
+  if (!text) return;
+  setBusy(true);
+  setQuickReplies([]);
+  hideSlashPopup();
+  if (text.startsWith('/') && S.sessionId === null) {
+    // slash commands work in a new session too; ChatSession creates it lazily
+  }
+  appendUser(text);
+  if (ta) { ta.value = ''; autoGrow(); }
+  const refs = appendPending();
+  const started = Date.now() / 1000;
+  try {
+    const res = await api('/api/chat', {method: 'POST', body: {session_id: S.sessionId, text}});
+    S.jobId = res.job_id;
+    pollJob(res.job_id, refs, started);
+  } catch (e) {
+    finalizeJobError(refs, e.message, started);
+  }
+}
+
+/* ------------------------------ badges ------------------------------ */
+function renderBadges() {
+  const assessments = (S.state && S.state.assessments) || S.assessments || [];
+  const totalFindings = assessments.reduce((a, x) => a + Number(x.findings || 0), 0);
+  const nt = document.querySelector('#nav-task-count');
+  const nf = document.querySelector('#nav-finding-count');
+  if (nt) nt.textContent = assessments.length ? String(assessments.length) : '';
+  if (nf) nf.textContent = totalFindings ? String(totalFindings) : '';
+}
+
+/* ------------------------------ findings page ------------------------------ */
+function findingDetailHtml(f) {
+  const d = f.detail || {};
+  const evidence = d.evidence || f.proof || '';
+  const metaRows = [];
+  const addMeta = (label, val) => { if (val) metaRows.push(`<div><span class="muted small">${esc(label)}:</span> ${val}</div>`); };
+  addMeta('Category', esc(f.category || '—'));
+  addMeta('CWE', esc(f.cwe || '—'));
+  addMeta('OWASP', esc(f.owasp || '—'));
+  addMeta('Confidence', f.confidence != null ? Math.round(Number(f.confidence) * 100) + '%' : '—');
+  addMeta('Validation', esc(f.validation_status || '—'));
+  addMeta('Parameter', d.param ? `<code>${esc(d.param)}</code>` : '');
+  addMeta('Payload', d.payload ? `<code>${esc(d.payload)}</code>` : '');
+  addMeta('Request', d.url ? `<span class="asset-cell">${esc(d.url)}</span>` : '');
+  addMeta('Assessment', f.assessment_id ? `<code>${esc(f.assessment_id)}</code>` : '');
+  return `<div class="finding-detail-grid">
+    <div class="finding-detail">
+      ${f.explanation ? `<h4>What it is</h4><div>${esc(f.explanation)}</div>` : ''}
+      ${f.impact ? `<h4>Why it matters</h4><div>${esc(f.impact)}</div>` : ''}
+      ${evidence ? `<h4>Evidence (from the target)</h4><pre class="proof-box">${esc(evidence)}</pre>` : ''}
+      ${f.poc ? `<h4>Proof of concept</h4><div>${esc(f.poc)}</div>` : ''}
+      ${f.remediation ? `<h4>How to fix it</h4><div>${esc(f.remediation)}</div>` : ''}
+    </div>
+    <div class="finding-detail">
+      <h4>Details</h4>
+      <div class="stack" style="gap:4px">${metaRows.join('')}</div>
+      ${f.assessment_id ? `<div class="msg-actions"><button class="btn btn-sm" data-open-report="${esc(f.assessment_id)}">Open full report ↗</button><button class="btn btn-sm" data-open-tasks="${esc(f.assessment_id)}">Task timeline</button></div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderFindingsStats() {
+  const c = S.findingCounts || {};
+  const total = S.findings.length;
+  const cards = [
+    ['total', 'Total findings', total],
+    ['crit', 'Critical', c.critical || 0],
+    ['high', 'High', c.high || 0],
+    ['med', 'Medium', c.medium || 0],
+    ['low', 'Low', c.low || 0],
+    ['info', 'Info', c.info || 0],
+  ];
+  const el = $('#findings-stats');
+  if (!el) return;
+  el.innerHTML = cards.map(([cls, label, val]) => `
+    <div class="stat-card ${cls}">
+      <div class="label">${esc(label)}</div>
+      <div class="value">${fmtNum(val)}</div>
+      <div class="sub">${cls === 'total' ? 'across assessments' : 'severity'}</div>
+    </div>`).join('');
+}
+
+function renderFindings() {
+  const tbody = $('#findings-body');
+  const empty = $('#findings-empty');
+  if (!tbody) return;
+  const f = S.findingFilter;
+  const q = (f.q || '').trim().toLowerCase();
+  const list = S.findings.filter((x) => {
+    if (f.sev !== 'all' && String(x.severity || 'info').toLowerCase() !== f.sev) return false;
+    if (f.aid && x.assessment_id !== f.aid) return false;
+    if (q) {
+      const hay = [x.title, x.asset, x.cwe, x.owasp, x.explanation, x.category, x.assessment_id, x.assessment_objective].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  tbody.innerHTML = list.map((x, i) => {
+    const d = x.detail || {};
+    const subParts = [];
+    if (x.owasp) subParts.push(x.owasp);
+    if (d.param) subParts.push('param ' + d.param);
+    if (x.category) subParts.push(x.category);
+    return `<tr class="data-row" data-idx="${i}">
+      <td><button class="chev" aria-label="Expand">▸</button></td>
+      <td>${sevBadge(x.severity)}</td>
+      <td><div class="finding-title">${esc(x.title || '')}</div>
+          <div class="finding-sub">${esc(subParts.join(' · '))}</div></td>
+      <td><span class="asset-cell">${esc(x.asset || '')}</span></td>
+      <td>${statusBadge(x.validation_status)}</td>
+      <td><code>${esc(x.assessment_id || '')}</code><div class="finding-sub">${esc((x.assessment_objective || '').slice(0, 60))}</div></td>
+      <td><button class="btn btn-sm" data-open-report="${esc(x.assessment_id || '')}">Report ↗</button></td>
+    </tr>
+    <tr class="detail-row" hidden><td colspan="7">${findingDetailHtml(x)}</td></tr>`;
+  }).join('');
+  if (empty) empty.hidden = list.length > 0;
+  const sv = $('#finding-sev');
+  if (sv) $$('.seg-btn', sv).forEach((b) => b.classList.toggle('active', b.dataset.sev === f.sev));
+  const fa = $('#finding-assessment');
+  if (fa) {
+    const ids = Array.from(new Set(S.findings.map((x) => x.assessment_id).filter(Boolean)));
+    const cur = f.aid || '';
+    if (fa.dataset.count !== String(ids.length) || fa.value !== cur) {
+      fa.innerHTML = '<option value="">All assessments</option>' + ids.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+      fa.dataset.count = String(ids.length);
+    }
+    fa.value = ids.includes(cur) ? cur : '';
+  }
+}
+
+async function loadFindings() {
+  try {
+    const data = await api('/api/findings');
+    S.findings = data.findings || [];
+    S.findingCounts = data.counts || {};
+    renderFindingsStats();
+    renderFindings();
+  } catch (e) {
+    toast('Could not load findings: ' + e.message, true);
+  }
+}
+
+/* ------------------------------ tasks page ------------------------------ */
+function renderAssessmentList() {
+  const el = $('#assessment-list');
+  if (!el) return;
+  if (!S.assessments.length) {
+    el.innerHTML = `<div class="empty-panel">No assessments yet.<br><br>Open <b>Chat</b> and give a target, e.g.<br><code>find vulnerabilities or bugs for https://your-lab-site</code><br><br>Only test systems you are authorized to test.</div>`;
+    return;
+  }
+  el.innerHTML = S.assessments.map((a) => {
+    const sev = a.severity || {};
+    const mini = ['critical', 'high', 'medium', 'low', 'info'].filter((k) => sev[k]).map((k) => sevBadge(k) + `<span class="small muted">${sev[k]}</span>`).join(' ');
+    const t = a.tasks || {};
+    const done = (t.completed || 0) + (t.failed || 0) + (t.blocked || 0);
+    return `<div class="task-card ${a.id === S.selectedAssessment ? 'active' : ''}" data-id="${esc(a.id)}">
+      <div class="tc-top"><span class="tc-id">${esc(a.id)}</span>${statusBadge(a.status)}</div>
+      <div class="tc-obj">${esc(a.objective || '(no objective)')}</div>
+      <div class="tc-meta"><span>${esc(fmtAgo(a.created))}</span><span>·</span><span>${a.findings || 0} finding(s)</span>
+        <span>·</span><span>${done}/${a.task_count || 0} tasks</span>${mini ? ' ' + mini : ''}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderAssessmentDetail() {
+  const el = $('#assessment-detail');
+  if (!el) return;
+  const d = S.assessmentDetail;
+  if (!d) {
+    el.innerHTML = '<div class="empty-panel">Select an assessment to see its agent timeline, metrics and report.</div>';
+    return;
+  }
+  const a = d.assessment || {};
+  const aid = a.id || '';
+  const metricCards = [];
+  const m = (d.metrics && d.metrics[0]) || null;
+  if (m) {
+    metricCards.push(['HTTP requests', m.http_requests ?? '—']);
+    metricCards.push(['Pages crawled', m.pages_crawled ?? '—']);
+    metricCards.push(['Injection points', m.injection_points ?? '—']);
+    metricCards.push(['API endpoints (JS)', m.api_endpoints ?? '—']);
+    metricCards.push(['Engine time', (m.elapsed_s ?? '—') + 's']);
+    metricCards.push(['Crawl time', (m.crawl_s ?? '—') + 's']);
+    const lp = m.llm_plan || {};
+    const la = m.llm_analysis || {};
+    if (lp.provider) metricCards.push(['Planner (LLM)', `${Math.round((lp.latency_ms || 0) / 100) / 10}s · ${fmtNum(lp.tokens || 0)} tok`]);
+    if (la.provider) metricCards.push(['Analyst (LLM)', `${Math.round((la.latency_ms || 0) / 100) / 10}s · ${fmtNum(la.tokens || 0)} tok`]);
+  }
+  const tasks = (d.tasks || []).map((t) => {
+    const st = String(t.status || '').toLowerCase();
+    const icon = st === 'completed' ? '✓' : (st === 'failed' || st === 'blocked') ? '!' : st === 'running' ? '●' : '○';
+    const dur = t.duration_s != null ? (t.duration_s + 's') : '';
+    return `<div class="tl-row ${esc(st)}">
+      <span class="tl-icon">${icon}</span>
+      <div class="tl-body">
+        <div class="tl-top"><span class="tl-agent">${esc(t.agent_type || 'agent')}</span>${statusBadge(t.status)}
+          <span class="tl-right">${t.findings_count ? t.findings_count + ' finding(s)' : ''} ${esc(dur)}</span></div>
+        <div class="tl-obj">${esc(t.objective || '')}${t.error ? ' — <span style="color:var(--danger)">' + esc(t.error) + '</span>' : ''}</div>
+      </div>
+    </div>`;
+  }).join('');
+  const findings = (d.findings || []).map((f) => `
+    <div class="mini-finding">${sevBadge(f.severity)}
+      <div style="min-width:0"><div class="finding-title">${esc(f.title || '')}</div>
+      <div class="finding-sub">${esc(f.asset || '')} · ${esc(f.validation_status || '')}</div></div>
+    </div>`).join('') || '<div class="muted small">No findings recorded.</div>';
+  const steps = (d.next_steps || []).map((s) => `<li>${esc(s)}</li>`).join('');
+  const swarmBlocks = (d.tasks || []).filter((t) => t.statistics && t.statistics.swarm).map((t) => {
+    const sw = t.statistics.swarm;
+    const ags = sw.agents || [];
+    const doneN = ags.filter((a) => a.status === 'completed').length;
+    const cards = ags.map((a) => `<div class="swarm-card ${esc(a.status || '')}">
+      <div class="sw-name"><span class="dot ${a.status === 'completed' ? 'online' : (a.status === 'failed' ? 'offline' : '')}"></span>
+        ${esc(a.name)}${statusBadge(a.status)}</div>
+      <div class="sw-role">${esc(a.role || '')} · ${esc(a.phase || '')}</div>
+      <div class="sw-job">${esc(a.job || '')}</div>
+      <div class="sw-meta">${Number(a.elapsed_s || 0).toFixed(2)}s · ${a.findings || 0} finding(s)${a.error ? ' · ' + esc(a.error.slice(0, 60)) : ''}</div>
+    </div>`).join('');
+    return `<div style="margin-bottom:12px">
+      <div class="muted small" style="margin-bottom:4px"><b>${esc(t.agent_type || 'web')} agent</b> — ${esc(t.objective || '')}<br>
+      ${ags.length} specialist sub-agents · ${doneN} completed${sw.failed ? ' · ' + sw.failed + ' failed' : ''} ·
+      max concurrent ${sw.max_concurrent || 0} · swarm width ${sw.width || 0} ·
+      parallel work ${sw.phase_elapsed_sum_s || 0}s vs sequential sum ${sw.phase_serial_sum_s || 0}s</div>
+      <div class="swarm-grid">${cards}</div></div>`;
+  }).join('');
+  const swarmHtml = swarmBlocks ? `<div class="summary-box"><h4>Sub-agent swarm — specialist agents working in parallel</h4>${swarmBlocks}</div>` : '';
+  el.innerHTML = `
+    <div class="detail-head">
+      <div><h2>${esc(a.objective || 'Assessment')}</h2>
+        <div class="detail-sub"><code>${esc(aid)}</code>${statusBadge(a.status)}<span>${esc(fmtTime(a.created))}</span>
+          <span>${d.findings.length} finding(s)</span><span>${d.evidence_count} evidence record(s)</span></div></div>
+      <div class="detail-actions">
+        <button class="btn" data-open-report="${esc(aid)}">Open report ↗</button>
+        <button class="btn" data-open-findings="${esc(aid)}">View findings</button>
+      </div>
+    </div>
+    ${d.summary ? `<div class="summary-box"><h4>Executive summary</h4><div>${esc(d.summary)}</div>
+      ${steps ? `<h4 style="margin-top:10px">Recommended next steps</h4><ol style="margin:0;padding-left:18px">${steps}</ol>` : ''}</div>`
+      : '<div class="summary-box"><h4>Executive summary</h4><div class="muted">No summary recorded for this assessment.</div></div>'}
+    ${metricCards.length ? `<div class="metrics-grid">${metricCards.map(([lab, val]) => `<div class="metric"><div class="m-val">${esc(val)}</div><div class="m-lab">${esc(lab)}</div></div>`).join('')}</div>` : ''}
+    ${swarmHtml}
+    <h3 style="margin:12px 0 4px;font-size:13px">Agent task timeline</h3>
+    <div class="timeline">${tasks || '<div class="muted small">No tasks.</div>'}</div>
+    <h3 style="margin:16px 0 4px;font-size:13px">Findings (${d.findings.length})</h3>
+    <div class="mini-findings">${findings}</div>
+    <details class="card" style="margin-top:16px;box-shadow:none">
+      <summary style="cursor:pointer;font-weight:700;font-size:13px">Full evidence-backed report</summary>
+      <div class="msg-card" style="margin-top:10px">${renderMarkdown(d.report_md || '')}</div>
+    </details>`;
+}
+
+async function loadAssessmentDetail(aid) {
+  try {
+    S.assessmentDetail = await api('/api/assessments/' + encodeURIComponent(aid));
+    renderAssessmentDetail();
+  } catch (e) {
+    toast('Could not load assessment: ' + e.message, true);
+  }
+}
+
+async function loadAssessments() {
+  try {
+    const data = await api('/api/assessments');
+    S.assessments = data.assessments || [];
+    if (S.state) S.state.assessments = S.assessments;
+    if (S.selectedAssessment && !S.assessments.some((a) => a.id === S.selectedAssessment)) S.selectedAssessment = '';
+    if (!S.selectedAssessment && S.assessments.length) S.selectedAssessment = S.assessments[0].id;
+    renderAssessmentList();
+    renderBadges();
+    if (S.selectedAssessment) await loadAssessmentDetail(S.selectedAssessment);
+    else { S.assessmentDetail = null; renderAssessmentDetail(); }
+  } catch (e) {
+    toast('Could not load assessments: ' + e.message, true);
+  }
+}
+
+/* ------------------------------ sessions page ------------------------------ */
+function renderSessionsPage() {
+  const body = $('#sessions-body');
+  const empty = $('#sessions-empty');
+  if (!body) return;
+  const sessions = S.sessions || [];
+  body.innerHTML = sessions.map((s) => `<tr>
+    <td><b>${esc(s.title || 'New session')}</b></td>
+    <td><code>${esc(s.id)}</code></td>
+    <td>${s.messages || 0}</td>
+    <td>${s.finding_count ? `<button class="link-btn" data-sess-action="findings" data-id="${esc(s.id)}">${s.finding_count} finding(s)</button>` : '0'}</td>
+    <td>${esc(fmtTime(s.updated))}<div class="finding-sub">${esc(fmtAgo(s.updated))}</div></td>
+    <td><button class="btn btn-sm" data-sess-action="open" data-id="${esc(s.id)}">Open</button>
+        <button class="btn btn-sm" data-sess-action="rename" data-id="${esc(s.id)}">Rename</button>
+        <button class="btn btn-sm btn-danger" data-sess-action="delete" data-id="${esc(s.id)}">Delete</button></td>
+  </tr>`).join('');
+  if (empty) empty.hidden = sessions.length > 0;
+}
+
+async function loadSessionsPage() {
+  await refreshSessions();
+  renderSessionsPage();
+}
+
+/* ------------------------------ models page ------------------------------ */
+function renderModelsPage() {
+  const data = S.models || (S.state && S.state.models);
+  if (!data) return;
+  const grid = $('#providers-grid');
+  if (grid) {
+    grid.innerHTML = (data.providers || []).map((p) => `
+      <div class="provider-card ${p.preferred ? 'preferred' : ''}">
+        <div class="provider-head">
+          <span class="dot ${p.reachable ? 'online' : 'offline'}"></span>
+          <span class="provider-name">${esc(p.name)}</span>
+          <span class="badge ${p.preferred ? 'validated' : 'neutral'}">${p.preferred ? 'preferred' : esc(p.kind)}</span>
+        </div>
+        <div class="provider-model">${esc(p.model || 'no model detected')}</div>
+        <div class="provider-meta">
+          <span class="meta-chip">${esc(fmtCtx(p.context_window))}</span>
+          ${p.vision ? '<span class="meta-chip">vision</span>' : ''}
+          ${p.latency_ms ? `<span class="meta-chip">${Math.round(p.latency_ms)} ms</span>` : ''}
+          ${(p.efforts || []).length ? `<span class="meta-chip">effort: ${esc(p.efforts.join('/'))}</span>` : ''}
+          ${p.reachable ? '<span class="meta-chip" style="color:var(--ok)">online</span>' : '<span class="meta-chip" style="color:var(--danger)">offline</span>'}
+        </div>
+        ${p.error ? `<div class="provider-err">${esc(p.error)}</div>` : ''}
+        <div class="provider-actions">
+          ${p.preferred ? '' : `<button class="btn btn-sm" data-model-prefer="${esc(p.name)}">★ Use this model</button>`}
+          ${p.kind === 'registry' ? `<button class="btn btn-sm btn-danger" data-model-remove="${esc(p.name)}">Remove</button>` : ''}
+        </div>
+      </div>`).join('') || '<div class="empty-panel">No model providers configured. The offline mock is always available.</div>';
+  }
+  const me = $('#models-effort');
+  if (me) me.value = data.effort || data.default_effort || 'xhigh';
+  const mp = $('#models-permission');
+  if (mp) mp.value = (S.state && S.state.permission) || data.permission || 'auto';
+  const note = $('#effort-note');
+  if (note) {
+    const primary = (data.providers || []).find((p) => p.reachable && p.name !== 'mock');
+    const tiers = primary && primary.efforts && primary.efforts.length ? primary.efforts.join(', ') : 'low, medium, high, xhigh, off';
+    note.textContent = `Current effort: ${data.effort || data.default_effort} (server default: ${data.default_effort || 'xhigh'}). Accepted tiers reported by the active model: ${tiers}.`;
+  }
+  const sp = data.search || {};
+  const sel = $('#search-provider-select');
+  if (sel) {
+    const cur = String(sp.selection ?? '').toLowerCase();
+    const opts = ['random', 'false', ...(sp.status || []).map((x) => x.id)];
+    sel.innerHTML = opts.map((id) => `<option value="${esc(id)}">${esc(id === 'random' ? 'random (auto, sticky + failover)' : id === 'false' ? 'false (disabled)' : id)}</option>`).join('');
+    sel.value = opts.includes(cur) ? cur : 'random';
+  }
+  const spc = $('#search-provider-current');
+  if (spc) spc.textContent = 'Current selection: ' + (sp.selection === 'false' ? 'disabled' : (sp.selection || 'random (auto)'));
+  const list = $('#search-providers');
+  if (list) {
+    list.innerHTML = (sp.status || []).map((p) => `<div class="sp-row">
+      <span class="dot ${p.connected ? 'online' : 'offline'}"></span>
+      <span class="sp-id">${esc(p.id)}</span>
+      <span>${esc(p.name || p.id)}</span>
+      <span class="badge ${p.connected ? 'validated' : 'neutral'}">${p.connected ? 'connected' : 'not connected'}</span>
+      <span class="muted small">${p.connected ? '' : 'env: ' + esc(p.env || '-')}</span>
+      ${p.cooldown_s ? `<span class="badge potential">cooldown ${p.cooldown_s}s</span>` : ''}
+    </div>`).join('') || '<div class="muted small">No search providers reported.</div>';
+  }
+}
+
+async function loadModels(force = false) {
+  try {
+    const data = await api('/api/models' + (force ? '?force=1' : ''));
+    S.models = data;
+    if (S.state) S.state.models = data;
+    renderModelsPage();
+    renderSelectors();
+    renderSidebar();
+  } catch (e) {
+    toast('Could not probe models: ' + e.message, true);
+  }
+}
+
+/* ------------------------------ tools & workspace ------------------------------ */
+function renderTools() {
+  const tools = S.tools || [];
+  const installed = tools.filter((t) => t.installed);
+  const meta = $('#tools-meta');
+  if (meta) meta.textContent = `${installed.length} installed · ${tools.length - installed.length} missing — discovery runs in parallel (asyncio.to_thread)`;
+  const grid = $('#tools-grid');
+  if (grid) {
+    grid.innerHTML = tools.map((t) => `<div class="tool-card">
+      <div class="t-name"><span class="dot ${t.installed ? 'online' : 'offline'}"></span>${esc(t.name)}
+        <span class="badge ${t.installed ? 'validated' : 'neutral'}" style="margin-left:auto">${t.installed ? 'installed' : 'missing'}</span></div>
+      <div class="t-ver">${esc(t.installed ? (t.version || 'version unknown') : ('package: ' + (t.distro_package || t.name)))}</div>
+      <div class="t-cap">${esc((t.capabilities || []).join(' · '))}</div>
+    </div>`).join('') || '<div class="muted small">No tools discovered.</div>';
+  }
+}
+
+async function loadTools() {
+  try {
+    const data = await api('/api/tools');
+    S.tools = data.tools || [];
+    renderTools();
+  } catch (e) { toast('Tool discovery failed: ' + e.message, true); }
+}
+
+async function loadWorkspace(path) {
+  let doc;
+  try {
+    doc = await api('/api/workspace?path=' + encodeURIComponent(path || ''));
+  } catch (e) {
+    toast('Workspace error: ' + e.message, true);
+    return;
+  }
+  if (doc.type === 'directory') {
+    S.wsPath = (path || '').replace(/\/+$/, '');
+    const wp = $('#ws-path');
+    if (wp) wp.textContent = '/' + S.wsPath;
+    const editorWrap = $('#ws-editor-wrap');
+    if (editorWrap) editorWrap.hidden = true;
+    const list = $('#ws-list');
+    if (list) {
+      const entries = doc.entries || [];
+      list.innerHTML = entries.length ? entries.map((e) => {
+        const isDir = e.endsWith('/');
+        const clean = e.replace(/\/+$/, '');
+        return `<div class="ws-entry" data-ws-path="${esc(clean)}" data-ws-dir="${isDir ? '1' : '0'}">
+          <span class="ic">${isDir ? '▸' : '·'}</span><span>${esc(e)}</span></div>`;
+      }).join('') : '<div class="muted small" style="padding:8px">Empty directory.</div>';
+    }
+  } else {
+    S.wsFile = doc.path || path;
+    const editorWrap = $('#ws-editor-wrap');
+    if (editorWrap) editorWrap.hidden = false;
+    const fn = $('#ws-file-name');
+    if (fn) fn.textContent = S.wsFile + ` (${doc.total_lines || 0} lines)`;
+    const editor = $('#ws-editor');
+    if (editor) editor.value = (doc.lines || []).map((l) => l.text).join('\n');
+  }
+}
+
+async function loadToolsPage() {
+  if (S.state) {
+    const r = $('#ws-root');
+    if (r) r.textContent = S.state.workspace || '';
+  }
+  await loadTools();
+  await loadWorkspace(S.wsPath || '');
+}
+
+/* ------------------------------ stats page ------------------------------ */
+function renderStats() {
+  const d = S.stats;
+  if (!d) return;
+  const st = d.store || {};
+  const usage = d.usage || {};
+  const cache = d.cache || {};
+  const cards = [
+    ['total', 'Assessments', st.assessments || 0, 'all time'],
+    ['high', 'Findings', st.findings || 0, 'evidence-backed'],
+    ['info', 'Evidence records', st.evidence || 0, 'append-only'],
+    ['low', 'Sessions', st.sessions || 0, 'persisted'],
+    ['med', 'Total tokens', usage.total_tokens || 0, 'model calls'],
+    ['low', 'Cache hit ratio', Math.round((cache.hit_ratio || 0) * 100) + '%', `${cache.size || 0} entries`],
+  ];
+  const cardsEl = $('#stats-cards');
+  if (cardsEl) cardsEl.innerHTML = cards.map(([cls, lab, val, sub]) => `
+    <div class="stat-card ${cls}"><div class="label">${esc(lab)}</div>
+      <div class="value">${typeof val === 'number' ? fmtNum(val) : esc(val)}</div>
+      <div class="sub">${esc(sub)}</div></div>`).join('');
+  const ub = $('#usage-body');
+  if (ub) {
+    const rows = Object.entries(usage.by_model || {});
+    ub.innerHTML = rows.length ? rows.map(([model, u]) => `<tr>
+      <td><code>${esc(model)}</code></td><td>${fmtNum(u.calls)}</td><td>${fmtNum(u.total_tokens)}</td>
+      <td>${fmtNum(u.avg_latency_ms)} ms</td><td>${fmtNum(u.max_latency_ms)} ms</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No model usage recorded yet. Run an assessment in Chat.</td></tr>';
+  }
+  const pb = $('#purpose-body');
+  if (pb) {
+    const rows = usage.by_purpose || [];
+    pb.innerHTML = rows.length ? rows.map((u) => `<tr>
+      <td><code>${esc(u.purpose || 'chat')}</code></td><td>${fmtNum(u.calls)}</td><td>${fmtNum(u.total_tokens)}</td>
+      <td>${fmtNum(u.avg_latency_ms)} ms</td></tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No usage yet.</td></tr>';
+  }
+  const lb = $('#logs-body');
+  if (lb) {
+    const rows = d.logs || [];
+    lb.innerHTML = rows.length ? rows.map((r) => `<tr>
+      <td>${esc(fmtTime(r.ts))}</td><td><code>${esc(r.actor || '')}</code></td><td>${esc(r.action || '')}</td>
+      <td style="word-break:break-word">${esc(r.detail || '')}</td></tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No audit entries yet.</td></tr>';
+  }
+}
+
+async function loadStats() {
+  try {
+    S.stats = await api('/api/stats');
+    renderStats();
+  } catch (e) { toast('Could not load stats: ' + e.message, true); }
+}
+
+/* ------------------------------ navigation ------------------------------ */
+const VIEWS = ['chat', 'tasks', 'findings', 'sessions', 'models', 'tools', 'stats'];
+function setView(view, replace = false) {
+  if (!VIEWS.includes(view)) view = 'chat';
+  S.route = view;
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + view));
+  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  if (replace) history.replaceState(null, '', '#' + view);
+  else if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
+  if (view === 'chat') { renderConvList(); scrollChat(); }
+  if (view === 'tasks') loadAssessments();
+  if (view === 'findings') loadFindings();
+  if (view === 'sessions') loadSessionsPage();
+  if (view === 'models') loadModels(false);
+  if (view === 'tools') loadToolsPage();
+  if (view === 'stats') loadStats();
+}
+
+window.openReport = (aid) => {
+  if (aid) window.open('/api/report/' + encodeURIComponent(aid) + '?format=html', '_blank');
+};
+window.openFindingsFor = (aid) => {
+  S.findingFilter.aid = aid || '';
+  S.findingFilter.sev = 'all';
+  S.findingFilter.q = '';
+  const si = $('#finding-search'); if (si) si.value = '';
+  setView('findings');
+};
+window.openTasksFor = (aid) => {
+  S.selectedAssessment = aid || '';
+  setView('tasks');
+};
+
+/* ------------------------------ bindings ------------------------------ */
+function bindGlobalUI() {
+  $$('.nav-item').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+  window.addEventListener('hashchange', () => {
+    const v = (location.hash || '').replace('#', '');
+    if (VIEWS.includes(v) && v !== S.route) setView(v, true);
+  });
+  const themeBtn = $('#btn-theme');
+  if (themeBtn) themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = cur;
+    localStorage.setItem('ak-theme-v2', cur);
+  });
+
+  // chat
+  const newBtn = $('#btn-new-chat');
+  if (newBtn) newBtn.addEventListener('click', () => { newConversation(); });
+  const newBtn2 = $('#btn-new-session-page');
+  if (newBtn2) newBtn2.addEventListener('click', () => { newConversation(); setView('chat'); });
+  const clearHistBtn = $('#btn-clear-history');
+  if (clearHistBtn) clearHistBtn.addEventListener('click', async () => {
+    if (!window.confirm('Delete ALL saved conversations, findings, reports and evidence? This cannot be undone.')) return;
+    try {
+      const res = await api('/api/history/clear', {method: 'POST', body: {}});
+      const d = res.deleted || {};
+      toast(`History cleared: ${d.sessions || 0} conversation(s), ${d.findings || 0} finding(s), ${d.assessments || 0} assessment(s)`);
+      newConversation();
+      try { await loadState(); } catch (e) { /* ignore */ }
+      renderSessionsPage();
+      toast('All history cleared');
+    } catch (e) { toast(e.message, true); }
+  });
+  const convList = $('#conv-list');
+  if (convList) convList.addEventListener('click', (ev) => {
+    const item = ev.target.closest('.conv-item');
+    if (item) openSession(item.dataset.id);
+  });
+  const input = $('#chat-input');
+  const sendBtn = $('#btn-send');
+  if (sendBtn) sendBtn.addEventListener('click', () => sendMessage());
+  if (input) {
+    input.addEventListener('input', () => { autoGrow(); renderSlashPopup(); });
+    input.addEventListener('keydown', (ev) => {
+      const popup = $('#slash-popup');
+      if (popup && !popup.hidden && S._slashMatches && S._slashMatches.length) {
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+          applySlashCommand(S._slashMatches[0][0]);
+          return;
+        }
+        if (ev.key === 'Escape') { ev.preventDefault(); hideSlashPopup(); return; }
+      }
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        hideSlashPopup();
+        sendMessage();
+      }
+    });
+  }
+  const slashPopup = $('#slash-popup');
+  if (slashPopup) slashPopup.addEventListener('mousedown', (ev) => {
+    const item = ev.target.closest('.slash-item');
+    if (!item) return;
+    ev.preventDefault();
+    applySlashCommand(item.dataset.cmd);
+  });
+  const empty = $('#chat-empty');
+  if (empty) empty.addEventListener('click', (ev) => {
+    const chip = ev.target.closest('.chip');
+    if (!chip) return;
+    const prompt = chip.dataset.prompt || '';
+    if (prompt) sendMessage(prompt);
+  });
+  const qr = $('#quick-replies');
+  if (qr) qr.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.quick-btn');
+    if (!btn) return;
+    const item = (qr._items || [])[Number(btn.dataset.q)];
+    if (!item) return;
+    if (item.send) sendMessage(item.send);
+    else setQuickReplies([]);
+  });
+  // global action buttons (open report/findings/tasks) generated in messages/tables
+  document.addEventListener('click', (ev) => {
+    const r = ev.target.closest('[data-open-report]');
+    if (r) { ev.preventDefault(); ev.stopPropagation(); window.openReport(r.dataset.openReport); return; }
+    const f = ev.target.closest('[data-open-findings]');
+    if (f) { ev.preventDefault(); ev.stopPropagation(); window.openFindingsFor(f.dataset.openFindings); return; }
+    const t = ev.target.closest('[data-open-tasks]');
+    if (t) { ev.preventDefault(); ev.stopPropagation(); window.openTasksFor(t.dataset.openTasks); return; }
+  });
+
+  // selectors
+  const selModel = $('#sel-model');
+  if (selModel) selModel.addEventListener('change', async () => {
+    try {
+      await api('/api/models/prefer', {method: 'POST', body: {name: selModel.value}});
+      S.models.preferred = selModel.value;
+      if (S.state) S.state.models.preferred = selModel.value;
+      toast('Pinned preferred model: ' + selModel.value + ' (failover still applies)');
+      renderSidebar();
+      if (S.route === 'models') renderModelsPage();
+    } catch (e) { toast(e.message, true); }
+  });
+  const selEffort = $('#sel-effort');
+  if (selEffort) selEffort.addEventListener('change', async () => {
+    try {
+      await api('/api/effort', {method: 'POST', body: {effort: selEffort.value}});
+      S.models.effort = selEffort.value;
+      if (S.state) S.state.effort = selEffort.value;
+      toast('Reasoning effort set to ' + selEffort.value);
+      if (S.route === 'models') renderModelsPage();
+    } catch (e) { toast(e.message, true); }
+  });
+  const selPerm = $('#sel-permission');
+  if (selPerm) selPerm.addEventListener('change', async () => {
+    try {
+      await api('/api/permission', {method: 'POST', body: {permission: selPerm.value}});
+      if (S.state) S.state.permission = selPerm.value;
+      if (S.models) S.models.permission = selPerm.value;
+      toast('Permission mode: ' + selPerm.value);
+      if (S.route === 'models') renderModelsPage();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // findings
+  const fSev = $('#finding-sev');
+  if (fSev) fSev.addEventListener('click', (ev) => {
+    const b = ev.target.closest('.seg-btn');
+    if (!b) return;
+    S.findingFilter.sev = b.dataset.sev || 'all';
+    renderFindings();
+  });
+  const fSearch = $('#finding-search');
+  if (fSearch) fSearch.addEventListener('input', () => {
+    S.findingFilter.q = fSearch.value || '';
+    renderFindings();
+  });
+  const fAssess = $('#finding-assessment');
+  if (fAssess) fAssess.addEventListener('change', () => {
+    S.findingFilter.aid = fAssess.value || '';
+    renderFindings();
+  });
+  const fBody = $('#findings-body');
+  if (fBody) fBody.addEventListener('click', (ev) => {
+    if (ev.target.closest('button:not(.chev), a')) return;
+    const row = ev.target.closest('tr.data-row');
+    if (!row) return;
+    const detail = row.nextElementSibling;
+    if (detail && detail.classList.contains('detail-row')) {
+      detail.hidden = !detail.hidden;
+      const chev = row.querySelector('.chev');
+      if (chev) chev.textContent = detail.hidden ? '▸' : '▾';
+    }
+  });
+  const rf = $('#btn-refresh-findings');
+  if (rf) rf.addEventListener('click', loadFindings);
+  const ef = $('#btn-export-findings');
+  if (ef) ef.addEventListener('click', () => {
+    const aid = (S.assessments[0] && S.assessments[0].id) || (S.findings[0] && S.findings[0].assessment_id);
+    if (aid) window.openReport(aid); else toast('No report yet — run an assessment first.', true);
+  });
+
+  // tasks
+  const rt = $('#btn-refresh-tasks');
+  if (rt) rt.addEventListener('click', loadAssessments);
+  const alist = $('#assessment-list');
+  if (alist) alist.addEventListener('click', (ev) => {
+    const card = ev.target.closest('.task-card');
+    if (!card) return;
+    S.selectedAssessment = card.dataset.id;
+    renderAssessmentList();
+    loadAssessmentDetail(S.selectedAssessment);
+  });
+
+  // sessions page
+  const sbody = $('#sessions-body');
+  if (sbody) sbody.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-sess-action]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.sessAction;
+    const sess = S.sessions.find((s) => s.id === id) || {};
+    if (action === 'open') {
+      await openSession(id);
+      setView('chat');
+    } else if (action === 'findings') {
+      const latestAid = (sess.assessment_ids && sess.assessment_ids.length) ? sess.assessment_ids[sess.assessment_ids.length - 1] : '';
+      if (latestAid) window.openFindingsFor(latestAid); else toast('No findings linked to this session.');
+    } else if (action === 'rename') {
+      const title = window.prompt('New conversation title:', sess.title || '');
+      if (!title || !title.trim()) return;
+      try {
+        await api('/api/sessions/' + encodeURIComponent(id) + '/rename', {method: 'POST', body: {title: title.trim()}});
+        toast('Session renamed');
+        await loadSessionsPage();
+        if (S.sessionId === id) { S.title = title.trim(); }
+      } catch (e) { toast(e.message, true); }
+    } else if (action === 'delete') {
+      const nf = sess.finding_count || 0;
+      const msg = 'Delete conversation "' + (sess.title || id) + '"' +
+        (nf ? ' AND its ' + nf + ' finding(s) + report(s)' : '') +
+        '? This cannot be undone.';
+      if (!window.confirm(msg)) return;
+      try {
+        const res = await api('/api/sessions/' + encodeURIComponent(id), {method: 'DELETE'});
+        toast('Conversation deleted' + (res.deleted_findings ? ' with ' + res.deleted_findings + ' finding(s)' : ''));
+        if (S.sessionId === id) newConversation();
+        await refreshSessions();
+        try { await loadState(); } catch (e) { /* ignore */ }
+        renderSessionsPage();
+        if (S.route === 'findings') loadFindings();
+        if (S.route === 'tasks') loadAssessments();
+      } catch (e) { toast(e.message, true); }
+    }
+  });
+
+  // models
+  const rm = $('#btn-refresh-models');
+  if (rm) rm.addEventListener('click', () => loadModels(true));
+  const pgrid = $('#providers-grid');
+  if (pgrid) pgrid.addEventListener('click', async (ev) => {
+    const pref = ev.target.closest('[data-model-prefer]');
+    if (pref) {
+      try {
+        await api('/api/models/prefer', {method: 'POST', body: {name: pref.dataset.modelPrefer}});
+        toast('Pinned preferred model: ' + pref.dataset.modelPrefer);
+        await loadModels(false);
+      } catch (e) { toast(e.message, true); }
+      return;
+    }
+    const rem = ev.target.closest('[data-model-remove]');
+    if (rem) {
+      if (!window.confirm('Remove saved server "' + rem.dataset.modelRemove + '"?')) return;
+      try {
+        await api('/api/models/remove', {method: 'POST', body: {name: rem.dataset.modelRemove}});
+        toast('Removed ' + rem.dataset.modelRemove);
+        await loadModels(true);
+        try { S.state = await api('/api/state'); renderSidebar(); } catch (e) {}
+      } catch (e) { toast(e.message, true); }
+    }
+  });
+  const connectForm = $('#connect-form');
+  if (connectForm) connectForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('#connect-submit');
+    const url = $('#connect-url').value.trim();
+    const name = $('#connect-name').value.trim();
+    const key = $('#connect-key').value;
+    if (!url) { toast('Enter a server URL first', true); return; }
+    btn.disabled = true; btn.textContent = 'Probing…';
+    try {
+      const res = await api('/api/models/connect', {method: 'POST', body: {url, name, api_key: key}});
+      if (res.ok) toast('Connected ' + (res.provider.name || name) + ' — ' + (res.provider.model || 'model detected'));
+      else toast('Saved, but probe failed: ' + ((res.provider && res.provider.error) || 'no response'), true);
+      connectForm.reset();
+      S.models = res.models || S.models;
+      renderModelsPage(); renderSelectors(); renderSidebar();
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; btn.textContent = 'Connect & probe'; }
+  });
+  const me = $('#models-effort');
+  if (me) me.addEventListener('change', async () => {
+    try {
+      await api('/api/effort', {method: 'POST', body: {effort: me.value}});
+      S.models.effort = me.value; if (S.state) S.state.effort = me.value;
+      toast('Reasoning effort set to ' + me.value);
+      renderSelectors();
+    } catch (e) { toast(e.message, true); }
+  });
+  const mp = $('#models-permission');
+  if (mp) mp.addEventListener('change', async () => {
+    try {
+      await api('/api/permission', {method: 'POST', body: {permission: mp.value}});
+      if (S.state) S.state.permission = mp.value;
+      if (S.models) S.models.permission = mp.value;
+      toast('Permission mode: ' + mp.value);
+      renderSelectors();
+    } catch (e) { toast(e.message, true); }
+  });
+  const sset = $('#btn-set-search-provider');
+  if (sset) sset.addEventListener('click', async () => {
+    const sel = $('#search-provider-select');
+    if (!sel) return;
+    try {
+      await api('/api/search-provider', {method: 'POST', body: {selection: sel.value}});
+      toast('Websearch provider selection: ' + sel.value);
+      await loadModels(true);
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // tools & workspace
+  const rtool = $('#btn-refresh-tools');
+  if (rtool) rtool.addEventListener('click', loadToolsPage);
+  const wslist = $('#ws-list');
+  if (wslist) wslist.addEventListener('click', (ev) => {
+    const entry = ev.target.closest('.ws-entry');
+    if (!entry) return;
+    const p = entry.dataset.wsPath || '';
+    const full = S.wsPath ? S.wsPath + '/' + p : p;
+    loadWorkspace(full);
+  });
+  const up = $('#btn-ws-up');
+  if (up) up.addEventListener('click', () => {
+    const parts = (S.wsPath || '').split('/').filter(Boolean);
+    parts.pop();
+    loadWorkspace(parts.join('/'));
+  });
+  const save = $('#btn-ws-save');
+  if (save) save.addEventListener('click', async () => {
+    if (!S.wsFile) { toast('No file open', true); return; }
+    try {
+      const res = await api('/api/workspace/write', {method: 'POST', body: {path: S.wsFile, content: $('#ws-editor').value}});
+      toast('Saved ' + res.path + ' (' + res.bytes + ' bytes)');
+    } catch (e) { toast(e.message, true); }
+  });
+  const ws = $('#btn-websearch');
+  if (ws) ws.addEventListener('click', doWebsearch);
+  const wsq = $('#websearch-q');
+  if (wsq) wsq.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doWebsearch(); } });
+  const wf = $('#btn-webfetch');
+  if (wf) wf.addEventListener('click', doWebfetch);
+  const wfu = $('#webfetch-url');
+  if (wfu) wfu.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doWebfetch(); } });
+  const sh = $('#btn-shell');
+  if (sh) sh.addEventListener('click', doShell);
+  const shc = $('#shell-cmd');
+  if (shc) shc.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doShell(); } });
+  const rs = $('#btn-refresh-stats');
+  if (rs) rs.addEventListener('click', loadStats);
+}
+
+async function doWebsearch() {
+  const qEl = $('#websearch-q');
+  const out = $('#websearch-results');
+  const q = (qEl && qEl.value || '').trim();
+  if (!q) { toast('Enter a search query', true); return; }
+  out.innerHTML = '<div class="muted small">Searching…</div>';
+  try {
+    const data = await api('/api/websearch', {method: 'POST', body: {query: q}});
+    const rows = data.results || [];
+    out.innerHTML = rows.length ? `<div class="muted small" style="margin-bottom:4px">via ${esc(data.provider || 'auto')}</div>` + rows.map((r) => `
+      <div class="web-result"><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.url)}</a>
+        <div class="url">${esc(r.url)}</div>${r.snippet ? `<div class="snip">${esc(r.snippet.slice(0, 260))}</div>` : ''}</div>`).join('')
+      : '<div class="muted small">No results.</div>';
+  } catch (e) {
+    out.innerHTML = `<div class="provider-err">${esc(e.message)}</div>`;
+  }
+}
+
+async function doWebfetch() {
+  const url = ($('#webfetch-url') && $('#webfetch-url').value || '').trim();
+  const fmt = $('#webfetch-format') ? $('#webfetch-format').value : 'markdown';
+  const out = $('#webfetch-out');
+  if (!url) { toast('Enter a URL to fetch', true); return; }
+  out.textContent = 'Fetching…';
+  try {
+    const d = await api('/api/webfetch', {method: 'POST', body: {url, format: fmt}});
+    out.textContent = `HTTP ${d.status} — ${d.title || url}\n\n${d.error ? 'Error: ' + d.error : (d.text || '').slice(0, 14000)}`;
+  } catch (e) {
+    out.textContent = 'Error: ' + e.message;
+    toast(e.message, true);
+  }
+}
+
+async function doShell() {
+  const input = $('#shell-cmd');
+  const out = $('#shell-out');
+  const cmd = (input && input.value || '').trim();
+  if (!cmd) { toast('Enter a command to run', true); return; }
+  out.textContent = 'Running…';
+  try {
+    const d = await api('/api/shell', {method: 'POST', body: {command: cmd}});
+    out.textContent = `$ ${cmd}\n[exit ${d.exit_code} · ${d.duration_s}s]\n\n${d.output || '(no output)'}`;
+  } catch (e) {
+    out.textContent = `$ ${cmd}\n\nError: ${e.message}`;
+    toast(e.message, true);
+  }
+}
+
+/* ------------------------------ init ------------------------------ */
+async function loadState() {
+  const st = await api('/api/state' + (S.sessionId ? '?session_id=' + encodeURIComponent(S.sessionId) : ''));
+  S.state = st;
+  S.models = st.models;
+  S.sessions = st.sessions || [];
+  S.assessments = st.assessments || [];
+  renderSidebar();
+  renderSelectors();
+  renderConvList();
+  renderBadges();
+  return st;
+}
+
+async function init() {
+  const savedTheme = localStorage.getItem('ak-theme-v2') || 'dark';
+  document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
+  bindGlobalUI();
+  try {
+    await loadState();
+  } catch (e) {
+    toast(e.message, true);
+  }
+  const hash = (location.hash || '').replace('#', '');
+  const initial = VIEWS.includes(hash) ? hash : 'chat';
+  if (initial === 'chat') {
+    const latest = (S.sessions || []).find((s) => s.messages > 0) || (S.sessions || [])[0];
+    if (latest) await openSession(latest.id, true);
+    else newConversation();
+  }
+  setView(initial, true);
+  if (initial === 'chat') {
+    const ta = $('#chat-input');
+    if (ta) ta.focus();
+  }
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();

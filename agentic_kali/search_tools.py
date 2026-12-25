@@ -117,3 +117,56 @@ def read_file(root: Path, path: str, *, offset: int = 1, limit: int = 2000) -> d
         page.append({"line": i + 1, "text": text})
     return {"path": path, "type": "file", "total_lines": len(lines),
             "offset": offset, "lines": page}
+
+
+_MAX_WRITE_BYTES = 500 * 1024
+
+
+def write_file(root: Path, path: str, content: str, *, append: bool = False) -> dict:
+    """Create/overwrite a workspace file (never outside the workspace, never a directory).
+
+    Time O(len(content)), space O(len(content)); capped at 500 KiB per call.
+    """
+    if not (path or "").strip():
+        raise ValueError("path is required")
+    target = _resolve(root, path)
+    if target == Path(root).resolve():
+        raise WorkspaceError("cannot overwrite the workspace root")
+    if target.is_dir():
+        raise WorkspaceError(f"path is a directory: {path}")
+    data = (content or "").encode("utf-8", errors="replace")
+    if len(data) > _MAX_WRITE_BYTES:
+        raise ValueError(f"content too large ({len(data)} bytes > {_MAX_WRITE_BYTES})")
+    existed = target.exists()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if append and existed:
+        with target.open("ab") as fh:
+            fh.write(data)
+    else:
+        target.write_bytes(data)
+    return {"path": str(target.relative_to(Path(root).resolve())), "bytes": len(data),
+            "created": not existed, "appended": bool(append and existed)}
+
+
+def edit_file(root: Path, path: str, old: str, new: str, *, replace_all: bool = False) -> dict:
+    """Exact-text replacement inside a workspace file. O(len(file))."""
+    if not old:
+        raise ValueError("old text must not be empty")
+    target = _resolve(root, path)
+    if not target.is_file():
+        raise FileNotFoundError(path)
+    if _is_binary(target):
+        raise ValueError(f"binary file not editable as text: {path}")
+    text = target.read_text(errors="replace")
+    count = text.count(old)
+    if count == 0:
+        raise ValueError("old text not found in file")
+    if count > 1 and not replace_all:
+        raise ValueError(f"old text occurs {count} times; pass replace_all or provide more context")
+    updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+    data = updated.encode("utf-8", errors="replace")
+    if len(data) > _MAX_WRITE_BYTES:
+        raise ValueError(f"resulting file too large ({len(data)} bytes)")
+    target.write_bytes(data)
+    return {"path": str(target.relative_to(Path(root).resolve())),
+            "replacements": count if replace_all else 1, "bytes": len(data)}

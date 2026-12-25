@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cyber Agent — AI Security Agent · any Linux distro</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="26" height="26" fill="none">
+          <defs><linearGradient id="lg" x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#8b5cf6"/><stop offset="1" stop-color="#4f46e5"/>
+          </linearGradient></defs>
+          <path d="M20 3 34 8v11c0 8.5-5.8 14.9-14 18-8.2-3.1-14-9.5-14-18V8L20 3Z" stroke="url(#lg)" stroke-width="2.4"/>
+          <path d="M13 20.5 18 25l9-10" stroke="url(#lg)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="brand-name">CYBER<b>AGENT</b></span>
+    </div>
+
+    <nav class="nav" id="nav">
+      <div class="nav-group">Functions</div>
+      <button class="nav-item active" data-view="chat">
+        <svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4V6Z"/></svg>
+        <span>Chat</span>
+      </button>
+      <button class="nav-item" data-view="tasks">
+        <svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM9 8h6M9 12h6M9 16h4"/></svg>
+        <span>Tasks</span><span class="nav-count" id="nav-task-count"></span>
+      </button>
+      <button class="nav-item" data-view="findings">
+        <svg viewBox="0 0 24 24"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 10v4M12 17v.5"/></svg>
+        <span>Findings</span><span class="nav-count" id="nav-finding-count"></span>
+      </button>
+      <button class="nav-item" data-view="sessions">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg>
+        <span>Sessions</span>
+      </button>
+      <button class="nav-item" data-view="tools">
+        <svg viewBox="0 0 24 24"><path d="M4 7l4 5-4 5M12 17h8"/></svg>
+        <span>Tools &amp; Workspace</span>
+      </button>
+      <div class="nav-group">System</div>
+      <button class="nav-item" data-view="models">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>
+        <span>LLM &amp; Models</span>
+      </button>
+      <button class="nav-item" data-view="stats">
+        <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+        <span>Stats &amp; Logs</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="status-card" id="side-status">
+        <div class="status-line"><span class="dot" id="side-dot"></span><span id="side-model">Probing model…</span></div>
+        <small id="side-model-sub">Token Harbor</small>
+      </div>
+      <div class="side-bottom">
+        <div class="user-chip"><span class="avatar">A</span><span><b>Operator</b><small>local session</small></span></div>
+        <button class="icon-btn" id="btn-theme" title="Toggle light/dark theme">◐</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- ============ CHAT ============ -->
+    <section class="view active" id="view-chat">
+      <div class="chat-shell">
+        <aside class="conv-panel">
+          <button class="btn-dark btn-new" id="btn-new-chat">+ New conversation</button>
+          <div class="conv-head"><span id="conv-count">0 total</span><span class="muted">Conversations</span></div>
+          <div id="conv-list" class="conv-list"></div>
+          <div id="todos-panel" class="todos-panel" hidden></div>
+        </aside>
+        <div class="chat-panel">
+          <header class="chat-top">
+            <div class="chat-title-row">
+              <span class="agent-label">Main agent</span>
+              <span class="agent-badge">cyber-agent</span>
+              <span class="muted small">authorized security assessments · OpenCode web search/fetch · parallel agent swarm</span>
+            </div>
+            <div class="chat-controls">
+              <label class="pill-select" title="Preferred model server (failover still applies)">
+                <span>Model</span><select id="sel-model"></select>
+              </label>
+              <label class="pill-select" title="Reasoning effort (Token Harbor DeepSeek: low/medium/high/xhigh)">
+                <span>Effort</span><select id="sel-effort"></select>
+              </label>
+              <label class="pill-select" title="Permission mode: ask / auto / full">
+                <span>Permission</span>
+                <select id="sel-permission">
+                  <option value="ask">ask</option>
+                  <option value="auto">auto</option>
+                  <option value="full">full</option>
+                </select>
+              </label>
+            </div>
+          </header>
+
+          <div id="chat-scroll" class="chat-scroll">
+            <div id="chat-empty" class="chat-empty">
+              <div class="empty-badge">Senior cybersecurity specialist · red + blue team</div>
+              <h2>Talk to your 20+ year security friend.</h2>
+              <p>Talk to me like a normal teammate. Give me a target in plain English and I'll scope it with you,
+                 swarm specialists in parallel, probe and verify findings, then save an evidence-backed report. After
+                 that keep chatting — ask me to explain a vulnerability, show proof, plan exploitation for your
+                 authorized lab, or how to fix it.</p>
+              <div class="prompt-chips">
+                <button class="chip" data-prompt="find vulnerabilities or bugs for https://public-firing-range.appspot.com/">Find vulnerabilities in an intentionally vulnerable practice site</button>
+                <button class="chip" data-prompt="which tools are missing?">Check installed security tools</button>
+                <button class="chip" data-prompt="scan 127.0.0.1">Inventory my local host</button>
+                <button class="chip" data-prompt="/websearch nmap top ports documentation">Search the web (OpenCode providers)</button>
+                <button class="chip" data-prompt="How should I approach a bug bounty program and avoid duplicates or out-of-scope testing?">Bug bounty tips from a 20-year pro</button>
+                <button class="chip" data-prompt="Audit this codebase for security vulnerabilities">Audit this codebase</button>
+                <button class="chip" data-prompt="Audit my host for Linux hardening issues (blue team)">Blue-team audit my Linux host</button>
+                <button class="chip" data-prompt="Explain the top finding in simple terms">Explain the top finding like I'm new</button>
+                <button class="chip" data-prompt="How can I exploit the top finding in this authorized lab?">How do I exploit it? (authorized lab)</button>
+                <button class="chip" data-prompt="what did you find?">What did you find?</button>
+              </div>
+              <p class="empty-note">Only test systems you own or are explicitly authorized to test.
+                I always ask you to confirm a new target before running anything active.</p>
+            </div>
+            <div id="messages" class="messages"></div>
+          </div>
+
+          <footer class="composer-wrap">
+            <div id="slash-popup" class="slash-popup" hidden></div>
+            <div id="quick-replies" class="quick-replies" hidden></div>
+            <div class="composer">
+              <textarea id="chat-input" rows="1" placeholder="Type a message — e.g. find vulnerabilities or bugs for https://your-lab-site"></textarea>
+              <button id="btn-send" class="send-btn" title="Send (Enter)">↑</button>
+            </div>
+            <div class="composer-hint">
+              <span id="composer-status">● Ready</span>
+              <span>Enter to send · Shift+Enter newline · new targets need your authorization confirmation</span>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ TASKS ============ -->
+    <section class="view" id="view-tasks">
+      <div class="page-head">
+        <div><h1>Tasks</h1><p class="subtitle">Assessments and parallel agent-swarm execution timelines</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-tasks">↻ Refresh</button></div>
+      </div>
+      <div class="tasks-grid">
+        <div class="list-panel" id="assessment-list"></div>
+        <div class="detail-panel" id="assessment-detail"><div class="empty-panel">Select an assessment to see its agent timeline, metrics and report.</div></div>
+      </div>
+    </section>
+
+    <!-- ============ FINDINGS ============ -->
+    <section class="view" id="view-findings">
+      <div class="page-head">
+        <div><h1>Findings</h1><p class="subtitle">Cross-assessment vulnerability overview with evidence and fixes</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-findings">↻ Refresh</button><button class="btn" id="btn-export-findings">⇩ Open latest report</button></div>
+      </div>
+      <div class="stat-row" id="findings-stats"></div>
+      <div class="filter-row">
+        <input class="input search" id="finding-search" placeholder="Search findings, assets, CWEs…">
+        <div class="seg" id="finding-sev">
+          <button class="seg-btn active" data-sev="all">All</button>
+          <button class="seg-btn" data-sev="critical">Critical</button>
+          <button class="seg-btn" data-sev="high">High</button>
+          <button class="seg-btn" data-sev="medium">Medium</button>
+          <button class="seg-btn" data-sev="low">Low</button>
+          <button class="seg-btn" data-sev="info">Info</button>
+        </div>
+        <select class="input" id="finding-assessment"><option value="">All assessments</option></select>
+      </div>
+      <div class="table-card">
+        <table class="data-table" id="findings-table">
+          <thead><tr><th style="width:32px"></th><th>Severity</th><th>Vulnerability</th><th>Asset</th><th>Status</th><th>Assessment</th><th>Actions</th></tr></thead>
+          <tbody id="findings-body"></tbody>
+        </table>
+        <div class="table-empty" id="findings-empty" hidden>No findings match the current filters.</div>
+      </div>
+    </section>
+
+    <!-- ============ SESSIONS ============ -->
+    <section class="view" id="view-sessions">
+      <div class="page-head">
+        <div><h1>Sessions</h1><p class="subtitle">Saved conversations — resume, rename or delete (stored locally in SQLite)</p></div>
+        <div class="head-actions"><button class="btn-danger btn" id="btn-clear-history">Clear all history</button><button class="btn-dark" id="btn-new-session-page">+ New conversation</button></div>
+      </div>
+      <div class="table-card">
+        <table class="data-table">
+          <thead><tr><th>Title</th><th>Session ID</th><th>Messages</th><th>Findings</th><th>Updated</th><th>Actions</th></tr></thead>
+          <tbody id="sessions-body"></tbody>
+        </table>
+        <div class="table-empty" id="sessions-empty" hidden>No saved sessions yet. Start one from Chat.</div>
+      </div>
+    </section>
+
+    <!-- ============ MODELS ============ -->
+    <section class="view" id="view-models">
+      <div class="page-head">
+        <div><h1>LLM &amp; Models</h1><p class="subtitle">Token Harbor, Colab/local OpenAI-compatible servers, reasoning effort, and OpenCode web providers</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-models">↻ Re-probe</button></div>
+      </div>
+      <div class="models-grid" id="providers-grid"></div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Connect an AI server</h3>
+          <p class="muted small">Colab tunnel (Cloudflare URL changes each run), Ollama, LM Studio, llama.cpp or any OpenAI-compatible endpoint. Saved to <code>data/model_servers.json</code> (mode 0600).</p>
+          <form id="connect-form" class="stack">
+            <label>Base URL<input class="input" id="connect-url" placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434/v1" required></label>
+            <div class="row2">
+              <label>Name (optional)<input class="input" id="connect-name" placeholder="colab"></label>
+              <label>API key (optional)<input class="input" id="connect-key" type="password" placeholder="Bearer token if required"></label>
+            </div>
+            <div><button class="btn-dark" type="submit" id="connect-submit">Connect &amp; probe</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <h3>Reasoning effort &amp; permission</h3>
+          <p class="muted small">Effort applies to chat, the DeepSeek web planner and analyst calls. Permission modes: <b>ask</b> (confirm every scan; shell blocked), <b>auto</b> (scope-confirmed scans run; shell allowed), <b>full</b> (same scope gate; root/destructive tools always blocked).</p>
+          <div class="row2">
+            <label>Effort<select class="input" id="models-effort">
+              <option value="off">off</option><option value="low">low</option><option value="medium">medium</option>
+              <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+            </select></label>
+            <label>Permission<select class="input" id="models-permission">
+              <option value="ask">ask</option><option value="auto">auto</option><option value="full">full</option>
+            </select></label>
+          </div>
+          <p class="muted small" id="effort-note"></p>
+        </div>
+      </div>
+      <div class="card">
+        <h3>OpenCode websearch &amp; webfetch providers</h3>
+        <p class="muted small">Search uses the OpenCode-style provider registry (Exa, Firecrawl, Parallel, Tavily, TinyFish, Perplexity, Claude Agent, keyless DuckDuckGo fallback). Webfetch converts pages to markdown/text/html. Never uses Crash Club web code.</p>
+        <div class="search-provider-bar">
+          <label>Selection
+            <select class="input" id="search-provider-select"></select>
+          </label>
+          <button class="btn" id="btn-set-search-provider">Apply</button>
+          <span class="muted small" id="search-provider-current"></span>
+        </div>
+        <div class="provider-list" id="search-providers"></div>
+      </div>
+    </section>
+
+    <!-- ============ TOOLS & WORKSPACE ============ -->
+    <section class="view" id="view-tools">
+      <div class="page-head">
+        <div><h1>Tools &amp; Workspace</h1><p class="subtitle">OpenCode web tools, native Kali tools, workspace files and a permission-gated shell</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-tools">↻ Refresh tools</button></div>
+      </div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Websearch <span class="tag">OpenCode providers</span></h3>
+          <div class="inline-form"><input class="input" id="websearch-q" placeholder="Search the web — e.g. nmap NSE documentation"><button class="btn-dark" id="btn-websearch">Search</button></div>
+          <div id="websearch-results" class="web-results"></div>
+        </div>
+        <div class="card">
+          <h3>Webfetch <span class="tag">OpenCode</span></h3>
+          <div class="inline-form"><input class="input" id="webfetch-url" placeholder="https://example.com/docs"><select class="input compact" id="webfetch-format"><option>markdown</option><option>text</option><option>html</option></select><button class="btn-dark" id="btn-webfetch">Fetch</button></div>
+          <pre class="pre-box" id="webfetch-out">Fetched content appears here.</pre>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Workspace <span class="muted small" id="ws-root"></span></h3>
+          <div class="ws-bar"><span id="ws-path" class="ws-path">/</span><button class="btn btn-sm" id="btn-ws-up">↑ Up</button></div>
+          <div id="ws-list" class="ws-list"></div>
+          <div id="ws-editor-wrap" hidden>
+            <div class="ws-file-head"><b id="ws-file-name"></b><button class="btn btn-sm" id="btn-ws-save">Save file</button></div>
+            <textarea id="ws-editor" class="editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Shell <span class="tag">permission-gated</span></h3>
+          <p class="muted small">Runs <code>bash -lc</code> in the workspace with scrubbed environment, timeout and audit log. Requires permission <b>auto</b> or <b>full</b>; sudo/root and destructive system commands are always refused.</p>
+          <div class="inline-form"><input class="input mono" id="shell-cmd" placeholder="echo hello && uname -a"><button class="btn-dark" id="btn-shell">Run</button></div>
+          <pre class="pre-box" id="shell-out">Output appears here.</pre>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Installed security tools</h3>
+        <div id="tools-meta" class="muted small"></div>
+        <div class="tools-grid" id="tools-grid"></div>
+      </div>
+    </section>
+
+    <!-- ============ STATS & LOGS ============ -->
+    <section class="view" id="view-stats">
+      <div class="page-head">
+        <div><h1>Stats &amp; Logs</h1><p class="subtitle">Token usage, latency, cache effectiveness, store counts and the audit trail</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-stats">↻ Refresh</button></div>
+      </div>
+      <div class="stat-row" id="stats-cards"></div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Model usage (persisted)</h3>
+          <div class="table-card flat"><table class="data-table"><thead><tr><th>Provider / model</th><th>Calls</th><th>Tokens</th><th>Avg latency</th><th>Max latency</th></tr></thead><tbody id="usage-body"></tbody></table></div>
+        </div>
+        <div class="card">
+          <h3>Usage by purpose</h3>
+          <div class="table-card flat"><table class="data-table"><thead><tr><th>Purpose</th><th>Calls</th><th>Tokens</th><th>Avg latency</th></tr></thead><tbody id="purpose-body"></tbody></table></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Recent audit log</h3>
+        <div class="table-card flat"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th></tr></thead><tbody id="logs-body"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

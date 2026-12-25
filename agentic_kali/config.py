@@ -11,8 +11,8 @@ from pathlib import Path
 
 def load_dotenv(path: Path | None = None) -> None:
     """Minimal .env loader (KEY=VALUE, quotes, comments). stdlib only. O(lines), O(1) extra."""
-    candidates = [path] if path else [Path.cwd() / ".env",
-                                        Path(__file__).resolve().parent.parent / ".env"]
+    candidates = [path] if path else [Path(__file__).resolve().parent.parent / ".env",
+                                        Path.cwd() / ".env"]
     for p in candidates:
         if p and p.is_file():
             for line in p.read_text(errors="replace").splitlines():
@@ -43,43 +43,106 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ[name])
+    except Exception:
+        return default
+
+
+def _split_keys(primary: str, fallback_envs: list[str]) -> list[str]:
+    """Primary + fallback keys, preserving order, deduped, never logged."""
+    out: list[str] = []
+    for k in [primary] + [env(e) for e in fallback_envs]:
+        for part in (k or "").split(","):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    return out
+
+
 class Settings:
     """Resolved settings. Safe to repr: contains no secret values."""
 
     def __init__(self, project_root: Path | None = None):
         load_dotenv()
-        self.root = project_root or Path(__file__).resolve().parent.parent
-        self.data_dir = Path(env("AGENTIC_KALI_DATA_DIR", str(self.root / "data")))
-        self.db_path = Path(env("AGENTIC_KALI_DB", str(self.data_dir / "agentic_kali.db")))
+        default_root = Path(project_root or Path(__file__).resolve().parent.parent)
+        ws_env = env("AGENTIC_KALI_WORKSPACE", "").strip()
+        self.root = Path(ws_env) if ws_env else default_root
+        data_env = env("AGENTIC_KALI_DATA_DIR", "").strip()
+        self.data_dir = Path(data_env) if data_env else self.root / "data"
+        db_env = env("AGENTIC_KALI_DB", "").strip()
+        self.db_path = Path(db_env) if db_env else self.data_dir / "agentic_kali.db"
         self.max_parallel = max(1, env_int("AGENTIC_KALI_MAX_PARALLEL", 4))
         self.max_output_bytes = env_int("AGENTIC_KALI_MAX_OUTPUT_BYTES", 1_000_000)
         self.tool_timeout = env_int("AGENTIC_KALI_TOOL_TIMEOUT", 120)
-        self.model_timeout = env_int("AGENTIC_KALI_MODEL_TIMEOUT", 60)
+        self.model_timeout = env_int("AGENTIC_KALI_MODEL_TIMEOUT", 90)
         self.web_timeout = env_int("AGENTIC_KALI_WEB_TIMEOUT", 30)
         self.cache_max = env_int("AGENTIC_KALI_CACHE_MAX", 512)
         self.cache_ttl = env_int("AGENTIC_KALI_CACHE_TTL", 900)
+        self.scan_rate = max(0.5, env_float("AGENTIC_KALI_SCAN_RATE", 8.0))
+        self.max_pages = max(6, env_int("AGENTIC_KALI_SCAN_PAGES", 24))
+        self.max_points = max(4, env_int("AGENTIC_KALI_MAX_POINTS", 16))
+        self.request_budget = max(50, env_int("AGENTIC_KALI_REQUEST_BUDGET", 450))
+        self.web_budget = max(20.0, env_float("AGENTIC_KALI_WEB_BUDGET", 150.0))
+        self.api_probe_max = max(2, env_int("AGENTIC_KALI_API_PROBE_MAX", 12))
+        self.swarm_width = max(2, env_int("AGENTIC_KALI_SWARM_WIDTH", 8))
+        self.swarm_shards = max(1, env_int("AGENTIC_KALI_SWARM_SHARDS", 2))
+        self.server_top_ports = max(1, min(1000, env_int("AGENTIC_KALI_SERVER_TOP_PORTS", 100)))
+        self.code_audit_max_files = max(10, env_int("AGENTIC_KALI_CODE_AUDIT_MAX_FILES", 400))
+        self.deep_fuzz = env_bool("AGENTIC_KALI_DEEP_FUZZ", False)
+        self.enable_nuclei = env_bool("AGENTIC_KALI_NUCLEI", False)
+        self.offline = env_bool("AGENTIC_KALI_OFFLINE", False)
+        self.compact_chars = max(4000, env_int("AGENTIC_KALI_COMPACT_CHARS", 16000))
+        self.default_provider = env("MODEL_DEFAULT_PROVIDER", "")
+        self.default_effort = env("MODEL_DEFAULT_EFFORT", "")
 
     def provider_envs(self) -> list[dict]:
         """Provider specifications from env only. API keys referenced by env-var name."""
         specs: list[dict] = [{"name": "mock", "kind": "mock", "enabled": True}]
         table = [
-            ("local", "openai", "LOCAL_MODEL_URL", "LOCAL_MODEL_API_KEY", "LOCAL_MODEL_NAME", "http://127.0.0.1:11434/v1"),
-            ("lmstudio", "openai", "LMSTUDIO_URL", "LMSTUDIO_API_KEY", "LMSTUDIO_MODEL", "http://127.0.0.1:1234/v1"),
-            ("openrouter", "openai", "OPENROUTER_BASE_URL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1"),
-            ("token_harbor", "openai", "TOKEN_HARBOR_BASE_URL", "TOKEN_HARBOR_API_KEY", "TOKEN_HARBOR_MODEL", ""),
-            ("colab", "openai", "COLAB_MODEL_URL", "COLAB_MODEL_API_KEY", "COLAB_MODEL_NAME", ""),
-            ("openai", "openai", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "https://api.openai.com/v1"),
+            # name, url_env, key_envs, model_env, effort_env, default_url, cloud
+            ("token_harbor", "TOKEN_HARBOR_BASE_URL",
+             ["TOKEN_HARBOR_API_KEY", "TOKEN_HARBOR_API_KEY_FALLBACK", "TOKEN_HARBOR_API_KEY_2"],
+             "TOKEN_HARBOR_MODEL", "TOKEN_HARBOR_EFFORT", "https://tokenharbor.ai/v1", True),
+            ("openrouter", "OPENROUTER_BASE_URL",
+             ["OPENROUTER_API_KEY"], "OPENROUTER_MODEL", "OPENROUTER_EFFORT",
+             "https://openrouter.ai/api/v1", True),
+            ("openai", "OPENAI_BASE_URL",
+             ["OPENAI_API_KEY"], "OPENAI_MODEL", "OPENAI_EFFORT",
+             "https://api.openai.com/v1", True),
+            ("local", "LOCAL_MODEL_URL",
+             ["LOCAL_MODEL_API_KEY"], "LOCAL_MODEL_NAME", "LOCAL_MODEL_EFFORT",
+             "http://127.0.0.1:11434/v1", False),
+            ("lmstudio", "LMSTUDIO_URL",
+             ["LMSTUDIO_API_KEY"], "LMSTUDIO_MODEL", "LMSTUDIO_EFFORT",
+             "http://127.0.0.1:1234/v1", False),
+            ("colab", "COLAB_MODEL_URL",
+             ["COLAB_MODEL_API_KEY"], "COLAB_MODEL_NAME", "COLAB_MODEL_EFFORT",
+             "", False),
         ]
-        for name, kind, url_env, key_env, model_env, default_url in table:
-            url = env(url_env, default_url)
-            enabled = bool(url) and name not in {"token_harbor", "colab"} or bool(env(url_env))
-            # mock-like: enable if URL explicitly set or a sane localhost default exists
-            if not enabled:
+        for name, url_env, key_envs, model_env, effort_env, default_url, cloud in table:
+            explicit_url = os.environ.get(url_env, "")
+            raw_key = os.environ.get(key_envs[0], "")
+            if cloud:
+                # Cloud providers are only active when a key or explicit URL is configured.
+                if not (raw_key or explicit_url):
+                    continue
+                url = explicit_url or default_url
+            else:
+                if not explicit_url:
+                    continue
+                url = explicit_url
+            keys = _split_keys(raw_key, key_envs[1:])
+            if not url:
                 continue
+            effort = env(effort_env)
+            if name == "token_harbor" and not effort:
+                effort = "xhigh"  # task default: xhigh / max
             specs.append({
-                "name": name, "kind": kind, "base_url": url.rstrip("/"),
-                "api_key_env": key_env, "model": env(model_env),
-                "api_key": env(key_env) or None,  # in-memory only; never logged/serialized
+                "name": name, "kind": "openai", "base_url": url.rstrip("/"),
+                "api_key_env": key_envs[0], "api_key": keys[0] if keys else None,
+                "fallback_keys": keys[1:], "model": env(model_env), "effort": effort,
             })
         return specs
 

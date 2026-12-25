@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentic-kali"
-version = "0.1.0"
+version = "0.2.0"
 description = "Autonomous multi-agent cybersecurity assistant for Kali Linux (works on major distros)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -17,10 +17,14 @@ langgraph = ["langgraph"]
 dev = ["pytest"]
 
 [project.scripts]
+cyber-agent = "agentic_kali.cli:main"
 agentic-kali = "agentic_kali.cli:main"
 
 [tool.setuptools]
 packages = ["agentic_kali"]
+
+[tool.setuptools.package-data]
+agentic_kali = ["web_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

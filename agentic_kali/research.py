@@ -275,6 +275,15 @@ class _DuckDuckGoProvider(SearchProvider):
             href = m.group(1)
             if href.startswith("//"):
                 href = "https:" + href
+            # DuckDuckGo wraps results in /l/?uddg=<urlencoded target>; decode it.
+            try:
+                ps = urllib.parse.urlsplit(href)
+                if "duckduckgo.com" in (ps.netloc or "") and ps.path.startswith("/l/"):
+                    uddg = urllib.parse.parse_qs(ps.query).get("uddg")
+                    if uddg:
+                        href = urllib.parse.unquote(uddg[0])
+            except Exception:
+                pass
             out.append(SearchResult(title=_html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip(),
                                     url=href, source_domain=urllib.parse.urlparse(href).hostname or ""))
             if len(out) >= n:
