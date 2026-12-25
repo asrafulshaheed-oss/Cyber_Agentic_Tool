@@ -237,6 +237,62 @@ def test_base_url_normalization_preserves_explicit_paths():
     assert LP.effective_base_url("ollama", "") == "http://127.0.0.1:11434/v1"
 
 
+def test_env_provider_overrides_edit_disable_restore(tmp_path, monkeypatch):
+    from agentic_kali.provider_overrides import EnvProviderStore
+    monkeypatch.setenv("TOKEN_HARBOR_BASE_URL", "https://tokenharbor.ai/v1")
+    monkeypatch.setenv("TOKEN_HARBOR_API_KEY", "env-key-1234")
+    monkeypatch.setenv("TOKEN_HARBOR_API_KEY_FALLBACK", "fb-key-5678")
+    monkeypatch.setenv("TOKEN_HARBOR_MODEL", "m-env")
+    monkeypatch.setenv("TOKEN_HARBOR_EFFORT", "xhigh")
+    s = Settings()
+    s.data_dir = tmp_path
+    specs = {x["name"]: x for x in s.provider_envs()}
+    assert "token_harbor" in specs
+    th = specs["token_harbor"]
+    assert th["env_name"] == "token_harbor" and th["api_key"] == "env-key-1234"
+    assert th["fallback_keys"] == ["fb-key-5678"] and th["model"] == "m-env"
+
+    store = EnvProviderStore(tmp_path)
+    store.update("token_harbor", {"name": "my-th", "base_url": "http://127.0.0.1:9/v1",
+                                  "model": "m-new", "effort": "low",
+                                  "api_key": "override-key-9999"})
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+    specs2 = {x["name"]: x for x in s.provider_envs()}
+    assert "token_harbor" not in specs2 and "my-th" in specs2
+    th2 = specs2["my-th"]
+    assert th2["env_name"] == "token_harbor"
+    assert th2["base_url"] == "http://127.0.0.1:9/v1" and th2["model"] == "m-new"
+    assert th2["effort"] == "low" and th2["api_key"] == "override-key-9999"
+    assert "fb-key-5678" in th2["fallback_keys"]  # env keys still available as fallbacks
+
+    store.disable("token_harbor")
+    assert store.hidden() == ["token_harbor"]
+    assert "my-th" not in {x["name"] for x in s.provider_envs()}
+    assert store.restore() == ["token_harbor"]
+    assert store.hidden() == [] and "my-th" in {x["name"] for x in s.provider_envs()}
+    store.drop("token_harbor")
+    assert "token_harbor" in {x["name"] for x in s.provider_envs()}
+
+
+def test_model_registry_update_keeps_or_drops_key_by_route(tmp_path):
+    from agentic_kali.model_registry import ModelRegistry, ModelServer
+    reg = ModelRegistry(tmp_path)
+    reg.add(ModelServer(name="srv", base_url="http://127.0.0.1:9/v1", model="m",
+                        api_key="sk-old-1234", effort="low"))
+    assert reg.load()[0].effort == "low"
+    # Same base URL + blank key keeps the key; other fields update.
+    upd = reg.update("srv", {"name": "srv2", "model": "m2", "effort": "high", "api_key": ""})
+    assert upd.name == "srv2" and upd.model == "m2" and upd.effort == "high"
+    assert upd.api_key == "sk-old-1234"
+    # New base URL + blank key drops the key (never sent to a new host).
+    upd2 = reg.update("srv2", {"base_url": "https://other.example/v1", "api_key": ""})
+    assert upd2.base_url == "https://other.example/v1" and upd2.api_key == ""
+    with pytest.raises(ValueError, match="reserved"):
+        reg.update("srv2", {"name": "mock"})
+    with pytest.raises(KeyError):
+        reg.update("nope", {"name": "x"})
+
+
 # ---------------------------------------------------------------------------
 # OpenAI-compatible format
 # ---------------------------------------------------------------------------
@@ -761,3 +817,174 @@ def test_gui_llm_profiles_crud_test_models_pool(gui_server):
     assert (tmp_path / "llm_profiles.json").is_file()
     mode = (tmp_path / "llm_profiles.json").stat().st_mode & 0o777
     assert mode == 0o600
+
+
+@pytest.fixture()
+def gui_server_env(tmp_path, stub):
+    """GUI in online mode with a Token Harbor env provider pointing at the local stub."""
+    port = _free_port()
+    db = tmp_path / "webui.db"
+    env = dict(os.environ)
+    env.update({
+        "AGENTIC_KALI_OFFLINE": "0", "AGENTIC_KALI_DATA_DIR": str(tmp_path),
+        "AGENTIC_KALI_DB": str(db), "AGENTIC_KALI_WORKSPACE": str(tmp_path),
+        "PYTHONUNBUFFERED": "1",
+        "TOKEN_HARBOR_BASE_URL": stub.base + "/v1",
+        "TOKEN_HARBOR_API_KEY": "sk-env-secret-1234",
+        "TOKEN_HARBOR_API_KEY_FALLBACK": "",
+        "TOKEN_HARBOR_API_KEY_2": "",
+        "TOKEN_HARBOR_MODEL": "stub-model-a",
+        "TOKEN_HARBOR_EFFORT": "high",
+        "MODEL_DEFAULT_PROVIDER": "token_harbor",
+    })
+    for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "COLAB_MODEL_URL", "LOCAL_MODEL_URL",
+              "LMSTUDIO_URL"):
+        env[k] = ""
+    proc = subprocess.Popen([sys.executable, str(ROOT / "cyber-agent.py"), "gui", "--foreground",
+                             "--no-open", "--port", str(port)], cwd=str(ROOT), env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(80):
+            try:
+                code, data = _req(base, "GET", "/health")
+                if code == 200 and data.get("ok"):
+                    break
+            except Exception:
+                pass
+            if proc.poll() is not None:
+                pytest.fail("GUI server exited early")
+            time.sleep(0.25)
+        else:
+            pytest.fail("GUI server did not become ready")
+        yield base, tmp_path, stub
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+
+
+def test_gui_env_and_registry_provider_edit_delete_restore(gui_server_env):
+    base, tmp_path, stub = gui_server_env
+
+    def models(rec):
+        auth = rec["headers"].get("Authorization") or ""
+        if auth == "Bearer sk-env-secret-1234" or auth == "Bearer sk-new-secret-5678" or auth == "Bearer sk-quick-1111" or auth == "Bearer sk-quick-2222" or not auth:
+            return _ok({"data": [{"id": "stub-model-a", "context_length": 128000,
+                                  "max_output_tokens": 4096,
+                                  "supported_parameters": ["reasoning_effort"]},
+                                 {"id": "stub-model-b", "context_length": 64000}]})
+        return 401, {}, {"error": "bad key"}
+
+    stub.routes[("GET", "/v1/models")] = models
+    stub.routes[("GET", "/props")] = lambda rec: _ok({"model_alias": "stub-model-a"})
+    stub.routes[("POST", "/v1/chat/completions")] = lambda rec: (
+        _sse([{"choices": [{"delta": {"content": "OK"}}]}]) if rec["body"].get("stream")
+        else _ok({"choices": [{"message": {"content": "OK"}}], "usage": {}}))
+
+    # 1) env provider appears in Connected servers & environment providers, key masked
+    code, st = _req(base, "GET", "/api/state")
+    assert code == 200
+    th = next(p for p in st["models"]["providers"] if p["name"] == "token_harbor")
+    assert th["kind"] == "env" and th["provider_id"] == "token_harbor" and th["editable"] is True
+    assert th["key_set"] is True and th["api_key_hint"].endswith("1234")
+    assert th["base_url"] == stub.base + "/v1" and th["model"] == "stub-model-a"
+    assert th["effort"] == "high"
+    assert "sk-env-secret-1234" not in json.dumps(st)
+    assert st["models"]["hidden_env_providers"] == []
+
+    # 2) edit name/model/effort, blank key keeps the env key on the same route
+    code, upd = _req(base, "POST", "/api/providers/update", {
+        "kind": "env", "provider_id": "token_harbor", "name": "my-th",
+        "base_url": stub.base + "/v1", "model": "stub-model-b", "api_key": "", "effort": "low"})
+    assert code == 200 and upd["ok"]
+    prov = upd["provider"]
+    assert prov["name"] == "my-th" and prov["provider_id"] == "token_harbor"
+    assert prov["model"] == "stub-model-b" and prov["effort"] == "low"
+    assert prov["key_set"] is True and prov["api_key_hint"].endswith("1234")
+    assert "my-th" in [p["name"] for p in upd["models"]["providers"]]
+    assert "token_harbor" not in [p["name"] for p in upd["models"]["providers"]]
+    assert (tmp_path / "env_providers.json").stat().st_mode & 0o777 == 0o600
+    assert "sk-env-secret-1234" not in (tmp_path / "env_providers.json").read_text()
+    assert "sk-env-secret-1234" not in json.dumps(upd)
+
+    # 3) change API key -> stored in override, used on the wire, never returned
+    code, upd2 = _req(base, "POST", "/api/providers/update", {
+        "kind": "env", "provider_id": "token_harbor", "name": "my-th",
+        "base_url": stub.base + "/v1", "model": "stub-model-b",
+        "api_key": "sk-new-secret-5678", "effort": "low"})
+    assert code == 200 and upd2["provider"]["api_key_hint"].endswith("5678")
+    assert "sk-new-secret-5678" not in json.dumps(upd2)
+    assert "sk-new-secret-5678" in (tmp_path / "env_providers.json").read_text()
+    model_calls = [r for r in stub.requests if r["method"] == "GET" and r["path"] == "/v1/models"]
+    assert model_calls[-1]["headers"].get("Authorization") == "Bearer sk-new-secret-5678"
+
+    # 4) changing a cloud base URL without a key is refused
+    code, err = _req(base, "POST", "/api/providers/update", {
+        "kind": "env", "provider_id": "token_harbor", "name": "my-th",
+        "base_url": "https://other.example/v1", "model": "stub-model-b", "api_key": "",
+        "effort": "low"})
+    assert code == 400 and "api_key is required" in err["error"]
+
+    # 5) name collisions and reserved names
+    code, err = _req(base, "POST", "/api/providers/update", {
+        "kind": "env", "provider_id": "token_harbor", "name": "mock",
+        "base_url": stub.base + "/v1", "model": "stub-model-b", "effort": "low"})
+    assert code == 400 and "reserved" in err["error"]
+    code, err = _req(base, "POST", "/api/llm/profiles", {
+        "name": "my-th", "format": "ollama", "model": "m"})
+    assert code == 400 and "already used by an environment provider" in err["error"]
+
+    # 6) delete env provider -> hidden, disappears from models, restorable
+    code, dele = _req(base, "POST", "/api/providers/delete", {
+        "kind": "env", "provider_id": "token_harbor", "name": "my-th"})
+    assert code == 200 and dele["deleted"] == "my-th"
+    assert "my-th" not in [p["name"] for p in dele["models"]["providers"]]
+    assert dele["models"]["hidden_env_providers"] == ["token_harbor"]
+    code, rest = _req(base, "POST", "/api/providers/restore", {})
+    assert code == 200 and rest["restored"] == ["token_harbor"]
+    assert "my-th" in [p["name"] for p in rest["models"]["providers"]]
+    assert rest["models"]["hidden_env_providers"] == []
+
+    # 7) registry server (quick connect): edit name/base/model/key/effort + delete
+    code, conn = _req(base, "POST", "/api/models/connect", {
+        "url": stub.base + "/v1", "name": "quick", "api_key": "sk-quick-1111"})
+    assert code == 200 and conn["ok"]
+    q = next(p for p in conn["models"]["providers"] if p["name"] == "quick")
+    assert q["kind"] == "registry" and q["editable"] is True and q["api_key_hint"].endswith("1111")
+
+    code, rupd = _req(base, "POST", "/api/providers/update", {
+        "kind": "registry", "provider_id": "quick", "name": "quick2",
+        "base_url": stub.base + "/v1", "model": "stub-model-a",
+        "api_key": "sk-quick-2222", "effort": "medium"})
+    assert code == 200 and rupd["provider"]["name"] == "quick2"
+    assert rupd["provider"]["api_key_hint"].endswith("2222")
+    assert rupd["provider"]["effort"] == "medium"
+    assert "quick2" in [p["name"] for p in rupd["models"]["providers"]]
+    assert "quick" not in [p["name"] for p in rupd["models"]["providers"]]
+    saved = json.loads((tmp_path / "model_servers.json").read_text())["servers"]
+    assert any(s["name"] == "quick2" and s["api_key"] == "sk-quick-2222" and s["effort"] == "medium"
+               for s in saved)
+    assert "sk-quick-2222" not in json.dumps(rupd)
+
+    # registry route change without key refused
+    code, err = _req(base, "POST", "/api/providers/update", {
+        "kind": "registry", "provider_id": "quick2", "name": "quick2",
+        "base_url": "https://other.example/v1", "model": "stub-model-a", "api_key": "",
+        "effort": "medium"})
+    assert code == 400 and "api_key is required" in err["error"]
+    # profile cannot reuse registry name
+    code, err = _req(base, "POST", "/api/llm/profiles", {
+        "name": "quick2", "format": "ollama", "model": "m"})
+    assert code == 400 and "already used by a connected server" in err["error"]
+    # delete registry server via provider endpoint
+    code, rdel = _req(base, "POST", "/api/providers/delete", {
+        "kind": "registry", "provider_id": "quick2", "name": "quick2"})
+    assert code == 200 and "quick2" not in [p["name"] for p in rdel["models"]["providers"]]
+    # mock cannot be deleted or edited
+    code, err = _req(base, "POST", "/api/providers/delete", {"kind": "mock", "name": "mock"})
+    assert code == 400 and "cannot be removed" in err["error"]
+    code, err = _req(base, "POST", "/api/providers/update", {"kind": "mock", "name": "mock"})
+    assert code == 400 and "cannot be edited" in err["error"]

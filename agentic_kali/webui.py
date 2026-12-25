@@ -38,6 +38,7 @@ from .llm_profiles import (
     validate_profile,
 )
 from .model_registry import ModelRegistry, ModelServer
+from .provider_overrides import EnvProviderStore
 from .models_gateway import (
     BreakerRegistry,
     OpenAICompatProvider,
@@ -64,6 +65,13 @@ def _normalize_url(url: str) -> str:
     if url and "://" not in url:
         url = "http://" + url
     return normalize_base_url("openai", url) if url else ""
+
+
+def _key_hint(key) -> str:
+    k = str(key or "")
+    if not k:
+        return ""
+    return ("••••" + k[-4:]) if len(k) > 4 else "••••"
 
 
 def _task_metrics(tasks: list[dict]) -> list[dict]:
@@ -106,6 +114,7 @@ class WebUIService:
         self.breakers = BreakerRegistry()
         self.root_ctx.router.breakers = self.breakers
         self.profile_store = LLMProfileStore(self.settings.data_dir)
+        self.env_provider_store = EnvProviderStore(self.settings.data_dir)
         self._apply_default_scope(self.root_ctx)
         self.root_ctx.default_targets = self.default_targets
         if self.effort:
@@ -243,20 +252,29 @@ class WebUIService:
             providers = []
             for p in router.providers:
                 c = health.get(p.name) or (getattr(router, "_health", {}) or {}).get(p.name)
-                if p.name == "mock":
-                    kind = "mock"
-                elif p.name in profile_names:
-                    kind = "profile"
-                elif p.name in registry_names:
-                    kind = "registry"
-                else:
-                    kind = "env"
+                kind = getattr(p, "provider_kind", "") or ""
+                if not kind:
+                    if p.name == "mock":
+                        kind = "mock"
+                    elif p.name in profile_names:
+                        kind = "profile"
+                    elif p.name in registry_names:
+                        kind = "registry"
+                    else:
+                        kind = "env"
+                raw_key = getattr(p, "_api_key", "") or ""
                 providers.append({
                     "name": p.name,
                     "kind": kind,
+                    "provider_id": getattr(p, "provider_id", "") or p.name,
                     "format": getattr(p, "format", "openai"),
                     "profile_id": getattr(p, "profile_id", ""),
                     "priority": int(getattr(p, "priority", 0) or 0),
+                    "base_url": getattr(p, "base_url", "") or "",
+                    "effort": getattr(p, "effort", "") or "",
+                    "key_set": bool(raw_key),
+                    "api_key_hint": _key_hint(raw_key),
+                    "editable": kind in ("env", "registry"),
                     "reachable": bool(c and c.reachable),
                     "model": (c.model if c else "") or getattr(p, "model", ""),
                     "context_window": int(c.context_window if c else 0),
@@ -290,9 +308,37 @@ class WebUIService:
                 "active_profile": self.profile_store.active_id(),
                 "pool": self.pool_status(),
                 "catalog": llm_catalog(),
+                "hidden_env_providers": self.env_provider_store.hidden(),
             }
             self._models_cache = {"ts": now, "data": data}
             return data
+
+    def _env_specs(self) -> list[dict]:
+        try:
+            return [s for s in self.settings.provider_envs() if s.get("kind") != "mock"]
+        except Exception:
+            return []
+
+    def _assert_name_free(self, name: str, *, kind: str = "", provider_id: str = "",
+                          profile_id: str = "") -> None:
+        """Reject a name that collides with another configured provider/profile."""
+        name = str(name or "").strip()
+        if not name:
+            return
+        if name.lower() == "mock":
+            raise ValueError("name 'mock' is reserved for the offline mock provider")
+        if kind != "profile":
+            for p in self.profile_store.load():
+                if p.name == name:
+                    raise ValueError(f"'{name}' is already used by an LLM profile")
+        if kind != "registry":
+            for s in ModelRegistry(self.settings.data_dir).load():
+                if s.name == name:
+                    raise ValueError(f"'{name}' is already used by a connected server")
+        if kind != "env":
+            for s in self._env_specs():
+                if s["name"] == name:
+                    raise ValueError(f"'{name}' is already used by an environment provider")
 
     async def connect_model(self, url: str, name: str = "", api_key: str = "") -> dict:
         url = _normalize_url(url)
@@ -300,8 +346,7 @@ class WebUIService:
             raise ValueError("URL must start with http:// or https://")
         reg = ModelRegistry(self.settings.data_dir)
         name = (name or "").strip() or f"server-{len(reg.load()) + 1}"
-        if any(p.name == name for p in self.profile_store.load()):
-            raise ValueError(f"'{name}' is already used by an LLM profile — pick another name or edit that profile")
+        self._assert_name_free(name, kind="registry")
         srv = ModelServer(name=name, base_url=url, api_key=api_key or "")
         reg.add(srv)
         self.preferred = name
@@ -334,6 +379,133 @@ class WebUIService:
             self.preferred = ""
         self._rebuild_routers(prefer=self.preferred or None)
         return {"removed": name}
+
+    # -- Connected servers & environment providers: edit / delete / restore --
+    async def update_provider(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("provider payload must be an object")
+        kind = str(payload.get("kind") or "").strip().lower()
+        pid = str(payload.get("provider_id") or payload.get("env_name") or "").strip()
+        name = str(payload.get("name") or "").strip()
+        if kind == "mock":
+            raise ValueError("the offline mock provider cannot be edited")
+        if kind == "profile":
+            raise ValueError("edit LLM profiles with the profile editor")
+        if kind == "env":
+            specs = self._env_specs()
+            spec = next((s for s in specs if s.get("env_name") == pid), None)
+            if spec is None:
+                spec = next((s for s in specs if s["name"] == (pid or name)), None)
+            if spec is None:
+                raise KeyError("environment provider not found")
+            env_name = spec["env_name"]
+            old_name = spec["name"]
+            new_name = name or old_name
+            if len(new_name) > 80:
+                raise ValueError("provider name is too long (max 80)")
+            self._assert_name_free(new_name, kind="env", provider_id=env_name)
+            if any(s["name"] == new_name and s.get("env_name") != env_name for s in specs):
+                raise ValueError(f"'{new_name}' is already used by another environment provider")
+            raw_url = payload.get("base_url") if "base_url" in payload else spec["base_url"]
+            base_url = str(raw_url or "").strip()
+            if not base_url:
+                base_url = spec["base_url"]
+            if "://" not in base_url:
+                base_url = "http://" + base_url
+            base_url = normalize_base_url("openai", base_url)
+            if not base_url.startswith(("http://", "https://")):
+                raise ValueError("base_url must start with http:// or https://")
+            model = str(payload.get("model") if "model" in payload else spec.get("model", "")).strip()
+            effort = normalize_effort(str(payload.get("effort") if "effort" in payload
+                                          else spec.get("effort", "")))
+            if effort not in ("", "off", "low", "medium", "high", "xhigh"):
+                raise ValueError("effort must be off|low|medium|high|xhigh or empty")
+            raw_key = str(payload.get("api_key") or "").strip()
+            masked_key = bool(raw_key) and raw_key.startswith(("***", "••••", "…"))
+            route_changed = base_url.rstrip("/") != str(spec["base_url"]).rstrip("/")
+            patch = {"name": new_name, "base_url": base_url, "model": model, "effort": effort}
+            if raw_key and not masked_key:
+                patch["api_key"] = raw_key
+            elif route_changed and not is_local_url(base_url):
+                raise ValueError("api_key is required when changing the base URL of a cloud provider")
+            self.env_provider_store.update(env_name, patch)
+            if self.preferred == old_name and new_name != old_name:
+                self.preferred = new_name
+            self._rebuild_routers(prefer=self.preferred or None)
+            data = await self.get_models(force=True)
+            prov = next((p for p in data["providers"] if p["name"] == new_name), None)
+            return {"ok": True, "provider": prov, "models": data}
+        if kind == "registry":
+            reg = ModelRegistry(self.settings.data_dir)
+            servers = reg.load()
+            old_name = pid or name
+            cur = next((s for s in servers if s.name == old_name), None)
+            if cur is None and pid:
+                cur = next((s for s in servers if s.name == name), None)
+                old_name = cur.name if cur else old_name
+            if cur is None:
+                raise KeyError(f"server not found: {old_name}")
+            new_name = name or cur.name
+            self._assert_name_free(new_name, kind="registry", provider_id=old_name)
+            data_payload = dict(payload)
+            if "base_url" in data_payload and data_payload.get("base_url") is not None:
+                u = _normalize_url(str(data_payload.get("base_url") or ""))
+                if not u.startswith(("http://", "https://")):
+                    raise ValueError("base_url must start with http:// or https://")
+                data_payload["base_url"] = u
+                raw_key = str(data_payload.get("api_key") or "").strip()
+                masked_key = bool(raw_key) and raw_key.startswith(("***", "••••", "…"))
+                if (cur.api_key and u.rstrip("/") != cur.base_url.rstrip("/")
+                        and not (raw_key and not masked_key) and not is_local_url(u)):
+                    raise ValueError("api_key is required when changing the base URL of a cloud server")
+            updated = reg.update(old_name, data_payload)
+            if self.preferred == old_name:
+                self.preferred = updated.name
+            self._rebuild_routers(prefer=self.preferred or None)
+            data = await self.get_models(force=True)
+            prov = next((p for p in data["providers"] if p["name"] == updated.name), None)
+            return {"ok": True, "provider": prov, "models": data}
+        raise ValueError("unknown provider kind")
+
+    async def delete_provider(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("provider payload must be an object")
+        kind = str(payload.get("kind") or "").strip().lower()
+        pid = str(payload.get("provider_id") or payload.get("env_name")
+                  or payload.get("name") or "").strip()
+        if kind == "mock":
+            raise ValueError("the offline mock provider cannot be removed — it is the offline fallback")
+        if kind == "profile":
+            raise ValueError("delete LLM profiles from their profile card")
+        if kind == "env":
+            spec = next((s for s in self._env_specs()
+                         if s.get("env_name") == pid or s["name"] == pid), None)
+            if spec is None:
+                raise KeyError("environment provider not found")
+            self.env_provider_store.disable(spec["env_name"])
+            if self.preferred == spec["name"]:
+                self.preferred = ""
+            self._rebuild_routers(prefer=self.preferred or None)
+            data = await self.get_models(force=True)
+            return {"ok": True, "deleted": spec["name"], "models": data}
+        if kind == "registry":
+            reg = ModelRegistry(self.settings.data_dir)
+            if not any(s.name == pid for s in reg.load()):
+                raise KeyError(f"server not found: {pid}")
+            reg.remove(pid)
+            if self.preferred == pid:
+                self.preferred = ""
+            self._rebuild_routers(prefer=self.preferred or None)
+            data = await self.get_models(force=True)
+            return {"ok": True, "deleted": pid, "models": data}
+        raise ValueError("unknown provider kind")
+
+    async def restore_env_providers(self, payload: dict) -> dict:
+        name = str((payload or {}).get("provider_id") or (payload or {}).get("env_name") or "").strip()
+        restored = self.env_provider_store.restore(name)
+        self._rebuild_routers(prefer=self.preferred or None)
+        data = await self.get_models(force=True)
+        return {"ok": True, "restored": restored, "models": data}
 
     def set_effort(self, effort: str) -> dict:
         e = normalize_effort(effort)
@@ -411,6 +583,12 @@ class WebUIService:
     def save_profile(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("profile payload must be an object")
+        pid = str(payload.get("id") or "").strip()
+        existing = self.profile_store.get(pid) if pid else None
+        cand_name = str(payload.get("name") or (existing.name if existing else "")).strip()
+        if cand_name:
+            self._assert_name_free(cand_name, kind="profile",
+                                   profile_id=(existing.id if existing else ""))
         profile = self.profile_store.upsert(payload)
         if payload.get("activate") or not self.profile_store.active_id():
             self.profile_store.activate(profile.id)
@@ -1073,6 +1251,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.prefer_model(str(body.get("name") or "")))
             elif path == "/api/models/remove":
                 self._json(200, svc.remove_model(str(body.get("name") or "")))
+            elif path == "/api/providers/update":
+                self._json(200, svc.run_async(svc.update_provider(body), timeout=45))
+            elif path == "/api/providers/delete":
+                self._json(200, svc.run_async(svc.delete_provider(body), timeout=45))
+            elif path == "/api/providers/restore":
+                self._json(200, svc.run_async(svc.restore_env_providers(body), timeout=45))
             elif path == "/api/llm/profiles":
                 self._json(200, svc.save_profile(body))
             elif path == "/api/llm/profiles/active":

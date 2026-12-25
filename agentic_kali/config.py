@@ -98,8 +98,10 @@ class Settings:
         self.default_effort = env("MODEL_DEFAULT_EFFORT", "")
 
     def provider_envs(self) -> list[dict]:
-        """Provider specifications from env only. API keys referenced by env-var name."""
-        specs: list[dict] = [{"name": "mock", "kind": "mock", "enabled": True}]
+        """Provider specifications from env (+ GUI overrides). API keys referenced
+        by env-var name; ``data/env_providers.json`` can rename/edit/disable an
+        env provider without touching ``.env``."""
+        specs: list[dict] = [{"name": "mock", "env_name": "mock", "kind": "mock", "enabled": True}]
         table = [
             # name, url_env, key_envs, model_env, effort_env, default_url, cloud
             ("token_harbor", "TOKEN_HARBOR_BASE_URL",
@@ -121,12 +123,21 @@ class Settings:
              ["COLAB_MODEL_API_KEY"], "COLAB_MODEL_NAME", "COLAB_MODEL_EFFORT",
              "", False),
         ]
+        try:
+            from .provider_overrides import EnvProviderStore
+            overrides = EnvProviderStore(self.data_dir).load()
+        except Exception:
+            overrides = {}
         for name, url_env, key_envs, model_env, effort_env, default_url, cloud in table:
-            explicit_url = os.environ.get(url_env, "")
+            ov = overrides.get(name) or {}
+            if ov.get("disabled"):
+                continue
+            explicit_url = str(ov.get("base_url") or "") or os.environ.get(url_env, "")
             raw_key = os.environ.get(key_envs[0], "")
+            override_key = str(ov.get("api_key") or "").strip()
             if cloud:
                 # Cloud providers are only active when a key or explicit URL is configured.
-                if not (raw_key or explicit_url):
+                if not (raw_key or explicit_url or override_key):
                     continue
                 url = explicit_url or default_url
             else:
@@ -134,15 +145,24 @@ class Settings:
                     continue
                 url = explicit_url
             keys = _split_keys(raw_key, key_envs[1:])
+            if override_key:
+                keys = [override_key] + [k for k in keys if k != override_key]
             if not url:
                 continue
             effort = env(effort_env)
             if name == "token_harbor" and not effort:
                 effort = "xhigh"  # task default: xhigh / max
+            if "effort" in ov:
+                effort = str(ov.get("effort") or "")
+            model = env(model_env)
+            if "model" in ov:
+                model = str(ov.get("model") or "")
+            display_name = str(ov.get("name") or name).strip() or name
             specs.append({
-                "name": name, "kind": "openai", "base_url": url.rstrip("/"),
-                "api_key_env": key_envs[0], "api_key": keys[0] if keys else None,
-                "fallback_keys": keys[1:], "model": env(model_env), "effort": effort,
+                "name": display_name, "env_name": name, "kind": "openai",
+                "base_url": url.rstrip("/"), "api_key_env": key_envs[0],
+                "api_key": keys[0] if keys else None,
+                "fallback_keys": keys[1:], "model": model, "effort": effort,
             })
         return specs
 

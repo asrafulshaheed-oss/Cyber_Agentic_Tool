@@ -388,6 +388,14 @@ class ChatSession:
         if any(p.name == name for p in LLMProfileStore(self.ctx.settings.data_dir).load()):
             return (f"'{name}' is already used by an LLM profile — choose another name "
                     f"or edit that profile in the GUI (LLM & Models).")
+        try:
+            env_names = {s["name"] for s in self.ctx.settings.provider_envs()
+                         if s.get("kind") != "mock"}
+            if name in env_names:
+                return (f"'{name}' is already used by an environment provider — choose another name "
+                        f"or edit it in the GUI (LLM & Models → Connected servers & environment providers).")
+        except Exception:
+            pass
         reg.add(ModelServer(name=name, base_url=url, api_key=key or ""))
         old = self.ctx.router
         new = build_router(self.ctx.settings)

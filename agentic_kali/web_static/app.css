@@ -498,3 +498,9 @@ html[data-theme="dark"] .toast.error { background: #9f1239; color: #fff; }
 .profile-card .badge.fmt { text-transform: none; font-family: var(--mono); font-weight: 600; }
 .pool-actions > .muted { flex: 1 1 320px; }
 .pool-actions > .btn { flex: 0 0 auto; }
+
+/* ---------------- connected / env provider editing ---------------- */
+.modal-sm { width: min(620px, 100%); }
+.hidden-providers { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -6px 0 16px; }
+.hidden-providers[hidden] { display: none; }
+.hidden-providers code { background: var(--surface2); border-radius: 5px; padding: 1px 5px; font-family: var(--mono); font-size: 11px; }

@@ -111,6 +111,8 @@ class Provider:
     priority = 0
     pool_exclude = False
     streaming = True
+    provider_kind = ""  # profile | registry | env | mock (set by build_router)
+    provider_id = ""    # profile id / registry name / env provider id
 
     async def health(self) -> ModelCapabilities:
         raise NotImplementedError
@@ -128,6 +130,8 @@ class Provider:
 class MockProvider(Provider):
     """Deterministic offline provider. No network, no keys."""
     name = "mock"
+    provider_kind = "mock"
+    provider_id = "mock"
 
     def __init__(self, model: str = "mock-1.7b"):
         self.model = model
@@ -1186,6 +1190,8 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
             p = prof.to_provider(timeout=settings.model_timeout)
             p.streaming = prof.streaming
             p.pool_exclude = prof.pool_exclude
+            p.provider_kind = "profile"
+            p.provider_id = prof.id
             providers.append(p)
             seen.add(prof.name)
             if aid and prof.id == aid:
@@ -1203,7 +1209,10 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
             for srv in ModelRegistry(settings.data_dir).load():
                 if srv.name in seen:
                     continue
-                providers.append(srv.to_provider(timeout=settings.model_timeout))
+                p = srv.to_provider(timeout=settings.model_timeout)
+                p.provider_kind = "registry"
+                p.provider_id = srv.name
+                providers.append(p)
                 seen.add(srv.name)
         except Exception:
             pass
@@ -1219,23 +1228,29 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
         for srv in ModelRegistry(settings.data_dir).load():
             if srv.name in seen:
                 continue
-            providers.append(srv.to_provider(timeout=settings.model_timeout))
+            p = srv.to_provider(timeout=settings.model_timeout)
+            p.provider_kind = "registry"
+            p.provider_id = srv.name
+            providers.append(p)
             seen.add(srv.name)
     except Exception:
         pass
 
-    # 3) Environment-configured providers.
+    # 3) Environment-configured providers (+ GUI overrides from env_providers.json).
     for spec in settings.provider_envs():
         if spec["name"] in seen:
             continue
         if spec["kind"] == "mock":
             providers.append(MockProvider())
         else:
-            providers.append(OpenAICompatProvider(
+            p = OpenAICompatProvider(
                 spec["name"], spec["base_url"], spec.get("api_key"),
                 spec.get("model", ""), timeout=settings.model_timeout,
                 fallback_keys=spec.get("fallback_keys"),
-                effort=spec.get("effort", "")))
+                effort=spec.get("effort", ""))
+            p.provider_kind = "env"
+            p.provider_id = spec.get("env_name") or spec["name"]
+            providers.append(p)
         seen.add(spec["name"])
 
     router = ModelRouter(providers, breakers=breakers)

@@ -170,6 +170,23 @@ The same profiles are used by chat, the planner/analyst swarm and every GUI sess
 quick-connect form (`data/model_servers.json`) and `.env` providers remain supported and are shown under
 **Connected servers & environment providers**.
 
+### Edit / delete connected servers & environment providers
+
+Every card under **Connected servers & environment providers** (except the offline `mock` fallback) has
+**Edit** and **Delete / Remove** actions:
+
+- **Edit** — change **name, model, base URL, API key and reasoning effort**. The API key is write-only:
+  the field shows a hint (`saved ••••1234`) and leaving it blank keeps the saved key. Changing the base URL of
+  a cloud provider requires entering the key again (a saved credential is never silently sent to a new host).
+- **Environment providers** (`token_harbor`, `openrouter`, `openai`, `local`, `lmstudio`, `colab` from `.env`):
+  edits are saved as local overrides in `data/env_providers.json` (mode 0600, gitignored) on top of `.env`, so
+  you never have to hand-edit `.env` from the GUI. **Delete** hides the provider; a
+  **↺ Restore hidden environment providers** button appears under the grid to bring it back (with its overrides).
+  Environment fallback keys stay available as fallbacks when you set a new primary key.
+- **Quick-connected servers** (Colab tunnel / Ollama / LM Studio / llama.cpp added with the form or `/connect`):
+  edits update `data/model_servers.json` (0600); **Remove** deletes the entry.
+- Name collisions between profiles, connected servers and environment providers are rejected; `mock` is reserved.
+
 ### Provider API (used by the GUI; usable from scripts)
 
 All mutating requests require the header `X-Requested-With: agentic-kali` (CSRF guard); the server binds
@@ -183,6 +200,9 @@ All mutating requests require the header `X-Requested-With: agentic-kali` (CSRF 
 | `POST /api/llm/test` | Test connection: `{"profile_id": "…"}` (saved profile, stored key) or form fields; returns `ok`, `latency_ms`, `model`, `reply`, `error` |
 | `POST /api/llm/models` | Fetch model ids + context/output limits from the endpoint (`profile_id` or form fields) |
 | `GET /api/llm/pool` · `POST /api/llm/pool/reset` | Failover order + breaker state; clear one/all breakers |
+| `POST /api/providers/update` | Edit an env/registry provider: `{kind: "env"|"registry", provider_id, name, base_url, model, api_key, effort}` (blank key keeps the saved key on the same route) |
+| `POST /api/providers/delete` | Delete/hide a provider: `{kind: "env"|"registry", provider_id}` (`mock` is refused) |
+| `POST /api/providers/restore` | Re-enable deleted environment providers (`{}` for all, or `{provider_id}`) |
 
 Example: create a Token Harbor profile and test it without touching the browser:
 
@@ -341,6 +361,7 @@ chat.py                       prompt handling, scope confirmation, permissions, 
 orchestrator.py + scheduler.py + dag.py   asyncio DAG: env/tools/research → web/recon agents → validation → report
 websec_*.py                   web crawl + passive + active PoC + DeepSeek planner/analyst + evidence
 llm_profiles.py               LLM profiles store/catalog/validation (write-only keys, masked proxy, 0600 JSON)
+provider_overrides.py         GUI edit/disable/restore overrides for .env providers (0600 JSON)
 models_gateway.py             mock/local/cloud/Colab providers (openai / responses / anthropic / ollama),
                               effort, key fallback, test connection, fetch models, circuit-breaker pool, usage
 research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
@@ -358,7 +379,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # 71 tests, offline, no network/keys needed (~18 s)
+python3 -m pytest tests -q                 # 74 tests, offline, no network/keys needed (~18 s)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks                 # cache + 1000-task DAG micro-benchmarks
 ```

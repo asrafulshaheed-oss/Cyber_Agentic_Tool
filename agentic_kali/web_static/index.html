@@ -221,6 +221,7 @@
       </div>
       <h3 class="section-title">Connected servers &amp; environment providers</h3>
       <div class="models-grid" id="providers-grid"></div>
+      <div class="hidden-providers" id="hidden-providers" hidden></div>
       <div class="two-col">
         <div class="card">
           <h3>Quick connect <span class="tag">OpenAI-compatible</span></h3>
@@ -451,6 +452,51 @@
         <button type="button" class="btn" id="pf-cancel">Cancel</button>
         <button type="submit" class="btn-dark" id="pf-save">Save profile</button>
         <button type="button" class="btn-dark" id="pf-save-activate">Save &amp; activate</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ CONNECTED / ENV PROVIDER EDITOR ============ -->
+<div id="provider-modal" class="modal-backdrop" hidden>
+  <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="provider-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="provider-modal-title">Edit provider</h3>
+        <p class="muted small" id="provider-modal-sub">Change the API key, name, model or base URL.</p>
+      </div>
+      <button type="button" class="icon-btn" id="provider-modal-close" title="Close">✕</button>
+    </div>
+    <form id="provider-form" class="profile-form" autocomplete="off">
+      <input type="hidden" id="prov-kind">
+      <input type="hidden" id="prov-id">
+      <div class="pf-grid">
+        <label>Name
+          <input class="input" id="prov-name" required>
+        </label>
+        <label>Model
+          <input class="input" id="prov-model" placeholder="model id (empty = auto-detect)">
+        </label>
+        <label class="span2">Base URL
+          <input class="input" id="prov-base-url" placeholder="https://api.openai.com/v1">
+        </label>
+        <label>API key
+          <input class="input" id="prov-key" type="password" placeholder="leave blank to keep the saved key">
+          <span class="muted small pf-hint" id="prov-key-hint"></span>
+        </label>
+        <label>Reasoning effort
+          <select class="input" id="prov-effort">
+            <option value="">not sent (server default)</option>
+            <option value="off">off</option>
+            <option value="low">low</option><option value="medium">medium</option>
+            <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted small" id="prov-note"></p>
+      <div class="pf-actions">
+        <button type="button" class="btn" id="prov-cancel">Cancel</button>
+        <button type="submit" class="btn-dark" id="prov-save">Save changes</button>
       </div>
     </form>
   </div>

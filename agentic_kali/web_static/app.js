@@ -963,14 +963,26 @@ function renderModelsPage() {
           ${p.vision ? '<span class="meta-chip">vision</span>' : ''}
           ${p.latency_ms ? `<span class="meta-chip">${Math.round(p.latency_ms)} ms</span>` : ''}
           ${(p.efforts || []).length ? `<span class="meta-chip">effort: ${esc(p.efforts.join('/'))}</span>` : ''}
+          ${p.effort ? `<span class="meta-chip">configured effort: ${esc(p.effort)}</span>` : ''}
+          ${p.key_set ? `<span class="meta-chip">key ${esc(p.api_key_hint || 'set')}</span>` : ''}
           ${p.reachable ? '<span class="meta-chip" style="color:var(--ok)">online</span>' : '<span class="meta-chip" style="color:var(--danger)">offline</span>'}
         </div>
+        ${p.base_url ? `<div class="profile-url">${esc(p.base_url)}</div>` : ''}
         ${p.error ? `<div class="provider-err">${esc(p.error)}</div>` : ''}
         <div class="provider-actions">
           ${p.preferred ? '' : `<button class="btn btn-sm" data-model-prefer="${esc(p.name)}">★ Use this model</button>`}
+          ${p.editable ? `<button class="btn btn-sm" data-provider-edit="${esc(p.name)}">Edit</button>` : ''}
           ${p.kind === 'registry' ? `<button class="btn btn-sm btn-danger" data-model-remove="${esc(p.name)}">Remove</button>` : ''}
+          ${p.kind === 'env' ? `<button class="btn btn-sm btn-danger" data-provider-delete="${esc(p.name)}">Delete</button>` : ''}
         </div>
       </div>`).join('') || '<div class="empty-panel">No model providers configured. The offline mock is always available.</div>';
+  }
+  const hb = $('#hidden-providers');
+  if (hb) {
+    const hidden = data.hidden_env_providers || [];
+    hb.hidden = hidden.length === 0;
+    hb.innerHTML = hidden.length ? `<span class="muted small">Deleted environment provider(s): ${hidden.map((n) => `<code>${esc(n)}</code>`).join(', ')}</span>
+      <button class="btn btn-sm" id="btn-restore-env">↺ Restore hidden environment providers</button>` : '';
   }
   const me = $('#models-effort');
   if (me) me.value = data.effort || data.default_effort || 'xhigh';
@@ -1365,6 +1377,134 @@ function bindProfileUI() {
   const strip = $('#llm-pool-strip');
   if (strip) strip.addEventListener('click', (ev) => {
     if (ev.target.closest('#btn-pool-reset')) resetPool('');
+  });
+}
+
+/* ------------------------------ connected / env providers ------------------------------ */
+function applyModelsData(data) {
+  if (!data) return;
+  S.models = data;
+  if (S.state) S.state.models = data;
+  renderModelsPage();
+  renderSelectors();
+  renderSidebar();
+}
+
+function providerByName(name) {
+  return ((S.models && S.models.providers) || []).find((p) => p.name === name);
+}
+
+function openProviderModal(p) {
+  const modal = $('#provider-modal');
+  if (!modal || !p) return;
+  $('#prov-kind').value = p.kind || '';
+  $('#prov-id').value = p.provider_id || p.name || '';
+  $('#provider-modal-title').textContent = p.kind === 'env' ? 'Edit environment provider' : 'Edit connected server';
+  $('#provider-modal-sub').textContent = `${p.name} · ${p.kind === 'env'
+    ? 'environment provider (overrides stored in data/env_providers.json)'
+    : 'quick-connected server'}`;
+  $('#prov-name').value = p.name || '';
+  $('#prov-base-url').value = p.base_url || '';
+  $('#prov-model').value = p.model || '';
+  $('#prov-key').value = '';
+  $('#prov-key').placeholder = p.key_set
+    ? `saved ${p.api_key_hint || ''} — type to replace`
+    : 'no key saved (optional for local servers)';
+  $('#prov-key-hint').textContent = p.key_set
+    ? 'Leave blank to keep the saved key. Changing the base URL of a cloud provider requires entering the key again.'
+    : (p.kind === 'env'
+        ? 'Environment providers read the key from .env unless you enter one here.'
+        : 'Optional for local OpenAI-compatible servers.');
+  $('#prov-effort').value = p.effort || '';
+  $('#prov-note').textContent = p.kind === 'env'
+    ? 'Changes are stored locally in data/env_providers.json (mode 0600) and applied on top of .env. Delete hides the provider until you restore it.'
+    : 'Changes are stored in data/model_servers.json (mode 0600).';
+  modal.hidden = false;
+  setTimeout(() => { const el = $('#prov-name'); if (el) el.focus(); }, 30);
+}
+
+function closeProviderModal() {
+  const m = $('#provider-modal');
+  if (m) m.hidden = true;
+}
+
+async function saveProviderForm() {
+  const payload = {
+    kind: $('#prov-kind').value,
+    provider_id: $('#prov-id').value,
+    name: $('#prov-name').value.trim(),
+    base_url: $('#prov-base-url').value.trim(),
+    model: $('#prov-model').value.trim(),
+    api_key: $('#prov-key').value,
+    effort: $('#prov-effort').value,
+  };
+  if (!payload.name) { toast('Name is required', true); return; }
+  const btn = $('#prov-save');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const res = await api('/api/providers/update', {method: 'POST', body: payload});
+    closeProviderModal();
+    toast('Saved provider ' + ((res.provider && res.provider.name) || payload.name));
+    applyModelsData(res.models);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+
+async function deleteProviderByName(name) {
+  const p = providerByName(name);
+  if (!p) return;
+  const msg = `Delete provider “${p.name}”?` + (p.kind === 'env'
+    ? '\n\nThe environment provider is hidden until you click “Restore hidden environment providers”.'
+    : '');
+  if (!window.confirm(msg)) return;
+  try {
+    const res = await api('/api/providers/delete', {method: 'POST',
+      body: {kind: p.kind, provider_id: p.provider_id || p.name, name: p.name}});
+    toast('Deleted provider ' + (res.deleted || p.name));
+    applyModelsData(res.models);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function restoreEnvProviders() {
+  try {
+    const res = await api('/api/providers/restore', {method: 'POST', body: {}});
+    const n = (res.restored || []).length;
+    toast(n ? `Restored ${n} environment provider(s)` : 'Nothing to restore');
+    applyModelsData(res.models);
+  } catch (e) { toast(e.message, true); }
+}
+
+function bindProviderUI() {
+  const modal = $('#provider-modal');
+  if (!modal) return;
+  const closeBtn = $('#provider-modal-close');
+  if (closeBtn) closeBtn.addEventListener('click', closeProviderModal);
+  const cancel = $('#prov-cancel');
+  if (cancel) cancel.addEventListener('click', closeProviderModal);
+  modal.addEventListener('click', (ev) => { if (ev.target === modal) closeProviderModal(); });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) closeProviderModal();
+  });
+  const form = $('#provider-form');
+  if (form) form.addEventListener('submit', (ev) => { ev.preventDefault(); saveProviderForm(); });
+  const grid = $('#providers-grid');
+  if (grid) grid.addEventListener('click', async (ev) => {
+    const edit = ev.target.closest('[data-provider-edit]');
+    if (edit) {
+      const p = providerByName(edit.dataset.providerEdit);
+      if (p) openProviderModal(p);
+      return;
+    }
+    const del = ev.target.closest('[data-provider-delete]');
+    if (del) { await deleteProviderByName(del.dataset.providerDelete); }
+  });
+  const hb = $('#hidden-providers');
+  if (hb) hb.addEventListener('click', (ev) => {
+    if (ev.target.closest('#btn-restore-env')) restoreEnvProviders();
   });
 }
 
@@ -1922,6 +2062,7 @@ async function init() {
   document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
   bindGlobalUI();
   bindProfileUI();
+  bindProviderUI();
   try {
     await loadState();
   } catch (e) {

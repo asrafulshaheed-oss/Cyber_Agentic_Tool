@@ -23,6 +23,7 @@ class ModelServer:
     base_url: str
     model: str = ""
     api_key: str = field(default="", repr=False)  # never repr'd/logged by UI tables
+    effort: str = ""
 
     def to_dict(self, include_key: bool = True) -> dict:
         d = asdict(self)
@@ -34,7 +35,8 @@ class ModelServer:
         from .models_gateway import OpenAICompatProvider
         return OpenAICompatProvider(self.name, self.base_url,
                                     api_key=self.api_key or None,
-                                    model=self.model, timeout=timeout)
+                                    model=self.model, timeout=timeout,
+                                    effort=self.effort or "")
 
 
 def _parse_colab_env(text: str) -> list[ModelServer]:
@@ -80,7 +82,7 @@ class ModelRegistry:
                 for s in json.loads(self.path.read_text()).get("servers", []):
                     if s.get("base_url"):
                         out.append(ModelServer(**{k: s.get(k, "") for k in
-                                                  ("name", "base_url", "model", "api_key")}))
+                                                  ("name", "base_url", "model", "api_key", "effort")}))
             except Exception:
                 pass
         if self.colab_env.is_file():
@@ -108,6 +110,40 @@ class ModelRegistry:
         servers.append(server)
         self.save(servers)
         return servers
+
+    def update(self, name_or_url: str, payload: dict) -> ModelServer:
+        """Edit a saved server (name / base URL / model / API key / effort).
+
+        A blank or masked API key keeps the saved key only when the base URL is
+        unchanged, so a credential is never silently sent to a new host."""
+        servers = self.load()
+        idx = next((i for i, s in enumerate(servers)
+                    if s.name == name_or_url or s.base_url.rstrip("/") == str(name_or_url).rstrip("/")), None)
+        if idx is None:
+            raise KeyError(f"server not found: {name_or_url}")
+        cur = servers[idx]
+        new_name = str(payload.get("name") if payload.get("name") is not None else cur.name).strip() or cur.name
+        if new_name.lower() == "mock":
+            raise ValueError("server name 'mock' is reserved for the offline mock provider")
+        if any(i != idx and s.name == new_name for i, s in enumerate(servers)):
+            raise ValueError(f"a server named '{new_name}' already exists")
+        raw_url = payload.get("base_url") if "base_url" in payload else cur.base_url
+        new_url = str(raw_url or "").strip().rstrip("/")
+        if not new_url.startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        model = str(payload.get("model") if payload.get("model") is not None else cur.model).strip()
+        effort = str(payload.get("effort") if payload.get("effort") is not None else cur.effort).strip().lower()
+        if effort == "max":
+            effort = "xhigh"
+        if effort not in ("", "off", "low", "medium", "high", "xhigh"):
+            raise ValueError("effort must be off|low|medium|high|xhigh or empty")
+        key = str(payload.get("api_key") or "").strip()
+        if not key or key.startswith(("***", "••••", "…")):
+            key = cur.api_key if new_url.rstrip("/") == cur.base_url.rstrip("/") else ""
+        updated = ModelServer(name=new_name, base_url=new_url, model=model, api_key=key, effort=effort)
+        servers[idx] = updated
+        self.save(servers)
+        return updated
 
     def remove(self, name_or_url: str) -> list[ModelServer]:
         servers = [s for s in self.load()
