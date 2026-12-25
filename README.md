@@ -129,6 +129,29 @@ ARTEX-style named provider configurations for cloud APIs and local servers — s
 `key_set` + a short hint (`••••1234`), and a blank key on edit keeps the saved key only when the
 format/endpoint/proxy route is unchanged.
 
+### Add a cloud provider in 30 seconds
+
+1. Open **LLM & Models → + Add LLM profile**.
+2. Pick a **Model preset** (optional — fills model, format and context window) or type the model id.
+3. Choose the **Format**: `openai` for Token Harbor / OpenRouter / Gemini / DeepSeek / Qwen / Groq / LM Studio,
+   `openai-responses` for OpenAI reasoning models, `anthropic` for Claude, `ollama` for a local Ollama server.
+4. Paste your **API key** (not needed for Ollama or localhost endpoints).
+5. Click **⇣ Fetch models** to load the endpoint's model list (or keep the preset id), then **⚡ Test connection** —
+   you should see `✓ Connected in … ms · model … · reply: “…”`.
+6. Click **Save** (the first profile auto-activates) or **Save & activate**. The active profile heads the failover
+   pool; set **Pool priority** on backups and add as many providers as you like.
+
+| Provider | Format | Base URL | Example model |
+|---|---|---|---|
+| Token Harbor | `openai` | `https://tokenharbor.ai/v1` | `deepseek-v4.1-flash:free` |
+| OpenRouter | `openai` | `https://openrouter.ai/api/v1` | any OpenRouter model id |
+| Google Gemini | `openai` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-4-carbon` |
+| DeepSeek | `openai` | `https://api.deepseek.com/v1` | `deepseek-flash` |
+| Anthropic | `anthropic` | *(empty = `https://api.anthropic.com`)* | `claude-sonnet-5-5` |
+| OpenAI Responses | `openai-responses` | *(empty = `https://api.openai.com/v1`)* | `gpt-6.3-astra` |
+| Ollama (local) | `ollama` | *(empty = `http://127.0.0.1:11434/v1`)* | `llama3.2`, `qwen2.5-coder:14b` |
+| LM Studio / llama.cpp | `openai` | `http://127.0.0.1:1234/v1` | model id shown in LM Studio |
+
 | Field / action | What it does |
 |---|---|
 | **Format** | `openai` (OpenAI-compatible chat completions: Token Harbor, OpenRouter, Gemini, DeepSeek, Qwen, Groq, LM Studio, llama.cpp), `openai-responses` (OpenAI Responses API), `anthropic` (Anthropic Messages API, `x-api-key` + `anthropic-version`), `ollama` (keyless local server) |
@@ -146,6 +169,32 @@ format/endpoint/proxy route is unchanged.
 The same profiles are used by chat, the planner/analyst swarm and every GUI session; the legacy
 quick-connect form (`data/model_servers.json`) and `.env` providers remain supported and are shown under
 **Connected servers & environment providers**.
+
+### Provider API (used by the GUI; usable from scripts)
+
+All mutating requests require the header `X-Requested-With: agentic-kali` (CSRF guard); the server binds
+`127.0.0.1` by default.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/llm/profiles` | List profiles (masked: `key_set`, `api_key_hint`, masked proxy), active id, pool, catalog |
+| `POST /api/llm/profiles` | Create/update a profile (`id` updates; blank `api_key` keeps the saved key on the same route; `activate: true` also activates) |
+| `POST /api/llm/profiles/active` · `DELETE /api/llm/profiles/<id>` | Activate / delete a profile |
+| `POST /api/llm/test` | Test connection: `{"profile_id": "…"}` (saved profile, stored key) or form fields; returns `ok`, `latency_ms`, `model`, `reply`, `error` |
+| `POST /api/llm/models` | Fetch model ids + context/output limits from the endpoint (`profile_id` or form fields) |
+| `GET /api/llm/pool` · `POST /api/llm/pool/reset` | Failover order + breaker state; clear one/all breakers |
+
+Example: create a Token Harbor profile and test it without touching the browser:
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/api/llm/profiles \
+  -H 'Content-Type: application/json' -H 'X-Requested-With: agentic-kali' \
+  -d '{"name":"token-harbor","format":"openai","model":"deepseek-v4.1-flash:free",
+       "base_url":"https://tokenharbor.ai/v1","api_key":"YOUR_KEY","reasoning_effort":"xhigh"}'
+curl -s -X POST http://127.0.0.1:8787/api/llm/test \
+  -H 'Content-Type: application/json' -H 'X-Requested-With: agentic-kali' \
+  -d '{"profile_id":"p_…"}'
+```
 
 ## Configure Token Harbor (recommended cloud provider)
 
@@ -166,9 +215,11 @@ quick-connect form (`data/model_servers.json`) and `.env` providers remain suppo
    ```
    If the free allowance runs out (HTTP 429) the next key in the chain is tried automatically.
 
-Other providers work the same way: Colab tunnel / Ollama / LM Studio / llama.cpp (`/connect` in the GUI,
+Prefer the GUI **LLM profiles** above for cloud API keys, model presets, Anthropic/Responses formats and failover.
+Quick-connect and env options still work: Colab tunnel / Ollama / LM Studio / llama.cpp (`/connect` in the GUI,
 `python3 cyber-agent.py connect <url> [name] [--api-key K]`, or `COLAB_MODEL_URL` / `LOCAL_MODEL_URL` in `.env`),
-OpenRouter, OpenAI. With no keys at all, the offline **mock provider** keeps the app usable for learning.
+plus `OPENROUTER_API_KEY` / `OPENAI_API_KEY` in `.env`. With no keys at all, the offline **mock provider** keeps
+the app usable for learning.
 
 **Reasoning effort**: change it from the GUI top bar / Models page, chat `/effort low|xhigh|off`, or
 `--effort` on the CLI. The agent passes `reasoning_effort` to the model; `off` omits it.
