@@ -132,14 +132,11 @@ def parse_slash(line: str) -> tuple[str, list[str], dict] | None:
 
 
 def _normalize_url(url: str) -> str:
+    from .llm_profiles import normalize_base_url
     url = url.strip().rstrip("/")
     if url and "://" not in url:
         url = "http://" + url
-    if url.endswith("/v1/chat/completions"):
-        url = url[: -len("/chat/completions")]
-    if url and not url.endswith("/v1"):
-        url = url + "/v1"
-    return url
+    return normalize_base_url("openai", url) if url else ""
 
 
 async def probe_servers(ctx) -> dict:

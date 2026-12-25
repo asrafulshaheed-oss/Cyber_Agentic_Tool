@@ -62,6 +62,9 @@ const S = {
   sessionId: null,
   state: null,
   models: null,
+  profiles: [],
+  profileResults: {},
+  profileTesting: '',
   sessions: [],
   assessments: [],
   selectedAssessment: '',
@@ -169,13 +172,15 @@ function renderSidebar() {
   const models = S.models || (S.state && S.state.models);
   if (models) {
     const providers = models.providers || [];
+    const active = providers.find((p) => p.name === models.active_profile);
     const pref = providers.find((p) => p.name === models.preferred)
+      || active
       || providers.find((p) => p.reachable && p.name !== 'mock')
       || providers.find((p) => p.reachable) || providers[0];
     if (pref) {
       const dot = $('#side-dot');
       dot.className = 'dot ' + (pref.reachable ? 'online' : 'offline');
-      $('#side-model').textContent = pref.name + (pref.preferred ? ' ★' : '');
+      $('#side-model').textContent = pref.name + (pref.preferred ? ' ★' : '') + (pref.active_profile ? ' · active' : '');
       $('#side-model-sub').textContent = (pref.model || 'no model') + (pref.reachable ? '' : ' · offline');
     }
   }
@@ -849,12 +854,103 @@ async function loadSessionsPage() {
 }
 
 /* ------------------------------ models page ------------------------------ */
+function fmtPrice(p) {
+  const pr = p.prices || {};
+  const parts = [];
+  if (Number(pr.input)) parts.push('in €' + pr.input);
+  if (Number(pr.output)) parts.push('out €' + pr.output);
+  return parts.join(' · ');
+}
+
+function profileHealth(p, data) {
+  const prov = ((data.providers) || []).find((x) => x.name === p.name);
+  if (p.breaker && p.breaker.open) {
+    return {cls: 'offline', label: 'cooldown ' + Math.ceil(p.breaker.cooldown_remaining_s || 0) + 's',
+            err: p.breaker.last_error || ''};
+  }
+  if (!p.key_set && p.format !== 'ollama') return {cls: 'offline', label: 'no key', err: ''};
+  if (prov && prov.reachable) return {cls: 'online', label: 'online', err: ''};
+  if (prov && prov.error) return {cls: 'offline', label: 'offline', err: prov.error};
+  return {cls: 'online', label: 'configured', err: ''};
+}
+
+function renderProfiles(data) {
+  const profiles = data.profiles || [];
+  const grid = $('#profiles-grid');
+  const empty = $('#profiles-empty');
+  const strip = $('#llm-pool-strip');
+  if (empty) empty.hidden = profiles.length > 0;
+  if (strip) {
+    const pool = data.pool || {};
+    const members = pool.members || [];
+    strip.hidden = members.length === 0;
+    if (members.length) {
+      const cool = (pool.backoff_seconds || []).map((s) => s >= 60 ? Math.round(s / 60) + 'm' : s + 's').join(' → ');
+      strip.innerHTML = `<div class="pool-label">Failover pool order</div>
+        <div class="pool-chain">${members.map((m) => `
+          <span class="pool-chip ${m.active ? 'active' : ''} ${m.breaker && m.breaker.open ? 'open' : ''} ${m.pool_exclude ? 'excluded' : ''}"
+                title="${esc(m.format)} · priority ${m.priority}${m.pool_exclude ? ' · excluded from pool' : ''}${m.breaker && m.breaker.open ? ' · ' + esc(m.breaker.last_error || 'cooling down') : ''}">
+            <b>${m.order}.</b> ${esc(m.name)}${m.active ? ' <em>active</em>' : ''}${m.breaker && m.breaker.open ? ' <em>⏸ ' + Math.ceil(m.breaker.cooldown_remaining_s || 0) + 's</em>' : ''}
+          </span>`).join('<span class="pool-arrow">→</span>')}</div>
+        <div class="pool-actions">
+          <span class="muted small">Active profile first, then priority (high → low). Hard failures (401/402/403/404) cool down immediately; transient failures after ${pool.soft_trip_after || 3} in a row. Cooldowns: ${esc(cool)}.</span>
+          <button class="btn btn-sm" id="btn-pool-reset">↺ Reset all breakers</button>
+        </div>`;
+    }
+  }
+  if (!grid) return;
+  grid.innerHTML = profiles.map((p) => {
+    const h = profileHealth(p, data);
+    const prov = ((data.providers) || []).find((x) => x.name === p.name);
+    const res = S.profileResults[p.id];
+    const testing = S.profileTesting === p.id;
+    const ctxK = p.context_window_k || (prov && prov.context_window ? Math.round(prov.context_window / 1000) : 0);
+    return `<div class="profile-card ${p.active ? 'active' : ''} ${p.breaker && p.breaker.open ? 'breaker-open' : ''}">
+      <div class="provider-head">
+        <span class="dot ${h.cls}"></span>
+        <span class="provider-name">${esc(p.name)}</span>
+        ${p.active ? '<span class="badge validated">active</span>' : ''}
+        <span class="badge neutral fmt">${esc(p.format)}</span>
+      </div>
+      <div class="provider-model">${esc(p.model)}</div>
+      <div class="provider-meta">
+        <span class="meta-chip">${ctxK ? esc(fmtCtx(ctxK * 1000)) : 'ctx auto'}</span>
+        <span class="meta-chip">effort: ${esc(p.reasoning_effort || 'default')}</span>
+        ${p.thinking_type ? `<span class="meta-chip">thinking: ${esc(p.thinking_type)}</span>` : ''}
+        <span class="meta-chip">${p.streaming === false ? 'non-streaming' : 'streaming'}</span>
+        <span class="meta-chip">${p.key_set ? 'key ' + esc(p.api_key_hint || 'set') : (p.format === 'ollama' ? 'keyless' : 'no key')}</span>
+        ${p.priority ? `<span class="meta-chip">priority ${p.priority}</span>` : ''}
+        ${p.max_tokens ? `<span class="meta-chip">max out ${p.max_tokens}</span>` : ''}
+        ${p.pool_exclude ? '<span class="meta-chip">excluded from pool</span>' : ''}
+        ${fmtPrice(p) ? `<span class="meta-chip">${esc(fmtPrice(p))}</span>` : ''}
+        ${prov && prov.latency_ms ? `<span class="meta-chip">${Math.round(prov.latency_ms)} ms</span>` : ''}
+        <span class="meta-chip" style="color:${h.cls === 'online' ? 'var(--ok)' : 'var(--danger)'}">${esc(h.label)}</span>
+      </div>
+      <div class="profile-url">${esc(p.base_url || '(format default endpoint)')}</div>
+      ${h.err ? `<div class="provider-err">${esc(h.err)}</div>` : ''}
+      ${res ? `<div class="pf-card-result ${res.ok ? 'ok' : 'err'}">${res.ok
+        ? `✓ ${esc(String(res.latency_ms ?? 0))} ms · ${esc(res.model || p.model)} · reply: “${esc(String(res.reply || '').slice(0, 120))}”`
+        : `✗ ${esc(res.error || 'failed')}`}</div>` : ''}
+      <div class="provider-actions">
+        ${p.active ? '' : `<button class="btn btn-sm" data-profile-activate="${esc(p.id)}">★ Activate</button>`}
+        <button class="btn btn-sm" data-profile-test="${esc(p.id)}" ${testing ? 'disabled' : ''}>${testing ? 'Testing…' : '⚡ Test'}</button>
+        <button class="btn btn-sm" data-profile-edit="${esc(p.id)}">Edit</button>
+        ${p.breaker && p.breaker.open ? `<button class="btn btn-sm" data-pool-reset="${esc(p.id)}">↺ Recover now</button>` : ''}
+        <button class="btn btn-sm btn-danger" data-profile-delete="${esc(p.id)}">Delete</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
 function renderModelsPage() {
   const data = S.models || (S.state && S.state.models);
   if (!data) return;
+  S.profiles = data.profiles || [];
+  renderProfiles(data);
   const grid = $('#providers-grid');
   if (grid) {
-    grid.innerHTML = (data.providers || []).map((p) => `
+    const provs = (data.providers || []).filter((p) => p.kind !== 'profile');
+    grid.innerHTML = provs.map((p) => `
       <div class="provider-card ${p.preferred ? 'preferred' : ''}">
         <div class="provider-head">
           <span class="dot ${p.reachable ? 'online' : 'offline'}"></span>
@@ -920,6 +1016,356 @@ async function loadModels(force = false) {
   } catch (e) {
     toast('Could not probe models: ' + e.message, true);
   }
+}
+
+/* ------------------------------ LLM profiles ------------------------------ */
+const PROFILE_DEFAULTS = {
+  openai: 'https://api.openai.com/v1',
+  'openai-responses': 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com',
+  ollama: 'http://127.0.0.1:11434/v1',
+};
+
+function profilePresets() {
+  return (S.models && S.models.catalog) || [];
+}
+
+function fillPresetSelect() {
+  const sel = $('#pf-preset');
+  if (!sel) return;
+  const cur = sel.value;
+  const presets = profilePresets();
+  sel.innerHTML = '<option value="">— choose a preset (optional) —</option>' + presets.map((m, i) =>
+    `<option value="${i}">${esc(m.provider)} — ${esc(m.name)} (${esc(m.id)}) · ${esc(m.format)}</option>`).join('');
+  if (cur !== '' && Number(cur) < presets.length) sel.value = cur;
+}
+
+function updateProfileHints() {
+  const fmt = $('#pf-format') ? $('#pf-format').value : 'openai';
+  const base = $('#pf-base-url');
+  if (base) base.placeholder = PROFILE_DEFAULTS[fmt] || 'https://api.openai.com/v1';
+  const hint = $('#pf-base-hint');
+  if (hint) {
+    const idx = $('#pf-preset') ? $('#pf-preset').value : '';
+    const preset = idx !== '' ? profilePresets()[Number(idx)] : null;
+    if (preset && preset.suggested_base_url && base && !base.value.trim()) {
+      hint.innerHTML = `Suggested for ${esc(preset.name)}: <button type="button" class="link-btn" id="pf-use-suggested">${esc(preset.suggested_base_url)}</button> — or leave empty for the format default (${esc(PROFILE_DEFAULTS[fmt] || '')}).`;
+      const btn = $('#pf-use-suggested');
+      if (btn) btn.addEventListener('click', () => { base.value = btn.textContent; updateProfileHints(); });
+    } else {
+      hint.textContent = `Leave empty for the format default: ${PROFILE_DEFAULTS[fmt] || ''}.`;
+    }
+  }
+  const mtf = $('#pf-max-tokens-field');
+  if (mtf) { mtf.disabled = fmt !== 'openai'; if (fmt !== 'openai') mtf.value = ''; }
+  const eb = $('#pf-extra-body');
+  if (eb) eb.disabled = fmt !== 'openai-responses';
+  const keyHint = $('#pf-key-hint');
+  if (keyHint) {
+    const id = $('#pf-id') ? $('#pf-id').value : '';
+    const p = ((S.models && S.models.profiles) || []).find((x) => x.id === id);
+    keyHint.textContent = p && p.key_set
+      ? `Saved key: ${p.api_key_hint} — leave blank to keep it on the same endpoint/proxy.`
+      : (fmt === 'ollama' ? 'Optional for Ollama (keyless local server).' : 'Stored locally only; never returned by the API.');
+  }
+}
+
+function openProfileModal(profile) {
+  const modal = $('#profile-modal');
+  if (!modal) return;
+  fillPresetSelect();
+  const pr = (profile && profile.prices) || {};
+  $('#pf-id').value = profile ? profile.id : '';
+  $('#profile-modal-title').textContent = profile ? 'Edit LLM profile' : 'Add LLM profile';
+  $('#profile-modal-sub').textContent = profile
+    ? `Editing “${profile.name}”. Secrets are write-only.`
+    : 'Configure a cloud API provider or local model server. Secrets are write-only.';
+  $('#pf-name').value = profile ? profile.name : '';
+  $('#pf-format').value = profile ? profile.format : 'openai';
+  $('#pf-model').value = profile ? profile.model : '';
+  $('#pf-base-url').value = profile ? (profile.base_url || '') : '';
+  $('#pf-api-key').value = '';
+  $('#pf-api-key').placeholder = profile && profile.key_set
+    ? `saved ${profile.api_key_hint} — type to replace`
+    : 'sk-… (stored locally, never shown again)';
+  $('#pf-proxy').value = profile ? (profile.proxy || '') : '';
+  $('#pf-effort').value = profile ? (profile.reasoning_effort || '') : '';
+  $('#pf-thinking').value = profile ? (profile.thinking_type || '') : '';
+  $('#pf-context-k').value = profile ? (profile.context_window_k || 0) : 0;
+  $('#pf-max-tokens').value = profile ? (profile.max_tokens || 0) : 0;
+  $('#pf-max-tokens-field').value = profile ? (profile.max_tokens_field || '') : '';
+  $('#pf-timeout').value = profile ? (profile.request_timeout_seconds ?? 0) : 0;
+  $('#pf-priority').value = profile ? (profile.priority || 0) : 0;
+  $('#pf-streaming').checked = profile ? profile.streaming !== false : true;
+  $('#pf-pool-exclude').checked = profile ? !!profile.pool_exclude : false;
+  $('#pf-price-input').value = pr.input || 0;
+  $('#pf-price-output').value = pr.output || 0;
+  $('#pf-price-cache-read').value = pr.cache_read || 0;
+  $('#pf-price-cache-write').value = pr.cache_write || 0;
+  $('#pf-extra-body').value = profile ? (profile.extra_body || '') : '';
+  $('#pf-custom-headers').value = profile ? (profile.custom_headers || '') : '';
+  $('#pf-user-agent').value = profile ? (profile.user_agent || '') : '';
+  $('#pf-preset').value = '';
+  const picker = $('#pf-model-picker');
+  picker.hidden = true;
+  picker.innerHTML = '<option value="">— pick a fetched model —</option>';
+  $('#pf-model-list').innerHTML = '';
+  $('#pf-models-hint').textContent = 'Fetch models from the endpoint to pick a model id, or type it manually.';
+  const res = $('#pf-test-result');
+  res.hidden = true; res.textContent = ''; res.className = 'pf-result';
+  updateProfileHints();
+  modal.hidden = false;
+  setTimeout(() => { const el = $('#pf-name'); if (el) el.focus(); }, 30);
+}
+
+function closeProfileModal() {
+  const m = $('#profile-modal');
+  if (m) m.hidden = true;
+}
+
+function profileFormPayload() {
+  const id = $('#pf-id').value;
+  const fmt = $('#pf-format').value;
+  const num = (sel, def = 0) => {
+    const v = $(sel).value.trim();
+    const n = Number(v);
+    return v === '' || Number.isNaN(n) ? def : n;
+  };
+  const payload = {
+    name: $('#pf-name').value.trim(),
+    format: fmt,
+    model: $('#pf-model').value.trim(),
+    base_url: $('#pf-base-url').value.trim(),
+    api_key: $('#pf-api-key').value,
+    proxy: $('#pf-proxy').value.trim(),
+    reasoning_effort: $('#pf-effort').value,
+    thinking_type: $('#pf-thinking').value,
+    context_window_k: num('#pf-context-k', 0),
+    max_tokens: num('#pf-max-tokens', 0),
+    max_tokens_field: fmt === 'openai' ? $('#pf-max-tokens-field').value : '',
+    request_timeout_seconds: num('#pf-timeout', 0),
+    priority: num('#pf-priority', 0),
+    streaming: $('#pf-streaming').checked,
+    pool_exclude: $('#pf-pool-exclude').checked,
+    extra_body: fmt === 'openai-responses' ? $('#pf-extra-body').value.trim() : '',
+    custom_headers: $('#pf-custom-headers').value.trim(),
+    user_agent: $('#pf-user-agent').value.trim(),
+    prices: {
+      input: num('#pf-price-input', 0), output: num('#pf-price-output', 0),
+      cache_read: num('#pf-price-cache-read', 0), cache_write: num('#pf-price-cache-write', 0),
+    },
+  };
+  if (id) payload.id = id;
+  return payload;
+}
+
+function applyProfilesResponse(res) {
+  if (!S.models) S.models = {};
+  if (res.profiles) S.models.profiles = res.profiles;
+  if (res.active_profile !== undefined) S.models.active_profile = res.active_profile;
+  if (res.pool) S.models.pool = res.pool;
+  renderModelsPage();
+}
+
+async function refreshProfiles() {
+  const data = await api('/api/llm/profiles');
+  if (!S.models) S.models = {};
+  S.models.profiles = data.profiles || [];
+  S.models.pool = data.pool || {members: []};
+  S.models.active_profile = data.active || '';
+  renderModelsPage();
+  return data;
+}
+
+async function saveProfileForm(activate) {
+  const payload = profileFormPayload();
+  if (!payload.name) { toast('Profile name is required', true); return; }
+  if (!payload.model) { toast('Model is required', true); return; }
+  if (activate) payload.activate = true;
+  const btn = activate ? $('#pf-save-activate') : $('#pf-save');
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const res = await api('/api/llm/profiles', {method: 'POST', body: payload});
+    closeProfileModal();
+    toast((activate ? 'Saved & activated ' : 'Saved profile ') + res.profile.name);
+    applyProfilesResponse(res);
+    loadModels(false);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+
+async function testProfileFromForm() {
+  const payload = profileFormPayload();
+  if (!payload.model) { toast('Model is required to test', true); return; }
+  if (payload.id) payload.profile_id = payload.id;
+  const btn = $('#pf-test');
+  const resEl = $('#pf-test-result');
+  btn.disabled = true; btn.textContent = 'Testing…';
+  resEl.hidden = false; resEl.className = 'pf-result';
+  resEl.textContent = 'Sending a minimal completion request…';
+  try {
+    const r = await api('/api/llm/test', {method: 'POST', body: payload});
+    if (r.ok) {
+      resEl.className = 'pf-result ok';
+      resEl.textContent = `✓ Connected in ${r.latency_ms} ms · model ${r.model} · reply: “${r.reply}”`;
+    } else {
+      resEl.className = 'pf-result err';
+      resEl.textContent = `✗ ${r.error || 'connection failed'}`;
+    }
+  } catch (e) {
+    resEl.className = 'pf-result err';
+    resEl.textContent = '✗ ' + e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = '⚡ Test connection';
+  }
+}
+
+async function fetchModelsFromForm() {
+  const payload = profileFormPayload();
+  if (payload.id) payload.profile_id = payload.id;
+  const btn = $('#pf-fetch-models');
+  const hint = $('#pf-models-hint');
+  btn.disabled = true; btn.textContent = 'Fetching…';
+  try {
+    const r = await api('/api/llm/models', {method: 'POST', body: payload});
+    if (!r.ok) {
+      hint.textContent = '✗ ' + (r.error || 'could not list models');
+      toast('Fetch models failed: ' + (r.error || 'unknown error'), true);
+      return;
+    }
+    const models = r.models || [];
+    $('#pf-model-list').innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join('');
+    const picker = $('#pf-model-picker');
+    picker.innerHTML = '<option value="">— pick a fetched model —</option>' + models.map((m) => {
+      const lim = (r.limits || {})[m] || {};
+      const extra = lim.context_window ? ` · ${fmtCtx(lim.context_window)}` : '';
+      return `<option value="${esc(m)}">${esc(m)}${esc(extra)}</option>`;
+    }).join('');
+    picker.hidden = models.length === 0;
+    const cur = $('#pf-model').value.trim();
+    if (cur && models.includes(cur)) picker.value = cur;
+    hint.textContent = `${models.length} model(s) fetched — pick from the list or keep typing.`;
+    toast(`Fetched ${models.length} model(s)`);
+  } catch (e) {
+    hint.textContent = '✗ ' + e.message;
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = '⇣ Fetch models';
+  }
+}
+
+async function testSavedProfile(id) {
+  S.profileTesting = id;
+  renderModelsPage();
+  try {
+    const r = await api('/api/llm/test', {method: 'POST', body: {profile_id: id}});
+    S.profileResults[id] = r;
+  } catch (e) {
+    S.profileResults[id] = {ok: false, error: e.message};
+  } finally {
+    S.profileTesting = '';
+    renderModelsPage();
+  }
+}
+
+async function activateProfile(id) {
+  try {
+    const res = await api('/api/llm/profiles/active', {method: 'POST', body: {id}});
+    applyProfilesResponse(res);
+    toast('Active profile: ' + ((res.profile && res.profile.name) || id));
+    loadModels(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteProfile(id) {
+  const p = ((S.models && S.models.profiles) || []).find((x) => x.id === id);
+  if (!window.confirm(`Delete LLM profile “${p ? p.name : id}”?`)) return;
+  try {
+    const res = await api('/api/llm/profiles/' + encodeURIComponent(id), {method: 'DELETE'});
+    delete S.profileResults[id];
+    applyProfilesResponse(res);
+    toast('Deleted profile ' + (p ? p.name : id));
+    loadModels(false);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resetPool(id) {
+  try {
+    await api('/api/llm/pool/reset', {method: 'POST', body: id ? {id} : {}});
+    await refreshProfiles();
+    toast(id ? 'Breaker cleared — profile will be retried' : 'All breakers cleared');
+  } catch (e) { toast(e.message, true); }
+}
+
+function bindProfileUI() {
+  const add = $('#btn-add-profile');
+  if (add) add.addEventListener('click', () => openProfileModal(null));
+  const closeBtn = $('#profile-modal-close');
+  if (closeBtn) closeBtn.addEventListener('click', closeProfileModal);
+  const cancel = $('#pf-cancel');
+  if (cancel) cancel.addEventListener('click', closeProfileModal);
+  const modal = $('#profile-modal');
+  if (modal) modal.addEventListener('click', (ev) => { if (ev.target === modal) closeProfileModal(); });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && modal && !modal.hidden) closeProfileModal();
+  });
+  const form = $('#profile-form');
+  if (form) form.addEventListener('submit', (ev) => { ev.preventDefault(); saveProfileForm(false); });
+  const saveAct = $('#pf-save-activate');
+  if (saveAct) saveAct.addEventListener('click', () => saveProfileForm(true));
+  const testBtn = $('#pf-test');
+  if (testBtn) testBtn.addEventListener('click', testProfileFromForm);
+  const fetchBtn = $('#pf-fetch-models');
+  if (fetchBtn) fetchBtn.addEventListener('click', fetchModelsFromForm);
+  const fmt = $('#pf-format');
+  if (fmt) fmt.addEventListener('change', updateProfileHints);
+  const baseUrl = $('#pf-base-url');
+  if (baseUrl) baseUrl.addEventListener('input', updateProfileHints);
+  const preset = $('#pf-preset');
+  if (preset) preset.addEventListener('change', () => {
+    const idx = preset.value;
+    const p = idx !== '' ? profilePresets()[Number(idx)] : null;
+    if (p) {
+      $('#pf-format').value = p.format;
+      $('#pf-model').value = p.id;
+      if (p.context_k && (!Number($('#pf-context-k').value) || !$('#pf-context-k').value)) {
+        $('#pf-context-k').value = p.context_k;
+      }
+      if (p.suggested_base_url && !$('#pf-base-url').value.trim()) {
+        $('#pf-base-url').value = p.suggested_base_url;
+      }
+    }
+    updateProfileHints();
+  });
+  const picker = $('#pf-model-picker');
+  if (picker) picker.addEventListener('change', () => {
+    if (picker.value) { $('#pf-model').value = picker.value; updateProfileHints(); }
+  });
+  const pgrid = $('#profiles-grid');
+  if (pgrid) pgrid.addEventListener('click', async (ev) => {
+    const act = ev.target.closest('[data-profile-activate]');
+    if (act) { await activateProfile(act.dataset.profileActivate); return; }
+    const test = ev.target.closest('[data-profile-test]');
+    if (test) { await testSavedProfile(test.dataset.profileTest); return; }
+    const edit = ev.target.closest('[data-profile-edit]');
+    if (edit) {
+      const p = ((S.models && S.models.profiles) || []).find((x) => x.id === edit.dataset.profileEdit);
+      if (p) openProfileModal(p);
+      return;
+    }
+    const del = ev.target.closest('[data-profile-delete]');
+    if (del) { await deleteProfile(del.dataset.profileDelete); return; }
+    const rec = ev.target.closest('[data-pool-reset]');
+    if (rec) { await resetPool(rec.dataset.poolReset); }
+  });
+  const strip = $('#llm-pool-strip');
+  if (strip) strip.addEventListener('click', (ev) => {
+    if (ev.target.closest('#btn-pool-reset')) resetPool('');
+  });
 }
 
 /* ------------------------------ tools & workspace ------------------------------ */
@@ -1475,6 +1921,7 @@ async function init() {
   const savedTheme = localStorage.getItem('ak-theme-v2') || 'dark';
   document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
   bindGlobalUI();
+  bindProfileUI();
   try {
     await loadState();
   } catch (e) {

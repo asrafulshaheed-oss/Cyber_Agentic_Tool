@@ -161,7 +161,9 @@ def _add_to_scope(ctx, target: str) -> None:
 
 
 def _normalize_provider_url(url: str) -> str:
-    """Normalize a model-server URL to an OpenAI-compatible /v1 base."""
+    """Normalize a model-server URL to an OpenAI-compatible base. An explicit
+    path (e.g. /v1beta/openai, /api/paas/v4) is preserved — no blanket /v1."""
+    from .llm_profiles import normalize_base_url
     url = (url or "").strip().rstrip("/")
     if not url:
         return ""
@@ -169,11 +171,7 @@ def _normalize_provider_url(url: str) -> str:
         host = url.split("/", 1)[0].lower()
         scheme = "http" if host.startswith(("127.", "localhost", "0.0.0.0", "[::1]")) else "https"
         url = scheme + "://" + url
-    if url.endswith("/v1/chat/completions"):
-        url = url[: -len("/chat/completions")]
-    if not url.endswith("/v1"):
-        url += "/v1"
-    return url
+    return normalize_base_url("openai", url)
 
 
 def _redact_command_secrets(text: str) -> str:
@@ -386,6 +384,10 @@ class ChatSession:
             return "Connect URL must be http:// or https://"
         reg = ModelRegistry(self.ctx.settings.data_dir)
         name = (args[1] if len(args) > 1 else "").strip() or f"server-{len(reg.load()) + 1}"
+        from .llm_profiles import LLMProfileStore
+        if any(p.name == name for p in LLMProfileStore(self.ctx.settings.data_dir).load()):
+            return (f"'{name}' is already used by an LLM profile — choose another name "
+                    f"or edit that profile in the GUI (LLM & Models).")
         reg.add(ModelServer(name=name, base_url=url, api_key=key or ""))
         old = self.ctx.router
         new = build_router(self.ctx.settings)
@@ -438,7 +440,9 @@ class ChatSession:
         old = self.ctx.router
         new = build_router(self.ctx.settings)
         new.effort_override = getattr(old, "effort_override", "")
-        new.preferred = "" if getattr(old, "preferred", "") == name else getattr(old, "preferred", "")
+        names = {p.name for p in new.providers}
+        cand = getattr(old, "preferred", "")
+        new.preferred = "" if (cand == name or cand not in names) else cand
         try:
             new.on_usage = self.ctx.store.add_usage
         except Exception:

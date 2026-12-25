@@ -27,8 +27,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .config import Settings
+from .llm_profiles import (
+    FORMATS,
+    LLMProfileStore,
+    catalog as llm_catalog,
+    effective_base_url,
+    is_local_url,
+    normalize_base_url,
+    normalize_format,
+    validate_profile,
+)
 from .model_registry import ModelRegistry, ModelServer
-from .models_gateway import build_router, normalize_effort
+from .models_gateway import (
+    BreakerRegistry,
+    OpenAICompatProvider,
+    build_router,
+    fetch_models as gateway_fetch_models,
+    normalize_effort,
+    test_connection,
+)
 from .reporting import build_report, to_html, to_markdown
 from .search_tools import WorkspaceError, read_file, write_file
 from .security import Scope, scope_from_file
@@ -41,14 +58,12 @@ _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
 def _normalize_url(url: str) -> str:
+    """OpenAI-compatible endpoint normalization. Preserves an explicit path
+    (e.g. /v1beta/openai, /api/paas/v4) instead of blindly appending /v1."""
     url = (url or "").strip().rstrip("/")
     if url and "://" not in url:
         url = "http://" + url
-    if url.endswith("/v1/chat/completions"):
-        url = url[: -len("/chat/completions")]
-    if url and not url.endswith("/v1"):
-        url = url + "/v1"
-    return url
+    return normalize_base_url("openai", url) if url else ""
 
 
 def _task_metrics(tasks: list[dict]) -> list[dict]:
@@ -88,6 +103,9 @@ class WebUIService:
         else:
             self.scope_file_error = ""
         self.root_ctx = build_runtime(self.settings, self._fresh_scope())
+        self.breakers = BreakerRegistry()
+        self.root_ctx.router.breakers = self.breakers
+        self.profile_store = LLMProfileStore(self.settings.data_dir)
         self._apply_default_scope(self.root_ctx)
         self.root_ctx.default_targets = self.default_targets
         if self.effort:
@@ -139,6 +157,7 @@ class WebUIService:
 
     def _new_ctx(self):
         ctx = self._build_runtime(self.settings, self._fresh_scope())
+        ctx.router.breakers = self.breakers
         self._apply_default_scope(ctx)
         ctx.default_targets = self.default_targets
         ctx.router.effort_override = self.effort
@@ -173,9 +192,13 @@ class WebUIService:
     def _rebuild_routers(self, prefer: str | None = None) -> None:
         def rebuild(ctx):
             old = ctx.router
-            new = build_router(self.settings)
+            new = build_router(self.settings, breakers=self.breakers)
             new.effort_override = self.effort or getattr(old, "effort_override", "")
-            new.preferred = prefer or self.preferred or getattr(old, "preferred", "")
+            # Never keep a stale pin to a server that no longer exists (bug fix:
+            # removing the preferred server used to re-pin the removed name).
+            names = {p.name for p in new.providers}
+            cand = prefer or self.preferred or getattr(old, "preferred", "")
+            new.preferred = cand if cand in names else ""
             try:
                 new.on_usage = ctx.store.add_usage
             except Exception:
@@ -209,13 +232,31 @@ class WebUIService:
                 health = await asyncio.wait_for(router.refresh_health(), timeout=25)
             except Exception:
                 health = dict(getattr(router, "_health", {}) or {})
-            env_names = {s["name"] for s in self.settings.provider_envs()}
+            try:
+                profile_names = {p.name for p in self.profile_store.load()}
+            except Exception:
+                profile_names = set()
+            try:
+                registry_names = {s.name for s in ModelRegistry(self.settings.data_dir).load()}
+            except Exception:
+                registry_names = set()
             providers = []
             for p in router.providers:
                 c = health.get(p.name) or (getattr(router, "_health", {}) or {}).get(p.name)
+                if p.name == "mock":
+                    kind = "mock"
+                elif p.name in profile_names:
+                    kind = "profile"
+                elif p.name in registry_names:
+                    kind = "registry"
+                else:
+                    kind = "env"
                 providers.append({
                     "name": p.name,
-                    "kind": "mock" if p.name == "mock" else ("env" if p.name in env_names else "registry"),
+                    "kind": kind,
+                    "format": getattr(p, "format", "openai"),
+                    "profile_id": getattr(p, "profile_id", ""),
+                    "priority": int(getattr(p, "priority", 0) or 0),
                     "reachable": bool(c and c.reachable),
                     "model": (c.model if c else "") or getattr(p, "model", ""),
                     "context_window": int(c.context_window if c else 0),
@@ -224,6 +265,7 @@ class WebUIService:
                     "latency_ms": float(c.latency_ms if c else 0.0),
                     "error": (c.error if c else "") or "",
                     "preferred": p.name == (self.preferred or router.preferred),
+                    "active_profile": p.name == getattr(router, "active_profile", ""),
                 })
             try:
                 svc = getattr(getattr(self.root_ctx, "research", None), "web", None)
@@ -244,6 +286,10 @@ class WebUIService:
                 "effort_options": ["off", "low", "medium", "high", "xhigh"],
                 "permission": self.permission,
                 "search": sprov,
+                "profiles": self._public_profiles(),
+                "active_profile": self.profile_store.active_id(),
+                "pool": self.pool_status(),
+                "catalog": llm_catalog(),
             }
             self._models_cache = {"ts": now, "data": data}
             return data
@@ -254,6 +300,8 @@ class WebUIService:
             raise ValueError("URL must start with http:// or https://")
         reg = ModelRegistry(self.settings.data_dir)
         name = (name or "").strip() or f"server-{len(reg.load()) + 1}"
+        if any(p.name == name for p in self.profile_store.load()):
+            raise ValueError(f"'{name}' is already used by an LLM profile — pick another name or edit that profile")
         srv = ModelServer(name=name, base_url=url, api_key=api_key or "")
         reg.add(srv)
         self.preferred = name
@@ -307,6 +355,147 @@ class WebUIService:
             chat.permission = mode
             chat._persist_meta()
         return {"permission": mode}
+
+    # -- LLM profiles (ARTEX-style cloud/local providers) -------------------
+    def _public_profiles(self) -> list[dict]:
+        pub = self.profile_store.public_list()
+        aid = pub["active"]
+        snaps = self.breakers.snapshot()
+        out = []
+        for p in pub["profiles"]:
+            d = dict(p)
+            d["active"] = p["id"] == aid
+            b = snaps.get(p["name"]) or {}
+            d["breaker"] = {
+                "open": bool(b.get("open", False)),
+                "cooldown_remaining_s": float(b.get("cooldown_remaining_s", 0.0) or 0.0),
+                "fails": int(b.get("fails", 0) or 0),
+                "trips": int(b.get("trips", 0) or 0),
+                "last_error": str(b.get("last_error", "") or ""),
+                "last_at": float(b.get("last_at", 0.0) or 0.0),
+            }
+            out.append(d)
+        return out
+
+    def pool_status(self) -> dict:
+        profiles = self.profile_store.load()
+        aid = self.profile_store.active_id()
+        snaps = self.breakers.snapshot()
+        ordered = sorted(profiles, key=lambda p: (0 if p.id == aid else 1,
+                                                  -int(p.priority or 0), p.name.lower()))
+        members = []
+        for idx, p in enumerate(ordered, 1):
+            b = snaps.get(p.name) or {}
+            members.append({
+                "order": idx, "id": p.id, "name": p.name, "model": p.model,
+                "format": p.format, "base_url": p.effective_base_url,
+                "priority": int(p.priority or 0), "active": p.id == aid,
+                "pool_exclude": bool(p.pool_exclude),
+                "breaker": {
+                    "open": bool(b.get("open", False)),
+                    "cooldown_remaining_s": float(b.get("cooldown_remaining_s", 0.0) or 0.0),
+                    "fails": int(b.get("fails", 0) or 0),
+                    "trips": int(b.get("trips", 0) or 0),
+                    "last_error": str(b.get("last_error", "") or ""),
+                    "last_at": float(b.get("last_at", 0.0) or 0.0),
+                },
+            })
+        return {"members": members, "active": aid,
+                "soft_trip_after": self.breakers.soft_trip_after,
+                "backoff_seconds": list(self.breakers.backoff)}
+
+    def list_profiles(self) -> dict:
+        return {**self.profile_store.public_list(), "profiles": self._public_profiles(),
+                "pool": self.pool_status(), "catalog": llm_catalog()}
+
+    def save_profile(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("profile payload must be an object")
+        profile = self.profile_store.upsert(payload)
+        if payload.get("activate") or not self.profile_store.active_id():
+            self.profile_store.activate(profile.id)
+        self._rebuild_routers(prefer=self.preferred or None)
+        return {"ok": True, "profile": profile.public(),
+                "profiles": self._public_profiles(),
+                "active_profile": self.profile_store.active_id(),
+                "pool": self.pool_status()}
+
+    def delete_profile(self, profile_id: str) -> dict:
+        pid = str(profile_id or "").strip()
+        if not self.profile_store.remove(pid):
+            raise KeyError(f"profile not found: {pid}")
+        self._rebuild_routers(prefer=self.preferred or None)
+        return {"ok": True, "deleted": pid, "profiles": self._public_profiles(),
+                "active_profile": self.profile_store.active_id(), "pool": self.pool_status()}
+
+    def activate_profile(self, profile_id: str) -> dict:
+        profile = self.profile_store.activate(str(profile_id or "").strip())
+        self._rebuild_routers(prefer=self.preferred or None)
+        return {"ok": True, "active": profile.id, "profile": profile.public(),
+                "profiles": self._public_profiles(), "pool": self.pool_status()}
+
+    def _stored_for(self, payload: dict):
+        pid = str((payload or {}).get("profile_id") or (payload or {}).get("id") or "").strip()
+        stored = self.profile_store.get(pid) if pid else None
+        if pid and stored is None:
+            raise KeyError(f"profile not found: {pid}")
+        return stored
+
+    async def test_profile(self, payload: dict) -> dict:
+        payload = dict(payload or {})
+        stored = self._stored_for(payload)
+        data = {k: v for k, v in payload.items() if k not in ("profile_id", "id")}
+        if not data.get("name") and stored is None:
+            data["name"] = "connection-test"
+        profile = validate_profile(data, stored)
+        provider = profile.to_provider(timeout=min(self.settings.model_timeout, 30))
+        timeout = 30.0
+        if profile.request_timeout_seconds and profile.request_timeout_seconds > 0:
+            timeout = min(float(profile.request_timeout_seconds), 60.0)
+        return await test_connection(provider, timeout=timeout)
+
+    async def fetch_profile_models(self, payload: dict) -> dict:
+        payload = dict(payload or {})
+        stored = self._stored_for(payload)
+        fmt = normalize_format(str(payload.get("format") or (stored.format if stored else "openai")))
+        if fmt not in FORMATS:
+            return {"ok": False, "models": [], "limits": {}, "error": f"unknown format '{fmt}'"}
+        raw_base = payload.get("base_url") if "base_url" in payload else (stored.base_url if stored else "")
+        base = normalize_base_url(fmt, str(raw_base or ""))
+        proxy = str(payload.get("proxy") if "proxy" in payload else (stored.proxy if stored else "")).strip()
+        key = str(payload.get("api_key") or "").strip()
+        if not key or any(key.startswith(m) for m in ("***", "••••", "…")):
+            key = ""
+            if stored and stored.api_key:
+                same_route = (stored.format == fmt
+                              and stored.effective_base_url == effective_base_url(fmt, base)
+                              and (stored.proxy or "").strip() == proxy)
+                if same_route:
+                    key = stored.api_key
+        if fmt != "ollama" and not key and not is_local_url(effective_base_url(fmt, base)):
+            return {"ok": False, "models": [], "limits": {}, "error": "no API key provided"}
+        model = str(payload.get("model") or (stored.model if stored else "")).strip()
+        provider = OpenAICompatProvider(
+            name=(stored.name if stored else "profile"), base_url=base, api_key=key or None,
+            model=model, timeout=min(self.settings.model_timeout, 20), format=fmt, proxy=proxy,
+            user_agent=str(payload.get("user_agent") if "user_agent" in payload
+                           else (stored.user_agent if stored else "")),
+            custom_headers=str(payload.get("custom_headers") if "custom_headers" in payload
+                               else (stored.custom_headers if stored else "")),
+        )
+        return await gateway_fetch_models(provider, timeout=20.0)
+
+    def reset_pool(self, profile_id: str = "") -> dict:
+        pid = str(profile_id or "").strip()
+        name = ""
+        if pid:
+            prof = self.profile_store.get(pid)
+            if prof is None:
+                raise KeyError(f"profile not found: {pid}")
+            name = prof.name
+        self.breakers.reset(name or None)
+        self._models_cache["ts"] = 0.0
+        return {"ok": True, "pool": self.pool_status()}
 
     def set_search_provider(self, selection: str) -> dict:
         sel = (selection or "").strip().lower()
@@ -818,6 +1007,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.state(q.get("session_id") or None))
             elif path == "/api/models":
                 self._json(200, svc.run_async(svc.get_models(force=q.get("force") == "1"), timeout=40))
+            elif path == "/api/llm/profiles":
+                self._json(200, svc.list_profiles())
+            elif path == "/api/llm/catalog":
+                self._json(200, {"catalog": llm_catalog()})
+            elif path == "/api/llm/pool":
+                self._json(200, svc.pool_status())
             elif path == "/api/sessions":
                 self._json(200, {"sessions": svc.list_sessions()})
             elif path.startswith("/api/sessions/"):
@@ -878,6 +1073,20 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.prefer_model(str(body.get("name") or "")))
             elif path == "/api/models/remove":
                 self._json(200, svc.remove_model(str(body.get("name") or "")))
+            elif path == "/api/llm/profiles":
+                self._json(200, svc.save_profile(body))
+            elif path == "/api/llm/profiles/active":
+                self._json(200, svc.activate_profile(
+                    str(body.get("id") or body.get("profile_id") or "")))
+            elif path == "/api/llm/profiles/delete":
+                self._json(200, svc.delete_profile(
+                    str(body.get("id") or body.get("profile_id") or "")))
+            elif path == "/api/llm/test":
+                self._json(200, svc.run_async(svc.test_profile(body), timeout=70))
+            elif path == "/api/llm/models":
+                self._json(200, svc.run_async(svc.fetch_profile_models(body), timeout=45))
+            elif path == "/api/llm/pool/reset":
+                self._json(200, svc.reset_pool(str(body.get("id") or body.get("profile_id") or "")))
             elif path == "/api/effort":
                 self._json(200, svc.set_effort(str(body.get("effort") or "")))
             elif path == "/api/permission":
@@ -915,12 +1124,16 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._check_mutation():
                 return
             path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-            if path.startswith("/api/sessions/"):
+            if path.startswith("/api/llm/profiles/"):
+                self._json(200, self.service.delete_profile(path.split("/", 4)[4]))
+            elif path.startswith("/api/sessions/"):
                 self._json(200, self.service.delete_session(path.split("/", 3)[3]))
             else:
                 self._error(404, "not found")
         except KeyError as e:
             self._error(404, str(e))
+        except ValueError as e:
+            self._error(400, str(e))
         except Exception as e:
             self._error(500, f"{type(e).__name__}: {e}")
 

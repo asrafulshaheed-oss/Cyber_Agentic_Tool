@@ -9,8 +9,15 @@ Legend: ✅ implemented and tested · ◐ adapted/partial with documented differ
 
 ## 1. Servers, models, providers
 
-| Crush-Colab capability | Here | Status |
+| ARTEX / Crush-Colab capability | Here | Status |
 |---|---|---|
+| LLM **profiles** (named cloud/local provider configs) | `llm_profiles.py` + GUI **LLM & Models → + Add LLM profile** (cards, edit modal, activate, delete); `data/llm_profiles.json` (0600). Fields: name, format, model, base URL, write-only API key (hint only), proxy (masked), context K, thinking, effort, streaming, max tokens + field, timeout, priority, pool-exclude, prices, extra body, custom headers, user agent; `/api/llm/profiles*` endpoints | ✅ |
+| Wire formats: OpenAI-compatible, **OpenAI Responses**, **Anthropic Messages**, **Ollama** | `OpenAICompatProvider` in `models_gateway.py` — format-aware endpoints, auth headers, message/tool translation, SSE streaming, response parsing, key fallback; Anthropic `/anthropic` gateways fall back to OpenAI model-list path | ✅ |
+| **Test connection** with real reply | `POST /api/llm/test` + GUI **⚡ Test connection** (form or saved profile): real minimal completion with the profile's own streaming mode, thinking/effort and max-token field; returns ok / latency_ms / model / reply / error; saved key used only on its saved route | ✅ |
+| **Fetch models** from endpoint | `POST /api/llm/models` + GUI **⇣ Fetch models**: format-specific candidate URLs, ids + context/output limits, model picker + datalist; keyless local endpoints allowed | ✅ |
+| **Model catalog** presets | `MODEL_CATALOG` + `GET /api/llm/catalog` + GUI preset picker (provider, model id, format, context K, suggested base URL filled only while empty) | ✅ |
+| **Failover pool + circuit breaker** | `BreakerRegistry` shared by every GUI session router: active profile first, then priority high → low; hard failures open at once, transient after 3, cooldown 60s → 5min → 30min, auto-recovery, reset per profile / all (`/api/llm/pool`, `/api/llm/pool/reset`, GUI pool strip) | ✅ |
+| Cost ledger (EUR / 1M tokens) | Per-profile price fields persisted + shown on cards; usage tokens recorded per provider/model in SQLite (`stats`) | ◐ (pricing displayed, no per-call cost roll-up) |
 | `model add/list/rm/path` server list | `python3 cyber-agent.py model add|list|rm|path`, GUI **LLM & Models**, chat slash commands `/connect <url> [name] [--api-key KEY]`, `/disconnect`, `/models [name]`, `/servers`; registry `data/model_servers.json` (0600, gitignored) + `data/colab.env` reader | ✅ |
 | Any OpenAI-compatible endpoint (Colab tunnel, Ollama, LM Studio, llama.cpp, OpenRouter, Token Harbor, OpenAI) | `OpenAICompatProvider` in `models_gateway.py`; env table in `config.py`; `/v1/models` + `/props` probing | ✅ |
 | Auto-detect model, context window, max output, vision, reasoning tiers, latency | `health()` parses `/v1/models` metadata (context, supported_parameters, reasoning.efforts/can_disable, modalities) and `/props` for llama.cpp; cached 45 s in GUI | ✅ |

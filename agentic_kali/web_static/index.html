@@ -202,14 +202,29 @@
     <!-- ============ MODELS ============ -->
     <section class="view" id="view-models">
       <div class="page-head">
-        <div><h1>LLM &amp; Models</h1><p class="subtitle">Token Harbor, Colab/local OpenAI-compatible servers, reasoning effort, and OpenCode web providers</p></div>
-        <div class="head-actions"><button class="btn" id="btn-refresh-models">↻ Re-probe</button></div>
+        <div><h1>LLM &amp; Models</h1><p class="subtitle">Cloud API providers, local servers, reasoning effort, and OpenCode web providers</p></div>
+        <div class="head-actions">
+          <button class="btn-dark" id="btn-add-profile">+ Add LLM profile</button>
+          <button class="btn" id="btn-refresh-models">↻ Re-probe</button>
+        </div>
       </div>
+      <div class="card" id="profiles-card">
+        <div class="card-head">
+          <div>
+            <h3>LLM profiles <span class="tag">cloud &amp; local</span></h3>
+            <p class="muted small">Named provider configurations — OpenAI-compatible (Token Harbor, OpenRouter, Gemini, DeepSeek, Groq, LM Studio, llama.cpp), OpenAI Responses, Anthropic Messages and local Ollama. The active profile heads the failover pool; a failing profile cools down (60s → 5min → 30min) and recovers automatically. API keys stay in <code>data/llm_profiles.json</code> (mode 0600) and are never returned by the API.</p>
+          </div>
+        </div>
+        <div class="pool-strip" id="llm-pool-strip" hidden></div>
+        <div class="profiles-grid" id="profiles-grid"></div>
+        <div class="empty-panel" id="profiles-empty" hidden>No LLM profiles yet. Click <b>+ Add LLM profile</b> to configure Token Harbor, OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, or a local Ollama / LM Studio server.</div>
+      </div>
+      <h3 class="section-title">Connected servers &amp; environment providers</h3>
       <div class="models-grid" id="providers-grid"></div>
       <div class="two-col">
         <div class="card">
-          <h3>Connect an AI server</h3>
-          <p class="muted small">Colab tunnel (Cloudflare URL changes each run), Ollama, LM Studio, llama.cpp or any OpenAI-compatible endpoint. Saved to <code>data/model_servers.json</code> (mode 0600).</p>
+          <h3>Quick connect <span class="tag">OpenAI-compatible</span></h3>
+          <p class="muted small">Colab tunnel (Cloudflare URL changes each run), Ollama, LM Studio, llama.cpp or any OpenAI-compatible endpoint. Saved to <code>data/model_servers.json</code> (mode 0600). For cloud API keys, model presets, Anthropic/Responses formats and failover use <b>LLM profiles</b> above.</p>
           <form id="connect-form" class="stack">
             <label>Base URL<input class="input" id="connect-url" placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:11434/v1" required></label>
             <div class="row2">
@@ -314,6 +329,133 @@
     </section>
   </main>
 </div>
+
+<!-- ============ LLM PROFILE EDITOR ============ -->
+<div id="profile-modal" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="profile-modal-title">Add LLM profile</h3>
+        <p class="muted small" id="profile-modal-sub">Configure a cloud API provider or local model server. Secrets are write-only.</p>
+      </div>
+      <button type="button" class="icon-btn" id="profile-modal-close" title="Close">✕</button>
+    </div>
+    <form id="profile-form" class="profile-form" autocomplete="off">
+      <input type="hidden" id="pf-id">
+      <div class="pf-grid">
+        <label>Model preset
+          <select class="input" id="pf-preset"><option value="">— choose a preset (optional) —</option></select>
+        </label>
+        <label>Name
+          <input class="input" id="pf-name" placeholder="token-harbor" required>
+        </label>
+        <label>Format
+          <select class="input" id="pf-format">
+            <option value="openai">openai — OpenAI-compatible (chat completions)</option>
+            <option value="openai-responses">openai-responses — OpenAI Responses API</option>
+            <option value="anthropic">anthropic — Anthropic Messages API</option>
+            <option value="ollama">ollama — local Ollama (keyless)</option>
+          </select>
+        </label>
+        <label>Model
+          <input class="input" id="pf-model" list="pf-model-list" placeholder="deepseek-v4.1-flash:free" required>
+          <datalist id="pf-model-list"></datalist>
+        </label>
+      </div>
+      <div class="pf-model-row">
+        <button type="button" class="btn btn-sm" id="pf-fetch-models">⇣ Fetch models</button>
+        <select class="input compact" id="pf-model-picker" hidden><option value="">— pick a fetched model —</option></select>
+        <span class="muted small" id="pf-models-hint">Fetch models from the endpoint to pick a model id, or type it manually.</span>
+      </div>
+      <div class="pf-grid">
+        <label class="span2">Base URL
+          <input class="input" id="pf-base-url" placeholder="https://api.openai.com/v1">
+          <span class="muted small pf-hint" id="pf-base-hint"></span>
+        </label>
+        <label>API key
+          <input class="input" id="pf-api-key" type="password" placeholder="sk-… (stored locally, never shown again)">
+          <span class="muted small pf-hint" id="pf-key-hint"></span>
+        </label>
+        <label>Proxy (optional)
+          <input class="input" id="pf-proxy" placeholder="http://127.0.0.1:8080">
+        </label>
+      </div>
+      <details class="pf-advanced" open>
+        <summary>Model controls &amp; failover pool</summary>
+        <div class="pf-grid">
+          <label>Reasoning effort
+            <select class="input" id="pf-effort">
+              <option value="">not sent (server default)</option>
+              <option value="off">off — disable thinking</option>
+              <option value="low">low</option><option value="medium">medium</option>
+              <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+            </select>
+          </label>
+          <label>Thinking
+            <select class="input" id="pf-thinking">
+              <option value="">not sent</option>
+              <option value="disabled">disabled</option>
+              <option value="enabled">enabled</option>
+            </select>
+          </label>
+          <label>Context window (K tokens)
+            <input class="input" id="pf-context-k" type="number" min="0" max="1000" step="1" placeholder="0 = auto">
+          </label>
+          <label>Max output tokens
+            <input class="input" id="pf-max-tokens" type="number" min="0" step="1" placeholder="0 = server default">
+          </label>
+          <label>Max tokens field
+            <select class="input" id="pf-max-tokens-field">
+              <option value="">max_tokens (default, openai format)</option>
+              <option value="max_completion_tokens">max_completion_tokens (OpenAI reasoning models)</option>
+            </select>
+          </label>
+          <label>Request timeout (s)
+            <input class="input" id="pf-timeout" type="number" min="-1" step="1" placeholder="0 = server default">
+          </label>
+          <label>Pool priority (higher = earlier)
+            <input class="input" id="pf-priority" type="number" min="0" max="1000" step="1" placeholder="0">
+          </label>
+          <label class="pf-check"><input type="checkbox" id="pf-streaming" checked> Streaming (SSE)</label>
+          <label class="pf-check"><input type="checkbox" id="pf-pool-exclude"> Exclude from failover pool</label>
+        </div>
+      </details>
+      <details class="pf-advanced">
+        <summary>Pricing (EUR per 1M tokens, optional — used for cost estimates)</summary>
+        <div class="pf-grid pf-grid-4">
+          <label>Input<input class="input" id="pf-price-input" type="number" min="0" step="0.01" placeholder="0"></label>
+          <label>Output<input class="input" id="pf-price-output" type="number" min="0" step="0.01" placeholder="0"></label>
+          <label>Cache read<input class="input" id="pf-price-cache-read" type="number" min="0" step="0.01" placeholder="0"></label>
+          <label>Cache write<input class="input" id="pf-price-cache-write" type="number" min="0" step="0.01" placeholder="0"></label>
+        </div>
+      </details>
+      <details class="pf-advanced">
+        <summary>Advanced (extra body, custom headers, user agent)</summary>
+        <div class="pf-grid">
+          <label class="span2">Extra body (OpenAI Responses only, JSON object)
+            <textarea class="input" id="pf-extra-body" rows="2" placeholder='{"store": false}'></textarea>
+          </label>
+          <label>Custom headers (one <code>Name: Value</code> per line)
+            <textarea class="input" id="pf-custom-headers" rows="2" placeholder="X-Title: Cyber Agent"></textarea>
+          </label>
+          <label>User agent
+            <input class="input" id="pf-user-agent" placeholder="(default)">
+          </label>
+        </div>
+      </details>
+      <div class="pf-test-row">
+        <button type="button" class="btn" id="pf-test">⚡ Test connection</button>
+        <div id="pf-test-result" class="pf-result" hidden></div>
+      </div>
+      <div class="pf-actions">
+        <button type="button" class="btn" id="pf-cancel">Cancel</button>
+        <button type="submit" class="btn-dark" id="pf-save">Save profile</button>
+        <button type="button" class="btn-dark" id="pf-save-activate">Save &amp; activate</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 <script src="/static/app.js"></script>
 </body>

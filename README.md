@@ -50,7 +50,7 @@ Then explore:
 - **Findings** — severity cards, filters, expandable evidence + "Why it matters" + "How to fix it".
 - **Tasks** — per-assessment agent timeline, scan metrics, LLM timings/tokens, full report.
 - **Sessions** — resume any conversation (transcript, confirmed scope, permission, last assessment).
-- **LLM & Models** — Token Harbor / Colab / local servers, effort, permission, OpenCode search providers.
+- **LLM & Models** — LLM profiles (cloud API providers + local servers, add/edit/test/fetch models, failover pool), quick-connect servers, effort, permission, OpenCode search providers.
 - **Tools & Workspace** — OpenCode websearch/webfetch, installed Kali tools, workspace editor, gated shell.
 - **Stats & Logs** — persisted token usage, latency, cache hit ratio, audit log.
 
@@ -121,6 +121,31 @@ The same controls are also in the GUI top bar (Model / Effort / Permission) and 
   (shared assessments are preserved). **Delete all history:** Sessions → **Clear all history** wipes conversations,
   assessments, findings, evidence and tasks. CLI: `python3 cyber-agent.py session delete <id>` (same cascade).
 - API keys typed into `/connect ... --api-key ...` are redacted before being stored in conversation history.
+
+## LLM profiles (GUI → LLM & Models → **+ Add LLM profile**)
+
+ARTEX-style named provider configurations for cloud APIs and local servers — stored in
+`data/llm_profiles.json` (mode 0600, gitignored). API keys are **write-only**: the API only ever returns
+`key_set` + a short hint (`••••1234`), and a blank key on edit keeps the saved key only when the
+format/endpoint/proxy route is unchanged.
+
+| Field / action | What it does |
+|---|---|
+| **Format** | `openai` (OpenAI-compatible chat completions: Token Harbor, OpenRouter, Gemini, DeepSeek, Qwen, Groq, LM Studio, llama.cpp), `openai-responses` (OpenAI Responses API), `anthropic` (Anthropic Messages API, `x-api-key` + `anthropic-version`), `ollama` (keyless local server) |
+| **Model preset** | One-click model catalog (Claude, GPT, Gemini, DeepSeek, Kimi, Qwen, Grok, Mistral, GLM, MiniMax, Token Harbor free) fills model + format + context window, and suggests the official base URL while the field is empty |
+| **⇣ Fetch models** | Calls the format's model-list endpoint (`/models`, Anthropic `/v1/models` with OpenAI-path fallback for `/anthropic` gateways, Ollama `/v1/models`) and returns ids + context/output limits |
+| **⚡ Test connection** | Sends a real minimal completion using the profile's own streaming mode, thinking/effort settings and max-token field; shows latency, model and the actual reply (empty reply = failure) |
+| **Base URL / proxy / API key** | Empty base URL = format default; explicit paths (`/v1beta/openai`, `/api/paas/v4`) are preserved; proxy credentials are masked in responses |
+| **Reasoning effort / thinking** | `off|low|medium|high|xhigh` (alias `max`); Anthropic `thinking: enabled/disabled`; mapped to `reasoning_effort` (OpenAI), `reasoning.effort` (Responses) or `output_config.effort` + `thinking` (Anthropic) |
+| **Max output tokens / field** | Per-reply cap; `max_tokens` or `max_completion_tokens` (OpenAI reasoning models, `openai` format only) |
+| **Streaming / timeout / context K** | SSE on/off (tested with the same mode), per-request timeout (`0` inherit, `-1` none), local context window in K tokens (0 = auto) |
+| **Priority / exclude / active** | Active profile heads the failover pool, then priority high → low. Hard failures (401/402/403/404/400/422) cool down immediately; transient failures after 3 in a row; cooldowns 60s → 5min → 30min; **Recover now** / **Reset all breakers** clear them |
+| **Pricing (EUR / 1M tokens)** | Input/output/cache-read/cache-write, for cost estimates |
+| **Advanced** | Extra body JSON (Responses only), custom headers (`Name: Value` lines, auth/transport headers rejected), custom user agent |
+
+The same profiles are used by chat, the planner/analyst swarm and every GUI session; the legacy
+quick-connect form (`data/model_servers.json`) and `.env` providers remain supported and are shown under
+**Connected servers & environment providers**.
 
 ## Configure Token Harbor (recommended cloud provider)
 
@@ -264,7 +289,9 @@ webui.py + web_static/        ARTEX-style browser SPA + stdlib HTTP server (REST
 chat.py                       prompt handling, scope confirmation, permissions, persistence, compaction, slash cmds
 orchestrator.py + scheduler.py + dag.py   asyncio DAG: env/tools/research → web/recon agents → validation → report
 websec_*.py                   web crawl + passive + active PoC + DeepSeek planner/analyst + evidence
-models_gateway.py             mock/local/cloud/Colab providers, effort, key fallback, health-aware routing, usage
+llm_profiles.py               LLM profiles store/catalog/validation (write-only keys, masked proxy, 0600 JSON)
+models_gateway.py             mock/local/cloud/Colab providers (openai / responses / anthropic / ollama),
+                              effort, key fallback, test connection, fetch models, circuit-breaker pool, usage
 research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
 security.py                   ScopeManager, PolicyEngine, PrivilegeGuard, secret redaction, untrusted frames
 search_tools.py               workspace read/write/edit/glob/grep (confined) + GUI editor + gated shell
@@ -280,7 +307,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # 58 tests, offline, no network/keys needed (~13 s)
+python3 -m pytest tests -q                 # 71 tests, offline, no network/keys needed (~18 s)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks                 # cache + 1000-task DAG micro-benchmarks
 ```
