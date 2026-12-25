@@ -44,6 +44,15 @@ you> what did you find?
   CLI equivalents: `python3 main.py connect <url> [name]`, `… servers`.
 - `/servers` probe all · `/models <name>` pin preferred (failover still applies)
   · `/scope` `/tools` `/report` `/new` `/help` `/exit`
+- **Search (OpenCode's system):** `/websearch` (Exa/Firecrawl/Parallel/Tavily/
+  TinyFish/Perplexity providers, random/sticky + cooldown failover,
+  `/searchproviders` `/searchprovider <id|random|false>`), `/webfetch <url>
+  [markdown|text|html]`, `/grep` `/glob` `/read` for the workspace. The TUI
+  layout/keybinds mirror OpenCode V2: centered block logo home screen,
+  `┃` input box ("Build auto · model provider · effort"), `ctrl+p` command
+  palette, `shift+tab` Build/Plan agents, `ctrl+t` effort, `<leader>`=ctrl+x
+  (`m` models, `a` agents, `s` servers, `n` new, `b` sidebar, `q` quit),
+  `esc` interrupt, page-up/down scrolling, session header + `●`/`⎿` tool lines.
 - General chat streams token-by-token from the connected model; scan
   requests run the native agent swarm with live progress lines.
 

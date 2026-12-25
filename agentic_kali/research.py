@@ -131,7 +131,7 @@ class WebClient:
     async def websearch(self, query: str, max_results: int = 10, timeout: float = 30.0) -> list[SearchResult]:
         raise NotImplementedError
 
-    async def webfetch(self, url: str, timeout: float = 30.0) -> FetchResult:
+    async def webfetch(self, url: str, timeout: float = 30.0, format: str = "markdown") -> FetchResult:
         raise NotImplementedError
 
 
@@ -148,32 +148,280 @@ class MockWeb(WebClient):
                 SearchResult(title=f"{query} — reference", url="https://example.invalid/ref",
                              snippet="mock reference", source_domain="example.invalid")][:max_results]
 
-    async def webfetch(self, url, timeout=30.0):
+    async def webfetch(self, url, timeout=30.0, format="markdown"):
         self.fetch_calls += 1
         return FetchResult(url=url, title="Mock page", status=200,
                            text=f"Mock fetched content for {url}. Use nmap -sV <target> within scope.")
 
 
+class SearchProviderError(RuntimeError):
+    def __init__(self, message: str, status: int = 0, retry_after: float = 0.0):
+        super().__init__(message)
+        self.status, self.retry_after = status, retry_after
+
+
+def _post_json(url: str, body: dict, headers: dict, timeout: float, cap: int = 2_000_000):
+    """Blocking JSON POST (thread). Returns (status, parsed, headers)."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+            return r.status, json.loads(r.read(cap).decode(errors="replace") or "{}"), dict(r.headers or {})
+    except urllib.error.HTTPError as e:
+        try:
+            parsed = json.loads(e.read(cap).decode(errors="replace") or "{}")
+        except Exception:
+            parsed = {}
+        return e.code, parsed, dict(e.headers or {})
+
+
+def _sr(r: dict, snippet_key: str = "snippet") -> SearchResult:
+    return SearchResult(title=r.get("title", "") or "", url=r.get("url", "") or "",
+                        snippet=(r.get(snippet_key) or r.get("text") or r.get("summary") or "")[:500],
+                        source_domain=urllib.parse.urlparse(r.get("url", "")).hostname or "",
+                        published=str(r.get("publishedDate") or r.get("publish_date") or r.get("date") or ""))
+
+
+class SearchProvider:
+    """One OpenCode websearch provider. execute() is async (HTTP in threads)."""
+    def __init__(self, pid: str, name: str, env_key: str = "", key_optional: bool = False):
+        self.id, self.name, self.env_key, self.key_optional = pid, name, env_key, key_optional
+
+    def connected(self) -> bool:
+        if self.id == "claude-agent":
+            return False  # needs a connected Claude Agent account; not present here
+        if self.id == "duckduckgo":
+            return True  # keyless extra (explicit selection / last-resort fallback)
+        return bool(os.environ.get(self.env_key)) if self.env_key else self.key_optional
+
+    async def execute(self, query: str, n: int, timeout: float) -> list[SearchResult]:
+        raise SearchProviderError(f"{self.id}: provider not connected")
+
+    async def _call(self, url, body, headers, timeout):
+        status, parsed, hdrs = await asyncio.to_thread(_post_json, url, body, headers, timeout)
+        if status >= 400:
+            raise SearchProviderError(f"{self.id}: HTTP {status}", status=status,
+                                      retry_after=_retry_after(hdrs))
+        return parsed
+
+
+class _ExaProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raw = await self._call("https://api.exa.ai/search",
+                               {"query": query, "numResults": n, "type": "auto"},
+                               {"x-api-key": os.environ.get("EXA_API_KEY", "")}, timeout)
+        return [_sr(r) for r in (raw.get("results") or [])[:n]]
+
+
+class _ParallelProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raw = await self._call("https://api.parallel.ai/v1beta/search",
+                               {"objective": query, "search_queries": [query], "processor": "base",
+                                "max_results": n},
+                               {"Authorization": f"Bearer {os.environ.get('PARALLEL_API_KEY','')}"}, timeout)
+        out = []
+        for r in (raw.get("results") or [])[:n]:
+            out.append(_sr(r, "snippet") if r.get("snippet") else
+                       SearchResult(title=r.get("title", ""), url=r.get("url", ""),
+                                    snippet=((r.get("excerpts") or [""])[0][:500] if r.get("excerpts") else ""),
+                                    source_domain=urllib.parse.urlparse(r.get("url", "")).hostname or "",
+                                    published=str(r.get("publish_date") or "")))
+        return out
+
+
+class _TavilyProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raw = await self._call("https://api.tavily.com/search",
+                               {"api_key": os.environ.get("TAVILY_API_KEY", ""), "query": query,
+                                "max_results": n, "include_answer": False},
+                               {}, timeout)
+        return [_sr(r, "content") for r in (raw.get("results") or [])[:n]]
+
+
+class _FirecrawlProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raw = await self._call("https://api.firecrawl.com/v1/search",
+                               {"query": query, "limit": n},
+                               {"Authorization": f"Bearer {os.environ.get('FIRECRAWL_API_KEY','')}"}, timeout)
+        data = raw.get("data") or {}
+        items = data.get("web") if isinstance(data, dict) else data
+        return [_sr(r, "markdown") for r in (items or [])[:n]]
+
+
+class _PerplexityProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raw = await self._call("https://api.perplexity.ai/search",
+                               {"query": query, "max_results": n},
+                               {"Authorization": f"Bearer {os.environ.get('PERPLEXITY_API_KEY','')}"}, timeout)
+        return [_sr(r) for r in (raw.get("results") or [])[:n]]
+
+
+class _TinyFishProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        raise SearchProviderError("tinyfish: API integration unavailable in this build (key optional) "
+                                  "— select exa/tavily/parallel/firecrawl/perplexity")
+
+
+class _DuckDuckGoProvider(SearchProvider):
+    async def execute(self, query, n, timeout):
+        qs = urllib.parse.urlencode({"q": query})
+        status, body, _ = await _get_with_backoff(
+            f"https://lite.duckduckgo.com/lite/?{qs}", {}, timeout, 2_000_000)
+        if status != 200:
+            raise SearchProviderError(f"duckduckgo: HTTP {status}", status=status)
+        text = body.decode(errors="replace")
+        out = []
+        for m in re.finditer(r'href="([^"]+)"[^>]*class=[\'"]result-link[\'"][^>]*>(.*?)</a>', text, re.S):
+            href = m.group(1)
+            if href.startswith("//"):
+                href = "https:" + href
+            out.append(SearchResult(title=_html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip(),
+                                    url=href, source_domain=urllib.parse.urlparse(href).hostname or ""))
+            if len(out) >= n:
+                break
+        return out
+
+
+def default_search_providers() -> list[SearchProvider]:
+    """OpenCode's provider registry (docs/websearch): exa, firecrawl, parallel,
+    tavily, tinyfish (+ perplexity when its key is connected, claude-agent when
+    a Claude Agent is connected) — plus keyless duckduckgo as explicit extra."""
+    return [
+        _ExaProvider("exa", "Exa", "EXA_API_KEY"),
+        _FirecrawlProvider("firecrawl", "Firecrawl", "FIRECRAWL_API_KEY"),
+        _ParallelProvider("parallel", "Parallel", "PARALLEL_API_KEY"),
+        _TavilyProvider("tavily", "Tavily", "TAVILY_API_KEY"),
+        _TinyFishProvider("tinyfish", "TinyFish", "TINYFISH_API_KEY", key_optional=True),
+        _PerplexityProvider("perplexity", "Perplexity", "PERPLEXITY_API_KEY"),
+        SearchProvider("claude-agent", "Claude Agent"),
+        _DuckDuckGoProvider("duckduckgo", "DuckDuckGo (keyless)"),
+    ]
+
+
+class WebSearchService:
+    """Selection + sticky sessions + cooldown failover, mirroring OpenCode V2:
+    - selection "random"/unset: session-sticky provider, failover on 429
+      (cooldown = Retry-After or 60s), quota/errors (402/432/provider error = 15 min);
+    - a directly chosen provider never fails over;
+    - selection false/off disables websearch entirely.
+    Complexity: O(#providers) per query (tiny constant)."""
+
+    def __init__(self, data_dir=None, providers=None):
+        self.providers = providers if providers is not None else default_search_providers()
+        self.data_dir = data_dir
+        self._sticky: dict[str, str] = {}
+        self._cooldown: dict[str, float] = {}
+        self.selection = self._load_selection()
+
+    def _selection_file(self):
+        return (self.data_dir / "websearch.json") if self.data_dir else None
+
+    def _load_selection(self):
+        env_sel = os.environ.get("SEARCH_PROVIDER")
+        if env_sel:
+            return False if env_sel.lower() in ("false", "off", "none") else env_sel.lower()
+        f = self._selection_file()
+        if f and f.is_file():
+            try:
+                v = json.loads(f.read_text()).get("provider", "")
+                return False if v is False else str(v).lower()
+            except Exception:
+                pass
+        return ""  # unset -> random among connected (OpenCode prompts; we auto-pick connected)
+
+    def set_selection(self, value) -> None:
+        self.selection = False if value in (False, "false", "off") else str(value).lower()
+        f = self._selection_file()
+        if f:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"provider": self.selection}))
+
+    def by_id(self, pid: str):
+        return next((p for p in self.providers if p.id == pid), None)
+
+    def available(self) -> list:
+        return [p for p in self.providers
+                if p.connected() and p.id not in ("duckduckgo", "claude-agent")
+                and self._cooldown.get(p.id, 0) <= time.time()]
+
+    def status(self) -> list[dict]:
+        return [{"id": p.id, "name": p.name, "connected": p.connected(),
+                 "env": p.env_key or "-",
+                 "cooldown_s": max(0, int(self._cooldown.get(p.id, 0) - time.time()))}
+                for p in self.providers]
+
+    def _cooldown_for(self, err: Exception) -> float:
+        status = getattr(err, "status", 0) or 0
+        if status == 429:
+            return getattr(err, "retry_after", 0) or 60.0
+        return 900.0  # 402/432 quota and other provider errors: 15 minutes (OpenCode rule)
+
+    async def query(self, query: str, n: int = 10, timeout: float = 30.0,
+                    session: str = "default") -> tuple[str, list[SearchResult]]:
+        sel = self.selection
+        if sel is False:
+            raise SearchProviderError("websearch disabled (selection=false)")
+        if sel and sel not in ("random", ""):
+            p = self.by_id(sel)
+            if p is None:
+                raise SearchProviderError(f"unknown websearch provider: {sel}")
+            if not p.connected():
+                raise SearchProviderError(
+                    f"{sel} not connected — set {p.env_key or 'its API key'} in the environment")
+            try:
+                return p.id, await p.execute(query, n, timeout)
+            except Exception as e:
+                self._cooldown[p.id] = time.time() + self._cooldown_for(e)
+                raise
+        candidates = self.available()
+        if not candidates:
+            duck = self.by_id("duckduckgo")
+            if duck:  # keyless last resort (labelled; not an OpenCode provider)
+                return duck.id, await duck.execute(query, n, timeout)
+            raise SearchProviderError(
+                "no websearch provider connected — set EXA_API_KEY / TAVILY_API_KEY / "
+                "PARALLEL_API_KEY / FIRECRAWL_API_KEY / PERPLEXITY_API_KEY, or /searchprovider duckduckgo")
+        sticky = self._sticky.get(session)
+        ordered = sorted(candidates, key=lambda p: 0 if p.id == sticky else 1)
+        last: Exception | None = None
+        tried: set[str] = set()
+        while True:
+            remaining = [p for p in ordered if p.id not in tried
+                         and self._cooldown.get(p.id, 0) <= time.time()]
+            if not remaining:
+                raise last or SearchProviderError("all websearch providers are cooling down")
+            p = remaining[0]  # sticky-first ordering applied above
+            tried.add(p.id)
+            try:
+                results = await p.execute(query, n, timeout)
+                self._sticky[session] = p.id
+                return p.id, results
+            except Exception as e:
+                last = e
+                self._cooldown[p.id] = time.time() + self._cooldown_for(e)
+                continue
+
+
 class HttpWeb(WebClient):
     """Env-selected search provider + direct fetching. No Crash Club code."""
 
-    def __init__(self, cache: TTLCache | None = None, max_bytes: int = 2_000_000, timeout: float = 30.0):
+    def __init__(self, cache: TTLCache | None = None, max_bytes: int = 2_000_000,
+                 timeout: float = 30.0, data_dir=None):
         self.cache = cache or TTLCache()
         self.max_bytes = max_bytes
         self.timeout = timeout
-        self.provider = (os.environ.get("SEARCH_PROVIDER") or
-                         ("exa" if os.environ.get("EXA_API_KEY") else
-                          "parallel" if os.environ.get("PARALLEL_API_KEY") else "duckduckgo")).lower()
+        self.service = WebSearchService(data_dir=data_dir)
+        self.provider = str(self.service.selection or "random")
+        self.last_provider = ""
 
     async def websearch(self, query, max_results=10, timeout=None):
         timeout = timeout or self.timeout
-        key = cache_key("search", self.provider, query.lower())
+        sel = str(self.service.selection or "random")
+        key = cache_key("search", sel, query.lower())
         async def _do():
-            if self.provider == "exa" and os.environ.get("EXA_API_KEY"):
-                return await self._exa(query, max_results, timeout)
-            if self.provider == "parallel" and os.environ.get("PARALLEL_API_KEY"):
-                return await self._parallel(query, max_results, timeout)
-            return await self._ddg(query, max_results, timeout)
+            pid, results = await self.service.query(query, max_results, timeout)
+            self.last_provider = pid
+            return results
         return await self.cache.get_or_set(key, _do)  # type: ignore[return-value]
 
     async def _exa(self, query, n, timeout):
@@ -224,14 +472,26 @@ class HttpWeb(WebClient):
                 break
         return out
 
-    async def webfetch(self, url, timeout=None):
-        timeout = timeout or self.timeout
-        key = cache_key("fetch", url)
+    async def webfetch(self, url, timeout=None, format: str = "markdown"):
+        """OpenCode webfetch: format markdown (default) | text | html. Timeout <=120s."""
+        timeout = min(timeout or self.timeout, 120.0)
+        key = cache_key("fetch", format, url)
         async def _do():
             status, body, _ = await _get_with_backoff(url, {}, timeout, self.max_bytes)
             if status != 200:
                 return FetchResult(url=url, status=status, error=f"HTTP {status}")
-            title, text = html_to_text(body.decode(errors="replace"))
+            raw = body.decode(errors="replace")
+            if format == "html":
+                return FetchResult(url=url, text=raw[:self.max_bytes], status=status)
+            if format == "markdown":
+                raw = (re.sub(r"<h1[^>]*>", "\n# ", raw, flags=re.I)
+                       .replace("</h1>", "\n")
+                       .replace("</h2>", "\n").replace("</h3>", "\n")
+                       .replace("</p>", "\n"))
+                raw = re.sub(r"<h2[^>]*>", "\n## ", raw, flags=re.I)
+                raw = re.sub(r"<h3[^>]*>", "\n### ", raw, flags=re.I)
+                raw = re.sub(r"<li[^>]*>", "\n- ", raw, flags=re.I)
+            title, text = html_to_text(raw)
             return FetchResult(url=url, title=title, text=text, status=status)
         return await self.cache.get_or_set(key, _do)  # type: ignore[return-value]
 
@@ -241,7 +501,7 @@ def build_web_client(settings=None) -> WebClient:
         return MockWeb()
     if os.environ.get("OPENCODE_BIN"):
         return OpencodeSidecarWeb(os.environ["OPENCODE_BIN"])
-    return HttpWeb()
+    return HttpWeb(data_dir=getattr(settings, "data_dir", None))
 
 
 class OpencodeSidecarWeb(WebClient):

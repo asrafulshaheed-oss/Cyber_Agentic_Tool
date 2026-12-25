@@ -1,42 +1,103 @@
-"""Terminal chat UI (Rich) — Crush/OpenCode-style experience, native Kali execution.
+"""Chat TUI matching OpenCode V2's layout/behavior (independent implementation).
 
-Layout: header (distro · active servers · scope · native/no-Docker),
-then a conversation with live swarm progress, streaming model replies,
-and slash commands:
-  /connect <url> [name] [--api-key K]   add ANY AI server (Colab tunnel,
-                                        Ollama, LM Studio, llama.cpp, cloud)
-  /servers                              probe all servers in parallel, show
-                                        model/context/vision/effort/latency
-  /models <name>                        pin preferred server (failover still applies)
-  /scope · /tools · /report · /new · /help · /exit
-Plain text goes to the agent: scan requests run the swarm natively on the
-host (no Docker), everything else streams from the connected model.
-Falls back to the plain REPL when stdout is not a TTY or rich is missing.
+Captured reference layout (OpenCode 2.6.7 home + session screens):
+- Home: blank screen, centered 3-row block-letter logo, centered input box
+  (thick left border ┃, placeholder line, in-box status line
+  "Build auto · <model> <provider> · <effort>", bottom ╹▀▀▀ border),
+  centered hint line "<cwd>:<branch>  shift+tab agents  ctrl+p commands",
+  version at bottom-right.
+- Session: header line (title left, "+" right), user messages as ┃-bordered
+  blocks, assistant text indented with a dim meta line
+  "<Agent> · <model> · <secs> · <tok/s>", tool calls as "● ..." with
+  "⎿ ..." result sub-lines, full-width input box at the bottom, footer with
+  cwd:branch left and usage + "ctrl+p commands" right.
+Keybinds (OpenCode defaults): ctrl+p palette · shift+tab cycle agent
+(Build/Plan) · ctrl+t cycle effort variant · F2 cycle server ·
+ctrl+l clear · esc interrupt · pageup/down scroll · ctrl+c clear/exit ·
+ctrl+d exit · <leader>=ctrl+x then m=models a=agents s=servers(status)
+n=new q=quit b=sidebar toggle.
+Search: websearch (all OpenCode providers via WebSearchService), webfetch
+(markdown/text/html), grep/glob/read codebase tools — see search_tools.py.
+Execution is native on the host (no Docker). This module shares only the
+public concepts; it is an independent implementation.
 """
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import shlex
+import subprocess
 import sys
 import time
 
 from .chat import ChatSession, extract_targets, looks_like_scan
 from .model_registry import ModelRegistry, ModelServer
 from .models_gateway import RouteRequest
+from .search_tools import WorkspaceError, glob_search, grep_search, read_file
+
+VERSION = "0.1.0"
 
 SYSTEM_PROMPT = (
     "You are Agentic Kali, an autonomous cybersecurity agent running natively on this Kali Linux host "
     "(no Docker). You can discover and run registered tools (nmap, curl, dig, nuclei, ...) only within "
-    "the authorized assessment scope, research documentation online, validate findings against evidence, "
-    "and report. If the user names a target to assess, the system runs the agent swarm for them. "
-    "Be concise. Never invent findings without evidence."
+    "the authorized assessment scope, search the web (websearch), fetch pages (webfetch), grep/glob/read "
+    "the workspace, validate findings against evidence, and report. If the user names a target to assess, "
+    "the system runs the agent swarm for them. Be concise. Never invent findings without evidence."
 )
 
-TUI_HELP = """/connect <url> [name] [--api-key K]  connect any AI server (Colab tunnel / Ollama / LM Studio / cloud)
-/servers                               probe all servers (parallel) — model, context, vision, effort, latency
-/models <name>                         pin preferred server     /disconnect <name>
-/scope · /tools · /report · /new · /help · /exit
+TUI_HELP = """Commands (ctrl+p opens the palette):
+  /connect <url> [name] [--api-key K]   connect any AI server (Colab tunnel/Ollama/LM Studio/cloud)
+  /servers                              probe all model servers in parallel
+  /models [name]                        list + pin preferred server (failover still applies)
+  /searchprovider <id|random|false>     websearch provider (exa firecrawl parallel tavily tinyfish perplexity claude-agent duckduckgo)
+  /searchproviders                      show search providers + connected status
+  /websearch <query> · /webfetch <url> [markdown|text|html]
+  /grep <pattern> [path] · /glob <pattern> · /read <path>
+  /scope · /tools · /report · /new · /permission <ask|auto|full> · /help · /exit
 Just talk: "hey find bugs and vulnerabilities in https://your-lab-site" """
+
+COMMANDS = [
+    ("/connect", "Connect an AI server (Colab/local/cloud)"),
+    ("/servers", "Probe all model servers"),
+    ("/models", "List / pin model server"),
+    ("/disconnect", "Remove a saved server"),
+    ("/websearch", "Search the web"),
+    ("/webfetch", "Fetch a URL as markdown/text/html"),
+    ("/grep", "Search workspace contents"),
+    ("/glob", "Find workspace files by pattern"),
+    ("/read", "Read a workspace file"),
+    ("/searchproviders", "Websearch providers + status"),
+    ("/searchprovider", "Select websearch provider"),
+    ("/tools", "Installed/missing security tools"),
+    ("/scope", "Show authorized scope"),
+    ("/report", "Last assessment report"),
+    ("/new", "New session"),
+    ("/permission", "Ask/auto/full permission mode"),
+    ("/help", "Show help"),
+    ("/exit", "Exit"),
+]
+
+# 3-row block font (same style as OpenCode's home logo), 4 columns per glyph.
+_BLOCK = {
+    "a": ["▄▀▀█", "█▄▄█", "█  █"], "g": ["▄▀▀█", "█ ▀█", "▀▄▄█"],
+    "e": ["█▀▀▀", "█▀▀ ", "▀▀▀▀"], "n": ["█▄ █", "█ ▀█", "█ █ "],
+    "t": ["▀█▀ ", " █  ", " █  "], "i": [" ▄  ", " █  ", " █  "],
+    "c": ["▄▀▀ ", "█   ", "▀▄▄ "], "-": ["    ", "▀▀▀▀", "    "],
+    "k": ["█ █ ", "█▀  ", "█ ▀ "], "l": ["█   ", "█   ", "▀▀▀▀"],
+    "o": ["▄▀▀▄", "█  █", "▀▀▀▀"], "p": ["█▀▀█", "█▀▀█", "█   "],
+    "d": ["█▀▄ ", "█ █ ", "▀▀▀▀"], "u": ["█  █", "█  █", "▀▀▀▀"],
+    "r": ["█▀▀█", "█▀  ", "█  █"], " ": ["  ", "  ", "  "],
+}
+
+
+def logo_lines(text: str = "agentic-kali") -> list[str]:
+    rows = ["", "", ""]
+    for ch in text.lower():
+        glyph = _BLOCK.get(ch, _BLOCK[" "])
+        for i in range(3):
+            rows[i] += glyph[i] + " "
+    return [r.rstrip() for r in rows]
 
 
 def parse_slash(line: str) -> tuple[str, list[str], dict] | None:
@@ -84,73 +145,133 @@ def servers_table_data(health: dict) -> list[dict]:
     return rows
 
 
+def cwd_label(cwd: str | None = None) -> str:
+    cwd = cwd or os.getcwd()
+    home = os.path.expanduser("~")
+    label = "~" + cwd[len(home):] if cwd.startswith(home) else cwd
+    try:
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd,
+                                capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
+        branch = ""
+    return f"{label}:{branch}" if branch else label
+
+
+def input_box_lines(width: int, text: str, status: str, placeholder: str) -> list[str]:
+    inner = max(1, width - 1)
+    shown = text if text else placeholder
+    return ["┃", f"┃  {shown[:inner-3]}", "┃", f"┃  {status[:inner-3]}",
+            "╹" + "▀" * max(0, inner)]
+
+
 class TUI:
+    """Headless state + turn logic (testable), rendered by prompt_toolkit app."""
+
     def __init__(self, ctx):
         self.ctx = ctx
         self.session = ChatSession(ctx, emit=self._swarm_line)
         self.registry = ModelRegistry(ctx.settings.data_dir)
-        try:
-            from rich.console import Console
-            self.console = Console()
-            self.rich = True
-        except Exception:
-            self.console = None
-            self.rich = False
+        self.messages: list[str] = []          # session display lines
+        self.agent = "Build"                   # Build | Plan  (shift+tab / <leader>a)
+        self.permission = "auto"               # ask | auto | full
+        self.effort = ""                       # variant from server caps (ctrl+t)
+        self.scroll = 0                        # lines scrolled up from tail
+        self.sidebar = False
+        self.palette_items: list[tuple[str, str, str]] | None = None
+        self.palette_selected = 0
+        self._palette_kind = "commands"
+        self.title = "Agentic Kali session"
+        self._busy = False
+        self._in_app = False
+        self._spinner = 0
 
-    # -- rendering -------------------------------------------------------
+    # -- display helpers ---------------------------------------------------
+    def _append(self, *lines: str) -> None:
+        for ln in lines:
+            self.messages.append(ln)
+            if not self._in_app:
+                print(ln)
+
     def _swarm_line(self, msg: str) -> None:
-        if self.rich:
-            self.console.print(f"[dim cyan]  · {msg}[/dim cyan]")
+        # ChatSession/orchestrator events -> OpenCode-style tool lines
+        msg = msg.strip()
+        if msg.startswith("·"):
+            msg = msg[1:].strip()
+        if msg.startswith("Scanning"):
+            self._append(f"   {msg}")
+            return
+        if msg.startswith("task_started"):
+            tid = msg.split()[-1]
+            self._append(f"● {self._task_label(tid)}")
+        elif msg.startswith("task_completed"):
+            self._append("⎿ done")
+        elif msg.startswith("task_"):
+            self._append(f"● {msg}")
         else:
-            print(f"  · {msg}")
+            self._append(f"● {msg}")
 
-    def _say(self, who: str, text: str, style: str = "") -> None:
-        if self.rich:
-            self.console.print(f"[bold]{who}[/bold] {text}" if not style else f"[bold {style}]{who}[/bold] {text}")
-        else:
-            print(f"{who} {text}")
+    def _task_label(self, tid: str) -> str:
+        try:
+            for t in self.ctx.store.all_tasks(200):
+                if t.get("id") == tid:
+                    return f"{t.get('agent_type')} · {(t.get('objective') or tid)[:60]}"
+        except Exception:
+            pass
+        return f"agent {tid[:8]}…"
 
-    def header(self, health: dict | None = None) -> None:
-        env = self.ctx.env_info
-        reachable = [n for n, c in (health or {}).items() if c.reachable]
-        scope = self.ctx.scope_manager.scope
-        n_scope = len(scope.allowed_ips) + len(scope.allowed_domains) + len(scope.allowed_urls)
-        lines = [
-            f"Agentic Tool for Kali — {env.distro_name} ({env.arch}) · native execution, no Docker",
-            f"Servers reachable: {', '.join(reachable) or 'none (mock will answer offline)'}"
-            + (f"   · pinned: {self.ctx.router.preferred}" if getattr(self.ctx.router, "preferred", "") else ""),
-            f"Scope targets: {n_scope} + localhost={scope.allow_localhost}   ·   /help for commands",
-        ]
-        if self.rich:
-            from rich.panel import Panel
-            self.console.print(Panel("\n".join(lines), title="🐉 agentic-kali", border_style="cyan"))
-        else:
-            print("\n".join(lines))
+    def _user_block(self, text: str) -> None:
+        self._append("┃")
+        for ln in text.splitlines() or [""]:
+            self._append(f"┃  {ln}")
+        self._append("┃", "")
 
-    def show_servers(self, health: dict) -> None:
-        rows = servers_table_data(health)
-        if self.rich:
-            from rich.table import Table
-            t = Table(title="Model servers (probed in parallel)", show_lines=False)
-            for col in ("server", "model", "context", "vision", "effort", "latency_ms", "status"):
-                t.add_column(col)
-            for r in rows:
-                t.add_row(str(r["server"]), str(r["model"]), str(r["context"]), str(r["vision"]),
-                          str(r["effort"]), str(r["latency_ms"]), str(r["status"]))
-            self.console.print(t)
-        else:
-            for r in rows:
-                print(r)
+    def _agent_block(self, text: str, meta: str = "") -> None:
+        for ln in (text or "").splitlines():
+            self._append(f"   {ln}")
+        if meta:
+            self._append(f"   {meta}")
+        self._append("")
 
-    # -- slash commands ----------------------------------------------------
+    def model_label(self) -> str:
+        health = getattr(self.ctx.router, "_health", {}) or {}
+        pref = getattr(self.ctx.router, "preferred", "")
+        for name in ([pref] if pref else []) + [p.name for p in self.ctx.router.providers]:
+            c = health.get(name)
+            if c and c.reachable and c.model:
+                return c.model
+        return "mock-1.7b"
+
+    def provider_label(self) -> str:
+        pref = getattr(self.ctx.router, "preferred", "")
+        if pref:
+            return pref
+        for p in self.ctx.router.providers:
+            c = (getattr(self.ctx.router, "_health", {}) or {}).get(p.name)
+            if c and c.reachable:
+                return p.name
+        return "mock"
+
+    def box_status(self) -> str:
+        spin = " ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self._spinner % 10] if self._busy else ""
+        effort = self.effort or "auto"
+        return f"{self.agent} {self.permission} · {self.model_label()} {self.provider_label()} · {effort}{spin}"
+
+    def efforts(self) -> list[str]:
+        health = getattr(self.ctx.router, "_health", {}) or {}
+        for name in ([self.provider_label()] + [p.name for p in self.ctx.router.providers]):
+            c = health.get(name)
+            if c and c.efforts:
+                return list(c.efforts)
+        return ["off", "low", "high", "xhigh"]
+
+    # -- slash commands ------------------------------------------------------
     async def cmd_connect(self, args: list[str], opts: dict) -> str:
         if not args:
-            return "Usage: /connect <url> [name] [--api-key K]   e.g. /connect https://x.trycloudflare.com colab"
+            return "Usage: /connect <url> [name] [--api-key K]"
         url = _normalize_url(args[0])
         name = args[1] if len(args) > 1 else f"server-{len(self.registry.load())+1}"
         srv = ModelServer(name=name, base_url=url, api_key=opts.get("api_key", ""))
         self.registry.add(srv)
-        # rebuild router with the new server and probe it (Crush-style auto-detect)
         from .models_gateway import build_router
         self.ctx.router = build_router(self.ctx.settings)
         self.session.ctx = self.ctx
@@ -160,17 +281,73 @@ class TUI:
             if c.model:
                 srv.model = c.model
                 self.registry.add(srv)
-            return (f"Connected {name} → {url}\nmodel={c.model or '(server did not name one)'} "
-                    f"context={c.context_window} vision={'yes' if c.vision else 'no'} "
-                    f"effort={','.join(c.efforts) or '-'} latency={c.latency_ms}ms")
-        return (f"Saved {name} → {url}, but probe failed: {(c.error if c else 'no result')[:200]}\n"
+            return (f"Connected {name} → {url}\nmodel={c.model or '-'} context={c.context_window} "
+                    f"vision={'yes' if c.vision else 'no'} effort={','.join(c.efforts) or '-'} "
+                    f"latency={c.latency_ms}ms")
+        return (f"Saved {name} → {url}, probe failed: {(c.error if c else 'no result')[:200]}\n"
                 f"(Colab tunnels expire when the runtime stops — paste the fresh URL and /connect again.)")
+
+    async def _web(self, kind: str, rest: str) -> str:
+        web = self.ctx.research.web
+        if kind == "websearch":
+            if not rest:
+                return "Usage: /websearch <query>"
+            self._append(f"● websearch {rest!r}")
+            results = await web.websearch(rest, max_results=8)
+            pid = getattr(web, "last_provider", "") or getattr(getattr(web, "service", None), "selection", "") or "provider"
+            self._append(f"⎿ {len(results)} result(s) · via {pid}")
+            return "\n".join(f"   {r.title}\n     {r.url}" + (f"\n     {r.snippet[:160]}" if r.snippet else "")
+                             for r in results) or "   (no results)"
+        if kind == "webfetch":
+            parts = rest.split()
+            if not parts:
+                return "Usage: /webfetch <url> [markdown|text|html]"
+            fmt = parts[1] if len(parts) > 1 else "markdown"
+            self._append(f"● webfetch {parts[0]} ({fmt})")
+            f = await web.webfetch(parts[0], format=fmt)  # type: ignore[call-arg]
+            self._append(f"⎿ HTTP {f.status} · {len(f.text)} chars")
+            return f.text[:4000]
+        return ""
+
+    async def _code_tool(self, kind: str, rest: str) -> str:
+        root = self.ctx.settings.root
+        try:
+            if kind == "grep":
+                parts = rest.split(None, 1)
+                if not parts:
+                    return "Usage: /grep <pattern> [path]"
+                self._append(f"● grep {parts[0]!r}")
+                hits = await asyncio.to_thread(
+                    grep_search, root, parts[0],
+                    path=(parts[1] if len(parts) > 1 else ""))
+                self._append(f"⎿ {len(hits)} match(es)")
+                return "\n".join(f"   {h['path']}:{h['line']}: {h['preview']}" for h in hits) or "   (no matches)"
+            if kind == "glob":
+                if not rest:
+                    return "Usage: /glob <pattern>"
+                self._append(f"● glob {rest}")
+                files = await asyncio.to_thread(glob_search, root, rest)
+                self._append(f"⎿ {len(files)} file(s)")
+                return "\n".join(f"   {f}" for f in files) or "   (none)"
+            if kind == "read":
+                if not rest:
+                    return "Usage: /read <path>"
+                self._append(f"● read {rest.split()[0]}")
+                doc = await asyncio.to_thread(read_file, root, rest.split()[0])
+                if doc["type"] == "directory":
+                    return "\n".join(f"   {e}" for e in doc["entries"])
+                return "\n".join(f"{l['line']:>5}  {l['text']}" for l in doc["lines"][:120])
+        except (WorkspaceError, FileNotFoundError, ValueError, re.error) as e:
+            self._append("⎿ error")
+            return f"   {e}"
+        return ""
 
     async def cmd_slash(self, line: str) -> str | None:
         parsed = parse_slash(line)
         if not parsed:
             return None
         cmd, args, opts = parsed
+        rest = line[len(cmd):].strip()
         if cmd == "/help":
             return TUI_HELP
         if cmd == "/connect":
@@ -184,95 +361,522 @@ class TUI:
             return "Usage: /disconnect <name>"
         if cmd == "/servers":
             health = await probe_servers(self.ctx)
-            self.show_servers(health)
-            return f"{sum(c.reachable for c in health.values())}/{len(health)} reachable"
+            lines = []
+            for r in servers_table_data(health):
+                lines.append(f"{r['server']:<14} {r['status']:<38} model={r['model']} "
+                             f"ctx={r['context']} vision={r['vision']} effort={r['effort']} {r['latency_ms']}ms")
+            return "\n".join(lines)
         if cmd == "/models":
             names = [p.name for p in self.ctx.router.providers]
             if args and args[0] in names:
                 self.ctx.router.preferred = args[0]
-                return f"Pinned preferred server: {args[0]} (failover to healthy servers still applies)"
+                return f"Pinned preferred server: {args[0]} (failover still applies)"
             if args:
                 return f"Unknown server '{args[0]}'. Known: {', '.join(names)}"
             self.ctx.router.preferred = ""
             return f"Servers: {', '.join(names)}. Pin one with /models <name>."
+        if cmd == "/websearch":
+            return await self._web("websearch", rest)
+        if cmd == "/webfetch":
+            return await self._web("webfetch", rest)
+        if cmd in ("/grep", "/glob", "/read"):
+            return await self._code_tool(cmd[1:], rest)
+        if cmd == "/searchproviders":
+            web = self.ctx.research.web
+            svc = getattr(web, "service", None)
+            if svc is None:  # mock/offline client: still show the provider registry
+                from .research import WebSearchService
+                svc = WebSearchService(data_dir=self.ctx.settings.data_dir)
+            cur = svc.selection or "random (auto)"
+            rows = [f"selection: {cur}"]
+            for s in svc.status():
+                rows.append(f"  {s['id']:<12} {'● connected' if s['connected'] else '○ not connected'}"
+                            f"  env={s['env']}" + (f"  cooldown {s['cooldown_s']}s" if s["cooldown_s"] else ""))
+            return "\n".join(rows)
+        if cmd == "/searchprovider":
+            web = self.ctx.research.web
+            svc = getattr(web, "service", None)
+            if svc is None:
+                from .research import WebSearchService
+                svc = WebSearchService(data_dir=self.ctx.settings.data_dir)
+            if not args:
+                return "Usage: /searchprovider <exa|firecrawl|parallel|tavily|tinyfish|perplexity|claude-agent|duckduckgo|random|false>"
+            svc.set_selection(args[0])
+            # cached entries were selection-scoped; clear to avoid stale provider results
+            try:
+                self.ctx.research.cache.clear()
+            except Exception:
+                pass
+            return f"websearch provider selection: {args[0]}"
+        if cmd == "/permission":
+            if args and args[0] in ("ask", "auto", "full"):
+                self.permission = args[0]
+                return f"Permission mode: {self.permission} (root-capable actions always ask; scope confirmation always required)"
+            return f"Permission mode: {self.permission}. Usage: /permission <ask|auto|full>"
         if cmd == "/new":
+            self.messages = []
             self.session = ChatSession(self.ctx, emit=self._swarm_line)
-            return "New conversation."
-        return await self.session.handle(line)  # /scope /tools /report etc.
+            self.title = "Agentic Kali session"
+            return "New session."
+        return await self.session.handle(line)  # /scope /tools /report ...
 
-    # -- conversation --------------------------------------------------------
-    async def turn(self, text: str) -> None:
-        t0 = time.monotonic()
-        # slash commands first
-        if text.startswith("/"):
-            out = await self.cmd_slash(text)
-            if out:
-                self._say("agent>", out)
-            return
-        # agent-work turns (scan/report/tools/pending-confirmation) via ChatSession
-        targets = extract_targets(text)
+    # -- conversational turn ---------------------------------------------------
+    async def _search_trigger(self, text: str) -> bool:
         low = text.lower()
-        agent_turn = (bool(self.session.pending_targets and low.startswith(("yes", "confirm")))
-                      or (looks_like_scan(text) and targets)
-                      or any(w in low for w in ("what did you find", "show report", "which tools", "missing tool"))
-                      or low == "/report")
-        if agent_turn:
-            reply = await self.session.handle(text)
-            self._say("agent>", reply, "green")
+        m = re.match(r"(?:search|websearch)(?: the)?(?: web| online| internet)? for (.+)$", low)
+        if m:
+            self._append(f"● websearch {m.group(1)!r}")
+            out = await self._web("websearch", m.group(1))
+            self._agent_block(out, self._meta())
+            return True
+        m = re.match(r"grep(?: for)?\s+(.+)$", low)
+        if m:
+            self._append(f"● grep {m.group(1).strip()!r}")
+            hits = await asyncio.to_thread(grep_search, self.ctx.settings.root, m.group(1).strip())
+            self._append(f"⎿ {len(hits)} match(es)")
+            self._agent_block("\n".join(f"{h['path']}:{h['line']}: {h['preview']}" for h in hits) or "(no matches)", self._meta())
+            return True
+        m = re.match(r"(?:find files?|glob)(?: matching| named)?\s+(.+)$", low)
+        if m:
+            self._append(f"● glob {m.group(1).strip()}")
+            files = await asyncio.to_thread(glob_search, self.ctx.settings.root, m.group(1).strip())
+            self._append(f"⎿ {len(files)} file(s)")
+            self._agent_block("\n".join(files) or "(none)", self._meta())
+            return True
+        m = re.match(r"fetch\s+(\S+)$", low)
+        if m:
+            self._append(f"● webfetch {m.group(1)}")
+            f = await self.ctx.research.web.webfetch(m.group(1))  # type: ignore[arg-type]
+            self._append(f"⎿ HTTP {f.status} · {len(f.text)} chars")
+            self._agent_block(f.text[:3000], self._meta())
+            return True
+        return False
+
+    def _meta(self, secs: float = 0.0) -> str:
+        return f"{self.agent} · {self.model_label()}" + (f" · {secs:.1f}s" if secs else "")
+
+    async def turn(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
             return
-        # general chat: stream from connected model (Crush/OpenCode-style)
-        self.session.history.append({"role": "user", "content": text})
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.session.history[-10:]
-        if self.rich:
-            self.console.print("[bold]agent>[/bold] ", end="")
-        else:
-            print("agent> ", end="", flush=True)
-        chunks = []
+        t0 = time.monotonic()
+        self._busy = True
         try:
-            async for chunk in self.ctx.router.chat_stream(messages):
-                if "MOCK_OK" in chunk:
-                    continue
-                chunks.append(chunk)
-                if self.rich:
-                    self.console.print(chunk, end="", highlight=False)
-                else:
-                    print(chunk, end="", flush=True)
-        except Exception:
-            pass
-        text_out = "".join(chunks).strip()
-        if self.rich:
-            self.console.print()
-        if not text_out:
-            reply = ("Connected model gave no reply (mock/offline mode). "
-                     "Tell me a target to assess, or /connect a real AI server — e.g. "
-                     "'hey find bugs and vulnerabilities in 127.0.0.1'.")
-            self._say("", reply)
-            self.session.history.append({"role": "assistant", "content": reply})
-            return
-        self.session.history.append({"role": "assistant", "content": text_out})
-        if self.rich:
-            self.console.print(f"[dim]  [{time.monotonic()-t0:.1f}s][/dim]")
+            if text.startswith("/"):
+                out = await self.cmd_slash(text)
+                if out:
+                    self._append(out if out.startswith("●") else out)
+                return
+            self._user_block(text)
+            self.session.history.append({"role": "user", "content": text})
+            low = text.lower()
+            targets = extract_targets(text)
+
+            if await self._search_trigger(text):
+                return
+
+            agent_turn = (bool(self.session.pending_targets and low.startswith(("yes", "confirm")))
+                          or (looks_like_scan(text) and targets)
+                          or any(w in low for w in ("what did you find", "show report", "which tools", "missing tool"))
+                          or low == "/report")
+            if self.agent == "Plan" and looks_like_scan(text) and targets:
+                self._append("● research (plan mode: no active scanning)")
+                notes = await self.ctx.research.research(text)
+                for n in notes:
+                    self.ctx.store.add_research(n.to_dict())
+                body = (f"Plan for {', '.join(targets)} (nothing active was run):\n"
+                        + "\n".join(f"{i+1}. {n.title} — {n.url}" for i, n in enumerate(notes[:5]))
+                        + "\nSwitch to Build (shift+tab) and confirm scope to execute.")
+                self._agent_block(body, self._meta(time.monotonic() - t0))
+                self.session.history.append({"role": "assistant", "content": body})
+                return
+            if agent_turn:
+                # ChatSession.handle also appends history; pop our manual user entry to avoid dupes
+                self.session.history.pop()
+                reply = await self.session.handle(text)
+                self._agent_block(reply, self._meta(time.monotonic() - t0))
+                return
+            # general chat: stream
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.session.history[-10:]
+            chunks: list[str] = []
+            live_idx = len(self.messages)
+            self._append("   ")
+            try:
+                async for chunk in self.ctx.router.chat_stream(messages):
+                    if "MOCK_OK" in chunk:
+                        continue
+                    chunks.append(chunk)
+                    self.messages[live_idx] = "   " + "".join(chunks).replace("\n", "\n   ")
+                    if not self._in_app:
+                        sys.stdout.write(chunk); sys.stdout.flush()
+            except Exception:
+                pass
+            out = "".join(chunks).strip()
+            if not out:
+                out = ("Connected model gave no reply (mock/offline mode). Tell me a target to assess, "
+                       "or /connect a real AI server.")
+                self.messages[live_idx] = "   " + out
+            self._agent_block("", self._meta(time.monotonic() - t0))
+            self.session.history.append({"role": "assistant", "content": out})
+        finally:
+            self._busy = False
+
+    # -- prompt_toolkit app -----------------------------------------------------
+    def _palette_matches(self, query: str):
+        q = (query or "").lstrip("/").lower()
+        items = [(c, d, c) for c, d in COMMANDS if q in c.lower() or q in d.lower()]
+        return items or [(c, d, c) for c, d in COMMANDS]
+
+    def _open_palette(self, kind: str = "commands") -> None:
+        self._palette_kind = kind
+        if kind == "models":
+            health = getattr(self.ctx.router, "_health", {}) or {}
+            items = []
+            for p in self.ctx.router.providers:
+                c = health.get(p.name)
+                mark = "✓ " if getattr(self.ctx.router, "preferred", "") == p.name else "  "
+                desc = f"{c.model} · {c.context_window} ctx · {c.latency_ms}ms" if c and c.reachable else "unavailable"
+                items.append((f"{mark}{p.name}", desc, f"/models {p.name}"))
+            self.palette_items = items
+        elif kind == "agents":
+            self.palette_items = [("Build", "Full agentic swarm (active assessments)", "agent:Build"),
+                                  ("Plan", "Research + plan only, no active scanning", "agent:Plan")]
+        else:
+            self.palette_items = [(c, d, c) for c, d in COMMANDS]
+        self.palette_selected = 0
 
     async def run_async(self) -> None:
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings as KeyBinding
+        from prompt_toolkit.layout import (HSplit, Layout, VSplit, Window,
+                                           FloatContainer, Float)
+        from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+        from prompt_toolkit.layout.dimension import Dimension
+        from prompt_toolkit.layout.margins import PromptMargin
+        from prompt_toolkit.styles import Style
+
+        history_file = self.ctx.settings.data_dir / "tui_history"
+        self.ctx.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        buf = Buffer(history=FileHistory(str(history_file)), multiline=False)
+        state = {"leader": False, "task": None}
+        app_ref: dict = {}
+
         health = await probe_servers(self.ctx)
-        self.header(health)
-        self.show_servers(health)
-        self._say("agent>", "Tell me what to assess — e.g. 'hey find bugs and vulnerabilities in 127.0.0.1' "
-                            "— or /connect your Colab/local/cloud AI server. /help lists commands.")
-        while True:
+
+        def size():
             try:
-                line = input("\nyou> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                self._say("", "bye."); return
-            if not line:
-                continue
-            if line.lower() in ("/exit", "exit", "quit"):
-                self._say("", "bye."); return
-            await self.turn(line)
+                s = app_ref["app"].output.get_size()
+                return s.columns, s.lines
+            except Exception:
+                return 120, 38
+
+        def home_lines():
+            # Logo only — the real editable input box is rendered below in the
+            # layout (centered on home), so there is exactly one box.
+            cols, rows = size()
+            lines = [""] * max(0, rows // 2 - 9)
+            for ln in logo_lines():
+                lines.append(" " * max(0, (cols - len(ln)) // 2) + ln)
+            lines.append("")
+            return lines
+
+        def session_lines():
+            cols, _rows = size()
+            header = self.title[: cols - 4]
+            lines = [f"  {header}" + " " * max(0, cols - len(header) - 4) + "+"]
+            if self.sidebar:
+                lines += [f"  {ln}" for ln in self._sidebar_text().splitlines()] + [""]
+            msgs = self.messages
+            view_h = max(5, size()[1] - 9)
+            if self.scroll <= 0:
+                body = msgs[-view_h:]
+            else:
+                end = max(0, len(msgs) - self.scroll)
+                body = msgs[max(0, end - view_h):end]
+            return lines + body
+
+        def footer_line():
+            cols, _ = size()
+            left = cwd_label()
+            usage = (f"{sum(self.ctx.router.usage.values())} tok · " if self.ctx.router.usage else "") + "ctrl+p commands"
+            gap = max(1, cols - len(left) - len(usage) - 2)
+            return f"  {left}" + " " * gap + usage
+
+        def input_rows(home: bool = False):
+            # OpenCode input box: blank ┃ row, editable row, in-box status row, ╹▀▀ bottom.
+            buf_window = Window(BufferControl(buf), height=1, wrap_lines=True,
+                                width=Dimension(max=72) if home else None,
+                                left_margins=[PromptMargin(get_prompt=lambda: [("", "┃  ")])])
+            buf_row = FloatContainer(buf_window, floats=[
+                Float(Window(FormattedTextControl(
+                    lambda: "" if (buf.text or self.messages) else
+                    '┃  Ask anything… "Find bugs and vulnerabilities in my lab site"'),
+                    height=1, wrap_lines=True),
+                    top=0, left=0, height=1, transparent=True, allow_cover_cursor=True)])
+            return HSplit([
+                Window(FormattedTextControl("┃"), height=1),
+                buf_row,
+                Window(FormattedTextControl(lambda: "┃  " + self.box_status()), height=1),
+                Window(FormattedTextControl(lambda: "╹" + "▀" * max(0, (
+                    min(72, max(24, size()[0] - 8)) if not self.messages else size()[0]) - 1)), height=1),
+            ])
+
+        def palette_control():
+            if self._palette_kind == "commands":
+                items = self._palette_matches(buf.text)
+            else:
+                items = self.palette_items or []
+            out = []
+            for i, (label, desc, _v) in enumerate(items[:12]):
+                style = "reverse" if i == self.palette_selected else ""
+                out.append((style, f" {label:<22} {desc}"))
+                out.append(("", "\n"))
+            return out[:-1] if out else [("", "")]
+
+        from prompt_toolkit.layout.containers import ConditionalContainer
+        from prompt_toolkit.filters import Condition
+
+        is_home = Condition(lambda: not self.messages)
+
+        def footer_text():
+            if not self.messages:
+                cols, _ = size()
+                hint = f"{cwd_label()}  shift+tab agents  ctrl+p commands"
+                return " " * max(0, (cols - len(hint)) // 2) + hint
+            return footer_line()
+
+        def palette_window():
+            return VSplit([
+                Window(width=Dimension(weight=1)),
+                Window(FormattedTextControl(palette_control),
+                       width=Dimension(max=64), wrap_lines=True),
+                Window(width=Dimension(weight=1))])
+
+        def home_container():
+            # Capture layout: spacer, logo, centered box, hints, spacer (group centered).
+            return HSplit([
+                Window(height=Dimension(weight=1)),
+                Window(FormattedTextControl(lambda: "\n".join(
+                    " " * max(0, (size()[0] - len(ln)) // 2) + ln for ln in logo_lines())),
+                    height=4, wrap_lines=True),
+                VSplit([Window(width=Dimension(weight=1)), input_rows(home=True),
+                        Window(width=Dimension(weight=1))]),
+                Window(FormattedTextControl(footer_text), height=1),
+                Window(height=Dimension(weight=1)),
+            ])
+
+        base = FloatContainer(HSplit([
+            ConditionalContainer(home_container(), is_home),
+            ConditionalContainer(Window(FormattedTextControl(
+                lambda: "\n".join(session_lines())), wrap_lines=True),
+                Condition(lambda: bool(self.messages))),
+            # session: full-width box at the bottom
+            ConditionalContainer(input_rows(), Condition(lambda: bool(self.messages))),
+            ConditionalContainer(Window(FormattedTextControl(footer_line), height=1),
+                                 Condition(lambda: bool(self.messages))),
+            ConditionalContainer(Window(FormattedTextControl(
+                lambda: " " * max(0, size()[0] - len(VERSION)) + VERSION), height=1), is_home),
+        ]), floats=[
+            Float(content=ConditionalContainer(palette_window(),
+                                               Condition(lambda: self.palette_items is not None)),
+                  top=6, left=0, right=0, height=14),
+        ])
+        layout = Layout(base)
+
+        async def submit(text: str) -> None:
+            self._in_app = True
+            try:
+                await self.turn(text)
+            finally:
+                self._in_app = False
+
+        kb = KeyBinding()
+
+        def invalidate():
+            a = app_ref.get("app")
+            if a:
+                a.invalidate()
+
+        @kb.add("c-p")
+        def _(event):
+            if self.palette_items is None:
+                self._open_palette("commands")
+            else:
+                self.palette_items = None
+            invalidate()
+
+        @kb.add("s-tab")  # shift+tab: cycle agent (OpenCode agent.cycle)
+        def _(event):
+            self.agent = "Plan" if self.agent == "Build" else "Build"
+            invalidate()
+
+        @kb.add("c-t")
+        def _(event):
+            opts = self.efforts()
+            cur = self.effort or opts[-1]
+            self.effort = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
+            invalidate()
+
+        @kb.add("f2")
+        def _(event):
+            names = [p.name for p in self.ctx.router.providers]
+            cur = getattr(self.ctx.router, "preferred", "")
+            nxt = names[(names.index(cur) + 1) % len(names)] if cur in names and names else (names[0] if names else "")
+            self.ctx.router.preferred = nxt
+            invalidate()
+
+        @kb.add("c-l")
+        def _(event):
+            self.messages = []
+            self.scroll = 0
+            invalidate()
+
+        @kb.add("c-c")
+        def _(event):
+            if buf.text:
+                buf.reset()
+            elif state["task"] and not state["task"].done():
+                state["task"].cancel()
+            else:
+                event.app.exit()
+
+        @kb.add("c-d")
+        def _(event):
+            if not buf.text:
+                event.app.exit()
+
+        @kb.add("escape")
+        def _(event):
+            if self.palette_items is not None:
+                self.palette_items = None
+            elif state["task"] and not state["task"].done():
+                state["task"].cancel()
+                self._append("⎿ interrupted")
+            invalidate()
+
+        @kb.add("pageup")
+        def _(event):
+            self.scroll += 10; invalidate()
+
+        @kb.add("pagedown")
+        def _(event):
+            self.scroll = max(0, self.scroll - 10); invalidate()
+
+        @kb.add("c-x")
+        def _(event):
+            state["leader"] = True
+
+        @kb.add("up")
+        def _(event):
+            if self.palette_items is not None:
+                self.palette_selected = max(0, self.palette_selected - 1); invalidate()
+            else:
+                buf.history_backward()
+
+        @kb.add("down")
+        def _(event):
+            if self.palette_items is not None and self.palette_items:
+                self.palette_selected = min(len(self.palette_items) - 1, self.palette_selected + 1); invalidate()
+            else:
+                buf.history_forward()
+
+        def leader_key(ch: str):
+            def handler(event):
+                if not state["leader"]:
+                    event.current_buffer.insert_text(ch)  # normal typing passes through
+                    return
+                state["leader"] = False
+                if ch == "m":
+                    self._open_palette("models")
+                elif ch == "a":
+                    self._open_palette("agents")
+                elif ch == "s":
+                    self._open_palette("models")
+                elif ch == "n":
+                    self.messages = []
+                elif ch == "b":
+                    self.sidebar = not self.sidebar
+                elif ch == "q":
+                    event.app.exit()
+                invalidate()
+            return handler
+
+        for ch in "masnbq":
+            kb.add(ch)(leader_key(ch))
+
+        @kb.add("enter")
+        def _(event):
+            text = buf.text.strip()
+            if self.palette_items is not None:
+                items = self._palette_matches(text) if self._palette_kind == "commands" else (self.palette_items or [])
+                if items and 0 <= self.palette_selected < len(items):
+                    value = items[self.palette_selected][2]
+                    self.palette_items = None
+                    buf.reset()
+                    if value.startswith("agent:"):
+                        self.agent = value.split(":", 1)[1]
+                        invalidate(); return
+                    text = value
+                else:
+                    self.palette_items = None; invalidate(); return
+            if not text:
+                return
+            buf.reset()
+            state["task"] = asyncio.ensure_future(self._submit_and_invalidate(text, invalidate))
+
+        app = Application(layout=layout, key_bindings=kb,
+                          style=Style.from_dict({"": "bg:#101010 fg:#e6e6e6"}),
+                          full_screen=True, mouse_support=True)
+        app_ref["app"] = app
+        self._in_app = True
+        try:
+            await app.run_async()
+        finally:
+            self._in_app = False
+
+    def _sidebar_text(self) -> str:
+        lines = ["Servers", ""]
+        health = getattr(self.ctx.router, "_health", {}) or {}
+        for p in self.ctx.router.providers:
+            c = health.get(p.name)
+            lines.append(f"{'●' if c and c.reachable else '○'} {p.name}")
+        lines += ["", f"Scope: {self.ctx.scope_manager.scope.to_dict()}", "",
+                  f"Permission: {self.permission}", f"Effort: {self.effort or 'auto'}"]
+        if self.session.last_assessment_id:
+            lines += ["", f"Assessment: {self.session.last_assessment_id}"]
+        return "\n".join(lines)
+
+    async def _submit_and_invalidate(self, text: str, invalidate) -> None:
+        async def ticker():
+            while True:
+                self._spinner += 1
+                invalidate()
+                await asyncio.sleep(0.15)
+        tick = asyncio.ensure_future(ticker())
+        try:
+            await self.turn(text)
+        except asyncio.CancelledError:
+            self._append("⎿ interrupted")
+        finally:
+            tick.cancel()
+            invalidate()
+
+
+def items_are_commands(tui: "TUI") -> bool:
+    items = tui.palette_items or []
+    return bool(items) and items[0][2].startswith("/")
 
 
 def run_tui(ctx) -> None:
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
         from .chat import run_repl
         run_repl(ctx); return
-    asyncio.run(TUI(ctx).run_async())
+    try:
+        import prompt_toolkit  # noqa: F401
+        asyncio.run(TUI(ctx).run_async())
+    except Exception as e:
+        print(f"(TUI unavailable: {e}; falling back to chat REPL — try: python3 main.py tui in a real terminal)")
+        from .chat import run_repl
+        run_repl(ctx)
