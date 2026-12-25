@@ -148,8 +148,9 @@ format/endpoint/proxy route is unchanged.
    you should see `✓ Connected in … ms · model … · reply: “…”`.
 6. Click **Save** (the first profile auto-activates) or **Save & activate**. The active profile heads the failover
    pool and is **pinned as the preferred model**, so the top-bar **Model** selector immediately shows and uses it.
-   Every profile card has **★ Use this model** (left of **⚡ Test**) — click it at any time to switch to that model
-   and pin it as preferred (you can also pick it in the top-bar selector). Set **Pool priority** on backups and add as
+   Every non-active profile card has **★ Use this model** (left of **⚡ Test**) — click it to switch to that model
+   and pin it as preferred; once activated the button disappears from that card (you can also pick it in the
+   top-bar selector). Set **Pool priority** on backups and add as
    many providers as you like. Renaming or deleting the pinned profile keeps the pin in sync.
 
 | Provider | Format | Base URL | Example model |
