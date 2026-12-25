@@ -5,3 +5,8 @@ Research sidecar: WebClient(websearch/webfetch) -> env providers(exa/parallel/dd
 Install sidecar: plan(existing>equivalent>distro package>manual) -> sha256 verify -> approval gate -> runner (interactive tty/OS prompt) -> re-probe+register.
 Concurrency: Kahn DAG O(V+E), indegree counters, semaphore-bounded workers, fault isolation (dependents BLOCKED, unrelated continue), retries, STOP-file emergency stop. Optional LangGraph mirror in langgraph_adapter.py; stdlib scheduler authoritative so zero required deps.
 Modules: agentic_kali/{config,envdetect,cache,dag,scheduler,store,security,models_gateway,tools_registry,execution,installer,research,agents,orchestrator,reporting,dashboard,perf,cli}.py; main.py; tests/.
+
+## Addendum: TUI + model registry (independent, Crush/OpenCode-style)
+- `tui.py` (Rich): header + parallel server table + conversation, live swarm progress lines, streamed model replies (SSE), slash commands /connect /servers /models /disconnect /scope /tools /report /new.
+- `model_registry.py`: data/model_servers.json (0600) + optional colab.env blocks (COLAB_AGENT_URL/MODEL/API_KEY, empty ignored). build_router() loads registry first, then env providers; router.preferred pins user choice with health-gated failover (dead Colab tunnel 530/DNS => skipped, next healthy server answers — same contract as Colab-OpenCode mock servers).
+- Independence: shipped code contains zero references/imports to reference folders; ARTEX/Crush/OpenCode remain study material only. Execution is native host subprocesses (Supervisor), no Docker anywhere.

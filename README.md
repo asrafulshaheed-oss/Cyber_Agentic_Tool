@@ -20,22 +20,37 @@ python3 main.py assess --objective "inventory my lab host" --target 127.0.0.1
 python3 -m pytest tests -q
 ```
 
-## Chat with it (recommended)
+## Chat with it — TUI like Crush/OpenCode (recommended)
+
+This project is **independent**: reference projects in `../Imp_Folder/` were
+study material only — no code, imports or runtime dependency on them (ARTEX,
+Crush-Colab, Colab-OpenCode, notebook). It runs natively on Kali, no Docker.
 
 ```bash
-python3 main.py chat
+python3 main.py tui        # or: python3 main.py chat   (same TUI on a terminal)
+you> /connect https://your-colab-tunnel.trycloudflare.com colab
+agent> Connected colab → model=… context=… vision=yes effort=… latency=…
 you> hey find bugs and vulnerabilities in 127.0.0.1
 agent> Scanning 127.0.0.1 within authorized scope… (agents run in parallel)
 agent> Done. Assessment A-… finished … no findings …
 you> what did you find?
-agent> Assessment A-…: 6/6 tasks completed …
 ```
+
+- `/connect <url> [name] [--api-key K]` — connect **any** AI server
+  (Colab tunnel, Ollama, LM Studio, llama.cpp, OpenRouter…). It probes
+  `/v1/models` + `/props` in parallel (model/context/vision/effort/latency),
+  saves it in `data/model_servers.json` (mode 0600), and survives restarts.
+  Also reads a Colab-OpenCode-style `data/colab.env` if present.
+  CLI equivalents: `python3 main.py connect <url> [name]`, `… servers`.
+- `/servers` probe all · `/models <name>` pin preferred (failover still applies)
+  · `/scope` `/tools` `/report` `/new` `/help` `/exit`
+- General chat streams token-by-token from the connected model; scan
+  requests run the native agent swarm with live progress lines.
 
 One-shot: `python3 main.py chat "find vulnerabilities in https://your-lab-site"`
 (pre-authorize with `--allow-target <target>`). New targets outside scope
 are never scanned silently — chat asks you to confirm authorization first
 (reply `yes scan <target>`), then adds it to that session's scope.
-Follow-ups: `/help`, `/scope`, `/tools`, `/report`, `/exit`.
 
 The built-in **mock provider** makes doctor/models/assess fully functional
 offline. For real models, copy `.env.example` → `.env` and set e.g.

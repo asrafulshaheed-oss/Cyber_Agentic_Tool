@@ -49,6 +49,11 @@ class Provider:
                    max_tokens: int = 1024) -> ChatResult:
         raise NotImplementedError
 
+    async def chat_stream(self, messages, **kw):
+        """Yield text chunks. Default: whole reply once (non-streaming providers)."""
+        r = await self.chat(messages, **kw)
+        yield r.text
+
 
 class MockProvider(Provider):
     """Deterministic offline provider. No network, no keys."""
@@ -146,6 +151,56 @@ class OpenAICompatProvider(Provider):
                           usage=resp.get("usage") or {},
                           latency_ms=round((time.monotonic() - t0) * 1000, 1))
 
+    async def chat_stream(self, messages, *, temperature=0.2, max_tokens=1024):
+        """SSE streaming (OpenAI-compatible). Falls back to plain chat on any error."""
+        model = self.model
+        if not model:
+            caps = await self.health()
+            model = caps.model
+            if not model:
+                raise RuntimeError(f"provider {self.name}: no model discovered")
+        body = {"model": model, "messages": messages, "temperature": temperature,
+                "max_tokens": max_tokens, "stream": True}
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def _produce():
+            try:
+                data = json.dumps(body).encode()
+                req = Request(f"{self.base_url}/chat/completions", data=data, method="POST",
+                              headers={"Content-Type": "application/json", **self._headers()})
+                with urlopen(req, timeout=self.timeout) as r:  # noqa: S310
+                    for raw in r:
+                        line = raw.decode(errors="replace").strip()
+                        if line.startswith("data:"):
+                            payload = line[5:].strip()
+                            if payload == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(payload)
+                                delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                                if delta:
+                                    queue.put_nowait(delta)
+                            except Exception:
+                                continue
+            except Exception as e:
+                queue.put_nowait(RuntimeError(str(e)))
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.ensure_future(asyncio.to_thread(_produce))
+        got_any = False
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            if isinstance(item, RuntimeError):
+                if not got_any:
+                    raise item
+                break
+            got_any = True
+            yield item
+        await task
+
 
 @dataclass
 class RouteRequest:
@@ -164,6 +219,7 @@ class ModelRouter:
         self.providers = providers
         self._health: dict[str, ModelCapabilities] = {}
         self.usage: dict[str, int] = {}
+        self.preferred: str = ""  # pinned via TUI/CLI /models — like OpenCode model picker
 
     async def refresh_health(self) -> dict[str, ModelCapabilities]:
         caps = await asyncio.gather(*(p.health() for p in self.providers), return_exceptions=True)
@@ -178,6 +234,8 @@ class ModelRouter:
         if req.needs_vision and not caps.vision:
             return (10**9, 0.0)
         penalty = 0
+        if self.preferred and p.name == self.preferred:
+            penalty -= 100  # user-pinned server goes first (still health-gated above)
         if req.privacy_local_only and p.name not in self.LOCAL_NAMES:
             penalty += 1000
         if req.complexity == "complex" and p.name in self.LOCAL_NAMES:
@@ -205,9 +263,38 @@ class ModelRouter:
                 continue
         raise RuntimeError(f"all providers failed; last error: {last_err}")
 
+    async def chat_stream(self, messages, req: RouteRequest | None = None, **kw):
+        """Stream from the best healthy provider; fall back before first token."""
+        req = req or RouteRequest()
+        if not self._health:
+            await self.refresh_health()
+        last_err: Exception | None = None
+        for p in self.ordered(req):
+            got = False
+            try:
+                async for chunk in p.chat_stream(messages, **kw):
+                    got = True
+                    yield chunk
+                if got:
+                    return
+            except Exception as e:
+                last_err = e
+                if got:
+                    return
+                continue
+        raise RuntimeError(f"all providers failed (stream); last error: {last_err}")
+
 
 def build_router(settings) -> ModelRouter:
     providers: list[Provider] = []
+    # Registered servers first (Crush/OpenCode `/connect` registry: Colab
+    # tunnels, local servers, cloud endpoints added at runtime).
+    try:
+        from .model_registry import ModelRegistry
+        for srv in ModelRegistry(settings.data_dir).load():
+            providers.append(srv.to_provider(timeout=settings.model_timeout))
+    except Exception:
+        pass
     for spec in settings.provider_envs():
         if spec["kind"] == "mock":
             providers.append(MockProvider())

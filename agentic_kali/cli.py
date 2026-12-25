@@ -248,7 +248,56 @@ def cmd_chat(args) -> int:
         session = ChatSession(ctx)
         print(asyncio.run(session.handle(args.once)))
         return 0
-    run_repl(ctx)
+    if sys.stdin.isatty():
+        from .tui import run_tui
+        run_tui(ctx)
+    else:
+        run_repl(ctx)
+    return 0
+
+
+def cmd_tui(args) -> int:
+    from .tui import run_tui
+    settings = Settings()
+    scope = Scope(allowed_ips=args.allow_ip or [], allowed_domains=args.allow_domain or [],
+                  allow_localhost=not args.no_localhost)
+    ctx = build_runtime(settings, scope)
+    run_tui(ctx)
+    return 0
+
+
+def _registry_runtime():
+    settings = Settings()
+    ctx = build_runtime(settings, Scope())
+    return ctx
+
+
+def cmd_connect(args) -> int:
+    from .model_registry import ModelRegistry, ModelServer
+    from .tui import _normalize_url
+    ctx = _registry_runtime()
+    reg = ModelRegistry(ctx.settings.data_dir)
+    url = _normalize_url(args.url)
+    name = args.name or f"server-{len(reg.load())+1}"
+    reg.add(ModelServer(name=name, base_url=url, api_key=args.api_key or ""))
+    from .models_gateway import build_router
+    ctx.router = build_router(ctx.settings)
+    health = asyncio.run(ctx.router.refresh_health())
+    c = health.get(name)
+    if c and c.reachable and c.model:
+        reg.add(ModelServer(name=name, base_url=url, model=c.model, api_key=args.api_key or ""))
+    _print({"server": name, "url": url, "reachable": bool(c and c.reachable),
+            "model": c.model if c else "", "context": c.context_window if c else 0,
+            "vision": c.vision if c else False, "efforts": c.efforts if c else [],
+            "latency_ms": c.latency_ms if c else 0, "error": c.error if c else ""})
+    return 0
+
+
+def cmd_servers(args) -> int:
+    from .tui import probe_servers, servers_table_data
+    ctx = _registry_runtime()
+    health = asyncio.run(probe_servers(ctx))
+    _print(servers_table_data(health))
     return 0
 
 
@@ -321,6 +370,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="pre-authorize a target for this run (one-shot mode)")
     ch.add_argument("--no-localhost", action="store_true")
     ch.set_defaults(fn=cmd_chat)
+
+    tu = sub.add_parser("tui", help="Crush/OpenCode-style chat TUI (connect any AI server, then just talk)")
+    tu.add_argument("--allow-ip", action="append", default=[])
+    tu.add_argument("--allow-domain", action="append", default=[])
+    tu.add_argument("--no-localhost", action="store_true")
+    tu.set_defaults(fn=cmd_tui)
+
+    co = sub.add_parser("connect", help="connect an AI server (Colab tunnel/local/cloud), probe + save it")
+    co.add_argument("url")
+    co.add_argument("name", nargs="?", default="")
+    co.add_argument("--api-key", default="")
+    co.set_defaults(fn=cmd_connect)
+
+    se = sub.add_parser("servers", help="probe all registered+env model servers in parallel")
+    se.set_defaults(fn=cmd_servers)
 
     db = sub.add_parser("dashboard")
     db.add_argument("--host", default="127.0.0.1"); db.add_argument("--port", type=int, default=8765)

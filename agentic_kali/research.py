@@ -247,10 +247,9 @@ def build_web_client(settings=None) -> WebClient:
 class OpencodeSidecarWeb(WebClient):
     """Seam for an OpenCode binary exposing search/fetch commands.
 
-    The Colab-OpenCode bundle in Imp_Folder ships no binary/source in this
-    copy, so this adapter is intentionally explicit about its contract:
-    it invokes `<bin> run` only if configured; otherwise raises a clear
-    blocker instead of silently substituting another implementation.
+    No standalone search/fetch command is assumed from any external binary:
+    this adapter is explicit about its contract and raises a clear blocker
+    instead of silently substituting another implementation.
     """
     def __init__(self, binary: str):
         self.binary = binary
