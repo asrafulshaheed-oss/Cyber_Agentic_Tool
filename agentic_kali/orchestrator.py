@@ -132,6 +132,12 @@ class Orchestrator:
                 [{"role": "system", "content": sys_msg}, {"role": "user", "content": user}],
                 req=RouteRequest(complexity="complex", purpose="summary"), temperature=0.1,
                 max_tokens=1400)
+            rsn = str(getattr(r, "reasoning", "") or "").strip()
+            if rsn:
+                try:
+                    self.on_event("llm_reasoning", f"[summary] {rsn[:3000]}")
+                except Exception:
+                    pass
             if r.provider != "mock":
                 obj = extract_json(r.text)
                 if isinstance(obj, dict):
@@ -160,8 +166,18 @@ class Orchestrator:
         for t in graph.tasks.values():
             t.payload.setdefault("assessment_id", aid)
             self.ctx.store.put_task(aid, t.to_dict())
+        def _sched_event(ev, d):
+            detail = str(d or "")
+            if str(ev).startswith("task_"):
+                tid = detail.split(":", 1)[0].strip()
+                t = graph.tasks.get(tid)
+                if t is not None:
+                    extra = detail.split(":", 1)[1].strip() if ":" in detail else ""
+                    detail = f"{t.agent_type}: {t.objective}" + (f" — {extra}" if extra else "")
+            self.on_event(ev, detail)
+
         sched = Scheduler(graph, self._handler, max_parallel=self.max_parallel,
-                          on_event=self.on_event)
+                          on_event=_sched_event)
         await sched.run()
         # Re-persist FINAL statuses (handlers saved a mid-run snapshot).
         for t in graph.tasks.values():

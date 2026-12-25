@@ -1143,3 +1143,70 @@ def test_gui_profile_cards_show_use_this_model_until_selected(gui_server):
     test_pos = js.index('data-profile-test="${esc(p.id)}"')
     assert act_pos < test_pos
 
+
+
+def test_gui_job_activity_exposes_reasoning_and_tool_calls(gui_server_env):
+    """The GUI job must expose structured activity: model reasoning and tool
+    call/result steps, so the collapsible + / - UI can show what the model did."""
+    base, tmp_path, stub = gui_server_env
+
+    stub.routes[("GET", "/v1/models")] = lambda rec: _ok(
+        {"data": [{"id": "stub-model-a", "context_length": 128000}]})
+
+    def chat(rec):
+        body = rec["body"]
+        msgs = body.get("messages") or []
+        has_tool = any(m.get("role") == "tool" for m in msgs)
+        if body.get("tools") and not has_tool:
+            return _ok({"choices": [{"message": {
+                "role": "assistant", "content": "",
+                "reasoning_content": "Let me inspect the stored findings first.",
+                "tool_calls": [{"id": "call_1", "type": "function",
+                                "function": {"name": "get_findings",
+                                             "arguments": "{\"include_evidence\": true}"}}],
+            }}], "usage": {"total_tokens": 20}})
+        return _ok({"choices": [{"message": {"role": "assistant",
+                                            "content": "Final answer from stub."}}],
+                     "usage": {"total_tokens": 10}})
+
+    stub.routes[("POST", "/v1/chat/completions")] = chat
+
+    code, res = _req(base, "POST", "/api/chat", {"text": "hello there"})
+    assert code == 200 and res.get("job_id")
+    job = {}
+    for _ in range(120):
+        code, job = _req(base, "GET", f"/api/jobs/{res['job_id']}")
+        if job.get("status") != "running":
+            break
+        time.sleep(0.1)
+    assert job.get("status") == "done", job
+    act = job.get("activity") or []
+    reasoning = [a for a in act if a.get("kind") == "reasoning"]
+    assert reasoning and "inspect the stored findings" in reasoning[0]["detail"]
+    tool = [a for a in act if a.get("kind") == "tool"]
+    assert tool and "get_findings" in tool[0]["title"]
+    assert "include_evidence" in tool[0]["detail"]
+    result = [a for a in act if a.get("kind") == "result"]
+    assert result and "get_findings" in result[0]["title"]
+    # Legacy string events still exist for CLI/back-compat consumers.
+    assert any("Tool call: get_findings" in str(e) for e in (job.get("events") or []))
+
+
+def test_gui_activity_ui_has_collapsible_plus_minus_toggles(gui_server):
+    """The chat activity list renders each reasoning/tool step collapsed with a
+    + toggle that expands to - and collapses again."""
+    base, tmp_path, stub = gui_server
+    code, html = _req(base, "GET", "/static/app.js")
+    assert code == 200
+    js = html if isinstance(html, str) else html.decode()
+    assert "normalizeActivity" in js
+    assert "renderActivityList" in js
+    assert "bindActivityToggles" in js
+    assert "data-act-toggle" in js
+    assert "act-toggle" in js
+    assert "act-body" in js
+    assert "willOpen ? '−' : '+'" in js
+    code, css = _req(base, "GET", "/static/app.css")
+    assert code == 200
+    css = css if isinstance(css, str) else css.decode()
+    assert ".act-toggle" in css and ".act-body" in css

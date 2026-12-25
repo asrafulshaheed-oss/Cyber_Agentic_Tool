@@ -100,6 +100,14 @@ The chat is a real conversation between you and the AI agent, like Crush-Colab/O
   horizontal rules, links/images and fenced code blocks (with a language tag and **Copy** button) instead of raw
   `|`, `---` or ```` ``` ```` noise. All model/page text is HTML-escaped before rendering and links are restricted
   to safe schemes (`http(s)`, `mailto`, `#`, relative), so reply content cannot inject HTML or `javascript:` links.
+- **Transparent agent activity (collapsible + / −)** — while the agent works and after it finishes, every step is
+  listed compactly: **🧠 Reasoning** (the model's `reasoning_content`/thinking blocks), **🔧 Tool call** (tool name +
+  arguments), **📤 Tool result** (what the tool returned), plus **⚙ actions/events** such as *Compacting
+  conversation*, tool discovery/install plans, scan stages, sub-agent swarm events and errors. Everything starts
+  **collapsed** with a **+** button; click **+** beside a row to expand its details (button turns **−**) and click
+  **−** to collapse it again. Expansion state is kept while the turn streams. The same transparency is wired through
+  the scan pipeline: planner/analyst/summary reasoning, per-task start/finish events, and tool discovery/install
+  plans (official package or portable download plan) are emitted as structured activity (job API: `activity`).
 
 ### Slash commands (type `/` in the chat box — an autocomplete palette appears)
 

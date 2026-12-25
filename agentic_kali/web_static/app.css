@@ -237,6 +237,24 @@ html[data-theme="dark"] .pill-select select option { background: var(--card); }
 .events-list { font-family: var(--mono); font-size: 10.8px; color: var(--text2); max-height: 148px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .events-list .ev { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .events-list .ev::before { content: "· "; color: var(--accent); }
+/* collapsible agent activity: reasoning / tool calls / events */
+.act-list { font-family: inherit; font-size: 12px; max-height: 380px; gap: 5px; padding-right: 2px; }
+.act-group { border: 1px solid var(--border); border-radius: 8px; background: var(--card); padding: 5px 7px; }
+.act-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.act-toggle { flex: 0 0 auto; width: 20px; height: 20px; padding: 0; border-radius: 6px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); font-size: 13px; font-weight: 700; line-height: 1; cursor: pointer; display: inline-grid; place-items: center; }
+.act-toggle:hover { border-color: var(--accent2); color: var(--accent2); }
+.act-bullet { flex: 0 0 auto; width: 20px; text-align: center; color: var(--muted); }
+.act-icon { flex: 0 0 auto; font-size: 12px; }
+.act-title { font-weight: 600; color: var(--text2); white-space: nowrap; flex: 0 0 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.act-preview { color: var(--muted); font-family: var(--mono); font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+.act-body[hidden] { display: none; }
+.act-body { margin: 6px 0 1px 26px; padding: 8px 9px; background: #141416; color: #e4e4e7; border-radius: 7px; font-family: var(--mono); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
+html[data-theme="light"] .act-body { background: #f4f4f6; color: #1f1f23; border: 1px solid var(--border); }
+.act-reasoning .act-title { color: var(--accent2); }
+.act-tool .act-title { color: var(--accent); }
+.act-result .act-title { color: var(--ok); }
+.act-error .act-title { color: var(--danger); }
+.act-message .act-title { color: var(--text2); }
 .msg-card p { margin: 0 0 8px; }
 .msg-card p:last-child { margin-bottom: 0; }
 .msg-card h1, .msg-card h2, .msg-card h3, .msg-card h4 { margin: 10px 0 6px; font-size: 14px; }

@@ -77,6 +77,20 @@ async def agent_tool_discovery(task, ctx: Context) -> dict:
     plans = [plan_install(m, ctx.env_info).to_dict() for m in missing]
     ctx.store.audit("tool_discovery", "discover",
                     f"{sum(m.installed for m in manifests)} installed, {len(missing)} missing")
+    on_event = getattr(ctx, "on_event", None)
+    if on_event:
+        try:
+            on_event("tool_discovery",
+                     f"{sum(m.installed for m in manifests)} installed, {len(missing)} missing")
+            for plan in plans:
+                if plan.get("action") in ("distro-package", "portable", "manual"):
+                    cmd = ""
+                    if plan.get("commands"):
+                        cmd = " ".join(str(x) for x in plan["commands"][0])
+                    detail = f"{plan.get('tool')}: {plan.get('action')} — {cmd or plan.get('url') or plan.get('reason', '')}"
+                    on_event("install_plan", detail)
+        except Exception:
+            pass
     return {"installed": [m.to_dict() for m in manifests if m.installed],
             "missing": [{"name": m.name, "package": m.distro_package,
                          "capabilities": m.capabilities} for m in missing],

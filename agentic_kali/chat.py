@@ -194,10 +194,30 @@ Assessment & sessions:
 Safety: only targets in scope are scanned; a new public target needs your confirmation first."""
 
 
+_ACTIVITY_TITLES = {
+    "task_started": "Task started", "task_completed": "Task completed",
+    "task_failed": "Task failed", "task_retrying": "Task retrying",
+    "task_cancelled": "Task cancelled", "emergency_stop": "Emergency stop",
+    "web_start": "Web scan started", "web_error": "Web scan error",
+    "passive_done": "Passive checks done", "llm_plan": "Model planned probes",
+    "llm_analysis": "Model analysed findings", "swarm_done": "Sub-agent swarm finished",
+    "server_start": "Server scan started", "server_ports": "Server ports discovered",
+    "server_done": "Server scan finished", "host_start": "Host audit started",
+    "host_done": "Host audit finished", "code_start": "Code audit started",
+    "code_done": "Code audit finished", "llm_reasoning": "Model reasoning",
+    "tool_discovery": "Tool discovery", "install_plan": "Install plan",
+}
+
+
+def _activity_title(ev: str) -> str:
+    return _ACTIVITY_TITLES.get(str(ev or ""), str(ev or "Event"))
+
+
 class ChatSession:
     def __init__(self, ctx, orchestrator_factory=None, emit=print, session_id: str | None = None):
         self.ctx = ctx
         self.emit = emit
+        self.activity_sink = None  # optional callable(record) for structured GUI activity
         self._factory = orchestrator_factory
         self.store = getattr(ctx, "store", None)
         self.history: list[dict] = []
@@ -211,6 +231,23 @@ class ChatSession:
         self.confirmed_targets: list[str] = []
         if session_id:
             self.load_session(session_id)
+
+    # -- structured activity (GUI transparency: reasoning / tools / events) --
+    def activity(self, kind: str, title: str, detail: str = "") -> None:
+        """Record a structured activity step (reasoning, tool call, event...).
+
+        Sent to the optional ``activity_sink`` (GUI job) and also emitted as a
+        plain line so CLI/TUI and legacy consumers keep working."""
+        rec = {"kind": str(kind or "event"), "title": str(title or ""),
+               "detail": str(detail or "")[:8000], "ts": time.time()}
+        sink = getattr(self, "activity_sink", None)
+        if sink is not None:
+            try:
+                sink(rec)
+            except Exception:
+                pass
+        line = rec["title"] + (f" {rec['detail']}" if rec["detail"] else "")
+        self.emit(f"  · {line}")
 
     # -- persistence -------------------------------------------------------
     def load_session(self, sid: str) -> bool:
@@ -328,9 +365,11 @@ class ChatSession:
         self.history = [{"role": "assistant",
                          "content": "[Conversation summary — earlier turns were compacted]\n" + summary}
                         ] + recent
-        self.emit(f"  · compacted {len(old)} earlier message(s) ({kept_chars} chars) "
-                  f"into a summary; recent {len(recent)} message(s) kept verbatim."
-                  + (f" Checkpoint: {checkpoint}" if checkpoint else ""))
+        self.activity("action", "Compacting conversation",
+                      f"Compacted {len(old)} earlier message(s) ({kept_chars} chars) into a summary; "
+                      f"recent {len(recent)} message(s) kept verbatim."
+                      + (f" Checkpoint: {checkpoint}" if checkpoint else "")
+                      + f"\n\nSummary:\n{summary[:2000]}")
         return (f"Compacted {len(old)} earlier message(s) ({kept_chars} chars) into a summary. "
                 f"Recent {len(recent)} message(s) kept verbatim."
                 + (f"\nOriginal transcript saved at: {checkpoint}" if checkpoint else ""))
@@ -341,7 +380,8 @@ class ChatSession:
             return self._factory()
         from .orchestrator import Orchestrator
         return Orchestrator(self.ctx, max_parallel=self.ctx.settings.max_parallel,
-                            on_event=lambda ev, d: self.emit(f"  · {ev} {d}".rstrip()))
+                            on_event=lambda ev, d: self.activity(
+                                "event", _activity_title(ev), str(d or "")))
 
     def _report_summary(self) -> str:
         if not self.last_assessment_id:
@@ -564,7 +604,8 @@ class ChatSession:
         return f"Thinking/reasoning effort: {'off (thinking disabled)' if e == 'off' else e}."
 
     async def _run_scan(self, objective: str, targets: list[str]) -> str:
-        self.emit(f"Scanning {', '.join(targets)} within authorized scope…")
+        self.activity("action", "Starting assessment",
+                      f"Scanning {', '.join(targets)} within authorized scope…")
         result = await self._orchestrator().run_assessment(objective or "find vulnerabilities", targets)
         self.last_assessment_id = result["assessment_id"]
         self.last_objective = objective
@@ -677,10 +718,10 @@ class ChatSession:
         from .security import Scope
         meta = {"kind": kind, "path": path} if kind == "code" else {"kind": kind}
         aid = self.ctx.store.create_assessment(objective, meta)
-        self.emit(f"  · starting {kind} security audit ({aid})")
+        self.activity("action", f"Starting {kind} security audit", str(aid))
 
         def _emit(ev, d):
-            self.emit(f"  · {ev} {d}")
+            self.activity("event", _activity_title(ev), str(d or ""))
         if kind == "code":
             engine = CodeAuditEngine(self.ctx, emit=_emit)
             res = await engine.run(path, aid)
@@ -844,10 +885,15 @@ class ChatSession:
                     req=RouteRequest(complexity="medium", purpose="chat"), max_tokens=3200)
                 if getattr(r, "provider", "") == "mock":
                     return None
+                rsn = str(getattr(r, "reasoning", "") or "").strip()
+                if rsn:
+                    self.activity("reasoning", "Reasoning", rsn)
                 last_text = (r.text or "").strip()
                 calls = getattr(r, "tool_calls", []) or []
                 if not calls:
                     return last_text or None
+                if last_text:
+                    self.activity("message", "Model note", last_text)
                 messages.append({"role": "assistant", "content": last_text, "tool_calls": calls})
                 for call in calls:
                     fn = call.get("function") if isinstance(call, dict) else None
@@ -861,13 +907,15 @@ class ChatSession:
                     if not isinstance(args, dict):
                         args = {}
                     cid = str(call.get("id") or f"call_{len(messages)}") if isinstance(call, dict) else f"call_{len(messages)}"
-                    self.emit(f"  · tool {name} {json.dumps(args)[:160]}")
+                    self.activity("tool", f"Tool call: {name}",
+                                  json.dumps(args, ensure_ascii=False, indent=2))
                     result = await self._execute_tool(name, args)
+                    self.activity("result", f"Tool result: {name}", str(result))
                     messages.append({"role": "tool", "tool_call_id": cid, "name": name,
                                      "content": result[:12000]})
             return last_text or None
         except Exception as e:
-            self.emit(f"  · chat model unavailable ({type(e).__name__}: {str(e)[:120]})")
+            self.activity("error", "Chat model unavailable", f"{type(e).__name__}: {str(e)[:300]}")
             return None
 
     def _offline_answer(self, text: str) -> str:
@@ -948,7 +996,7 @@ class ChatSession:
                         f"\n\n_Assessment `{aid}` · {len(findings)} finding(s) saved — ask me to explain, exploit, "
                         f"or fix any of them._")
         except Exception as e:
-            self.emit(f"  · natural summary unavailable ({type(e).__name__}: {str(e)[:100]})")
+            self.activity("error", "Natural summary unavailable", f"{type(e).__name__}: {str(e)[:200]}")
         return (f"Done. Assessment {aid} finished ({len(result.get('tasks', []))} agent tasks).\n"
                 + self._report_summary())
 

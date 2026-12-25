@@ -721,7 +721,7 @@ class WebUIService:
             raise ValueError("message must not be empty")
         job_id = "job_" + uuid.uuid4().hex[:12]
         job = {"id": job_id, "session_id": session_id or "", "status": "running", "events": [],
-               "reply": "", "error": "", "assessment_id": "", "created": time.time(),
+               "activity": [], "reply": "", "error": "", "assessment_id": "", "created": time.time(),
                "finished": 0.0}
         self.jobs[job_id] = job
         asyncio.create_task(self._run_job(job, session_id, text))
@@ -741,7 +741,14 @@ class WebUIService:
                     job["events"].append(msg[:500])
                     if len(job["events"]) > 300:
                         job["events"] = job["events"][-300:]
+
+            def activity(rec):
+                if isinstance(rec, dict):
+                    job["activity"].append(rec)
+                    if len(job["activity"]) > 400:
+                        job["activity"] = job["activity"][-400:]
             chat.emit = emit
+            chat.activity_sink = activity
             async with entry["lock"]:
                 reply = await chat.handle(text)
             job["reply"] = reply
@@ -766,6 +773,7 @@ class WebUIService:
             raise KeyError("job not found")
         out = dict(job)
         out["events"] = list(job["events"])
+        out["activity"] = list(job.get("activity") or [])
         return out
 
     # -- sessions -----------------------------------------------------------

@@ -227,6 +227,9 @@ class WebSecEngine:
             meta.update(provider=r.provider, model=r.model, latency_ms=r.latency_ms,
                         tokens=int((r.usage or {}).get("total_tokens") or 0))
             meta["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
+            rsn = str(getattr(r, "reasoning", "") or "").strip()
+            if rsn:
+                self.emit("llm_reasoning", f"[{purpose}] {rsn[:3000]}")
             if r.provider == "mock":
                 meta["error"] = "mock provider (offline): deterministic mode"
                 return None, meta

@@ -562,7 +562,7 @@ function appendPending() {
       <div class="msg-card">
         <div class="events-box">
           <div class="events-head"><span class="spinner"></span><span class="ev-title">Agent working…</span></div>
-          <div class="events-list"></div>
+          <div class="events-list act-list"></div>
         </div>
         <div class="answer"></div>
       </div>
@@ -582,28 +582,97 @@ function appendPending() {
   };
 }
 
-function renderJobEvents(refs, events) {
+const ACT_ICONS = {
+  reasoning: '🧠', tool: '🔧', result: '📤', action: '⚙', event: '▸', error: '⚠', message: '💬',
+};
+
+function normalizeActivity(events, activity) {
+  // Prefer structured activity records (kind/title/detail); fall back to legacy lines.
+  if (Array.isArray(activity) && activity.length) {
+    return activity.map((a) => ({
+      kind: (a && a.kind) || 'event',
+      title: (a && a.title) || 'Activity',
+      detail: String((a && a.detail) || ''),
+    })).filter((a) => a.title || a.detail);
+  }
+  return (events || []).map((e) => {
+    const s = String(e).replace(/^\s*[·•]\s*/, '').trim();
+    if (!s) return null;
+    const tm = s.match(/^tool\s+(\S+)\s*(.*)$/i);
+    if (tm) return {kind: 'tool', title: 'Tool call: ' + tm[1], detail: tm[2] || ''};
+    if (/^compacted\s+/i.test(s)) return {kind: 'action', title: 'Compacting conversation', detail: s};
+    return {kind: 'event', title: s, detail: ''};
+  }).filter(Boolean);
+}
+
+function renderActivityList(listEl, items, openSet) {
+  if (!listEl) return;
+  const open = openSet || new Set();
+  listEl._openSet = open;
+  listEl.innerHTML = items.map((a, i) => {
+    const kind = a.kind || 'event';
+    const detail = String(a.detail || '').trim();
+    const isOpen = open.has(i);
+    const icon = ACT_ICONS[kind] || '•';
+    const preview = detail ? detail.replace(/\s+/g, ' ').slice(0, 140) : '';
+    return `<div class="act-group act-${esc(kind)}">
+      <div class="act-head">
+        ${detail
+          ? `<button class="act-toggle" type="button" data-act-toggle="${i}" aria-expanded="${isOpen}" title="${isOpen ? 'Collapse' : 'Expand'}">${isOpen ? '−' : '+'}</button>`
+          : '<span class="act-bullet">·</span>'}
+        <span class="act-icon">${icon}</span>
+        <span class="act-title">${esc(a.title || kind)}</span>
+        ${preview ? `<span class="act-preview">${esc(preview)}</span>` : ''}
+      </div>
+      ${detail ? `<pre class="act-body" ${isOpen ? '' : 'hidden'}>${esc(detail)}</pre>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function bindActivityToggles() {
+  const msgs = $('#messages');
+  if (!msgs) return;
+  msgs.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.act-toggle');
+    if (!btn) return;
+    const group = btn.closest('.act-group');
+    const list = btn.closest('.act-list');
+    const body = group && group.querySelector('.act-body');
+    if (!group || !body) return;
+    const willOpen = body.hidden;
+    body.hidden = !willOpen;
+    btn.textContent = willOpen ? '−' : '+';
+    btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    btn.title = willOpen ? 'Collapse' : 'Expand';
+    const idx = Number(btn.dataset.actToggle);
+    if (list && list._openSet) {
+      if (willOpen) list._openSet.add(idx); else list._openSet.delete(idx);
+    }
+  });
+}
+
+function renderJobEvents(refs, events, activity) {
   if (!refs || !refs.evList) return;
-  const clean = (events || []).map((e) => String(e).replace(/^\s*[·•]\s*/, '').trim()).filter(Boolean);
-  if (!clean.length) return;
-  refs.evTitle.textContent = `Agent working… (${clean.length} step${clean.length === 1 ? '' : 's'})`;
-  const last = clean.slice(-10);
-  refs.evList.innerHTML = last.map((e) => `<div class="ev">${esc(e)}</div>`).join('');
+  const items = normalizeActivity(events, activity);
+  if (!items.length) return;
+  refs.evTitle.textContent = `Agent working… (${items.length} step${items.length === 1 ? '' : 's'})`;
+  renderActivityList(refs.evList, items, refs.openActs || (refs.openActs = new Set()));
   refs.evList.scrollTop = refs.evList.scrollHeight;
   scrollChat();
 }
 
-function finishAssistant(refs, reply, {error = false, meta = '', events = [], actionsHtml = '', busySeconds = 0} = {}) {
+function finishAssistant(refs, reply, {error = false, meta = '', events = [], activity = [], actionsHtml = '', busySeconds = 0} = {}) {
   if (!refs) return;
   refs.spinner.remove();
   if (refs.eventsBox) {
-    const clean = (events || []).map((e) => String(e).replace(/^\s*[·•]\s*/, '').trim()).filter(Boolean);
-    if (clean.length && !error) {
-      const details = document.createElement('details');
-      details.className = 'events-box';
-      details.innerHTML = `<summary class="events-head" style="cursor:pointer;margin:0">Agent activity (${clean.length} steps)</summary>
-        <div class="events-list" style="margin-top:6px">${clean.slice(-40).map((e) => `<div class="ev">${esc(e)}</div>`).join('')}</div>`;
-      refs.eventsBox.replaceWith(details);
+    const items = normalizeActivity(events, activity);
+    if (items.length && !error) {
+      const box = document.createElement('div');
+      box.className = 'events-box';
+      box.innerHTML = `<div class="events-head">Agent activity (${items.length} step${items.length === 1 ? '' : 's'})</div>
+        <div class="events-list act-list"></div>`;
+      refs.eventsBox.replaceWith(box);
+      renderActivityList(box.querySelector('.act-list'), items, refs.openActs || new Set());
     } else {
       refs.eventsBox.remove();
     }
@@ -691,7 +760,7 @@ async function openSession(sid, silent = false) {
     if (!persisted) {
       if (job.userText) appendUser(job.userText);
       job.refs = appendPending();
-      if (job.events && job.events.length) renderJobEvents(job.refs, job.events);
+      if ((job.events && job.events.length) || (job.activity && job.activity.length)) renderJobEvents(job.refs, job.events, job.activity);
       running = true;
     }
   }
@@ -713,7 +782,7 @@ async function finalizeDone(j, job) {
   const onThisConversation = currentConvKey() === job.key;
   const visible = !!job.refs && onThisConversation;
   if (visible) {
-    finishAssistant(job.refs, reply, {meta: `Cyber Agent · ${fmtTime(Date.now() / 1000)} · ${secs.toFixed(1)}s`, events: j.events || []});
+    finishAssistant(job.refs, reply, {meta: `Cyber Agent · ${fmtTime(Date.now() / 1000)} · ${secs.toFixed(1)}s`, events: j.events || [], activity: j.activity || []});
     if (job.key !== sid && sid) { S.sessionId = sid; S.pendingKey = ''; }
     const aid = j.assessment_id || '';
     if (aid && (reply.startsWith('Done. Assessment') || reply.includes('finding(s)'))) {
@@ -795,7 +864,8 @@ function pollJob(job) {
       return;
     }
     job.events = j.events || job.events || [];
-    if (job.refs && currentConvKey() === job.key) renderJobEvents(job.refs, job.events);
+    job.activity = j.activity || job.activity || [];
+    if (job.refs && currentConvKey() === job.key) renderJobEvents(job.refs, job.events, job.activity);
     if (j.status === 'running') {
       job.timer = setTimeout(tick, 420);
       return;
@@ -857,7 +927,7 @@ async function sendMessage(textOverride) {
   const refs = appendPending();
   const started = Date.now() / 1000;
   const job = {jobId: '', key, sessionId: S.sessionId || '', started, userText: text,
-               events: [], refs, finished: false, timer: null};
+               events: [], activity: [], refs, finished: false, timer: null};
   S.running[key] = job;
   try {
     const res = await api('/api/chat', {method: 'POST', body: {session_id: S.sessionId, text}});
@@ -2382,6 +2452,7 @@ async function init() {
   const savedTheme = localStorage.getItem('ak-theme-v2') || 'dark';
   document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
   bindGlobalUI();
+  bindActivityToggles();
   bindProfileUI();
   bindProviderUI();
   try {
