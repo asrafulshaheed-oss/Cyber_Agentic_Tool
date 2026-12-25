@@ -1229,7 +1229,7 @@ function renderProfiles(data) {
         ? `✓ ${esc(String(res.latency_ms ?? 0))} ms · ${esc(res.model || p.model)} · reply: “${esc(String(res.reply || '').slice(0, 120))}”`
         : `✗ ${esc(res.error || 'failed')}`}</div>` : ''}
       <div class="provider-actions">
-        ${p.active ? '' : `<button class="btn btn-sm" data-profile-activate="${esc(p.id)}">★ Activate</button>`}
+        <button class="btn btn-sm" data-profile-activate="${esc(p.id)}" title="Switch to this model and pin it as preferred">★ Use this model</button>
         <button class="btn btn-sm" data-profile-test="${esc(p.id)}" ${testing ? 'disabled' : ''}>${testing ? 'Testing…' : '⚡ Test'}</button>
         <button class="btn btn-sm" data-profile-edit="${esc(p.id)}">Edit</button>
         ${p.breaker && p.breaker.open ? `<button class="btn btn-sm" data-pool-reset="${esc(p.id)}">↺ Recover now</button>` : ''}
@@ -1585,7 +1585,7 @@ async function activateProfile(id) {
   try {
     const res = await api('/api/llm/profiles/active', {method: 'POST', body: {id}});
     applyProfilesResponse(res);
-    toast('Active profile: ' + ((res.profile && res.profile.name) || id));
+    toast('Using model: ' + ((res.profile && res.profile.name) || id));
     loadModels(false);
   } catch (e) { toast(e.message, true); }
 }

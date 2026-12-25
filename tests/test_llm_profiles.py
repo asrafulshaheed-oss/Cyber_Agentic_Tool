@@ -1123,3 +1123,20 @@ def test_gui_static_assets_ship_markdown_renderer(gui_server):
     # The old renderer had no table support at all.
     assert "isTableSep" in js
 
+
+def test_gui_profile_cards_always_show_use_this_model_button(gui_server):
+    """Every profile card (active or not) exposes a 'Use this model' button
+    left of Test that activates the profile and pins it as preferred."""
+    base, tmp_path, stub = gui_server
+    code, html = _req(base, "GET", "/static/app.js")
+    assert code == 200
+    js = html if isinstance(html, str) else html.decode()
+    assert '★ Use this model' in js
+    assert 'data-profile-activate="${esc(p.id)}"' in js
+    # Regression: the button used to be hidden for the active profile.
+    assert "p.active ? '' : `<button class=\"btn btn-sm\" data-profile-activate" not in js
+    # Button order: Use this model appears before the Test button.
+    act_pos = js.index('data-profile-activate="${esc(p.id)}"')
+    test_pos = js.index('data-profile-test="${esc(p.id)}"')
+    assert act_pos < test_pos
+
