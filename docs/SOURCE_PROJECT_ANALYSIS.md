@@ -1,0 +1,17 @@
+# Source Project Analysis (Imp_Folder/)
+Workspace: /home/kali/Cyber-Agentic-Tool/{Extra,Imp_Folder}; output: ../kali-cyber-agentic/
+## ARTEX (Imp_Folder/ARTEX)
+- github.com/BaaRai/ARTEX, Go 1.26, AGPL-3.0, modules: agent (planner/workers, proof gates, budgets, sandbox, egress), server, db(PostgreSQL), knowledge, evidence, guard, landlock, egress-guard, notify, ghidra, jepa...
+- Patterns reused conceptually: planner->intent->worker loop, findings bound to captured evidence, scope/deny gates, budgets, prompt-injection framing, provider failover/rotation, coverage ledgers. NO code copied (AGPL copyleft; new project Apache-2.0, clean-room Python).
+## Colab-Opencode (Imp_Folder/Colab-Opencode) — user's designated OpenCode source
+- Stock OpenCode CLI (v2.4.5 source per STATUS.md) + `colab` provider: packages/core/src/colab.ts (registry, URL normalization, probing, metadata detection model/context/vision/effort, bearer key, cache, generated provider config), plugin/colab.ts (parallel probes q15s, hard/soft down, per-request redirect, zero-delay retry), TUI /connect dialog, `model add|rm|list|refresh` commands, colab.env 10-slot registry (keys mode 0600).
+- Permission model: ask/auto/full; sudo/doas/pkexec/runuser/sudoedit/su ALWAYS prompt interactively. Our PrivilegeGuard mirrors this deterministically in Python.
+- Mock servers mock_colab.py/echo_colab.py define the contract: GET /v1/models, GET /props, POST /v1/chat/completions (+SSE). Our gateway uses exactly this contract. NOTE: this copy contains README/skills/work-status probes only — bin/opencode and opencode-dev/ source are referenced but absent; therefore web integration is via an explicit sidecar seam + independent env-provider adapters (see OPENCODE_WEB_INTEGRATION.md), never via fabricated "we run OpenCode search" claims.
+## Crush-Colab (Imp_Folder/Crush-Colab)
+- Local folder contains only Link.md -> github.com/boss-defender/Colab-Crush/tree/main/crush-colab ("go online, read and analyze"). Full local copy at ~/Downloads/Colab-Crush/crush-colab (read-only analysis): Charm Crush Go agent (internal/agent, lsp, mcpname, colab, llamaprops, gateway...) pointed at a Colab llama-server via Cloudflare tunnel; auto-detects server capabilities, tools run locally.
+- Used for patterns only: tunnel-as-ordinary-provider, capability auto-detection, local tool execution. Its websearch/webfetch are NEVER used (performance.md hard rule: rate limits; OpenCode is the required web reference).
+## Colab notebook (Imp_Folder/unsloth_Qwen4-35B-A3B_Colab_Chat_v1.ipynb)
+- 4 cells. Cell1 downloads Unsloth Dynamic GGUF Qwen4-35B-A3B UD-IQ2_XS (24.5GB, 2 shards, mmap/lazy shard2) + vision encoder, fetches prebuilt llama.cpp CUDA. Cell2 serves OpenAI-compatible /v1 (+/props) via Cloudflare public link, auto-fit context planner, xhigh reasoning, Parallel/Exa web search options, auto-repair watcher.
+- SECURITY: Cell2 hard-codes provider API keys as notebook parameters. They are redacted from all our docs/code and must be rotated by the owner; never reuse/commit. Our gateway takes COLAB_MODEL_URL/key from env only, probes /v1/models+/props, handles expired tunnels (530/DNS) as provider-down with fallback — exactly the notebook's failure mode.
+## Host
+Kali Rolling 2026.3 x86_64, Python 3.14.10, 4 cores, ~6.7 GiB RAM, no go/bun/node on PATH. pydantic/fastapi/httpx/pytest present; langgraph absent (optional mirror only).

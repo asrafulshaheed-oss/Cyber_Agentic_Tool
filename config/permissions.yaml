@@ -1,0 +1,4 @@
+# Privilege levels: P0 read-only, P1 user-space, P2 restricted capability (approved),
+# P3 system modification (explicit approval), P4 denied by default.
+default_level: P1
+require_approval_for: [P3, P4]

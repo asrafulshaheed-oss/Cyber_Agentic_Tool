@@ -1,0 +1,3 @@
+search_provider: duckduckgo   # or exa | parallel (keys via env)
+cache_ttl_seconds: 900
+max_parallel_fetches: 4

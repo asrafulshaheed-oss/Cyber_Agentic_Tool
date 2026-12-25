@@ -1,0 +1,3 @@
+# Performance Architecture
+Flow: objective -> planner DAG -> resource-aware bounded scheduler -> parallel agents -> Supervisor/Research -> parsers -> evidence store -> validation/report. Profiler hooks (perf.Metrics, bench, cProfile) feed back into concurrency config (Settings.max_parallel).
+Rules: no sequential waits for independent work; no unbounded gather (semaphore everywhere: scheduler, research fetches, provider probes); dedup before work (cache.get_or_set coalescing, graph hash dedup); concise model context (1500-char notes, 6000-char research context, 2000-char tool excerpts); capped output everywhere (Supervisor 1MB, evidence 200KB/row, fetch 2MB).

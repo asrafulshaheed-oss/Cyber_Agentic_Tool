@@ -1,0 +1,8 @@
+# Illustrative only — runtime config is env/.env (see .env.example).
+models:
+  default_provider: mock
+  providers:
+    local:  { base_url: "${LOCAL_MODEL_URL}", api_key_env: "LOCAL_MODEL_API_KEY" }
+    colab:  { base_url: "${COLAB_MODEL_URL}", api_key_env: "COLAB_MODEL_API_KEY" }
+    openrouter: { base_url: "https://openrouter.ai/api/v1", api_key_env: "OPENROUTER_API_KEY" }
+  routing: { fallback_enabled: true, health_check: true }

@@ -1,0 +1,2 @@
+# Memory Optimization
+Bounded everything: cache maxsize+TTL (default 512/900s), Supervisor output cap 1MB, evidence row cap 200KB, fetch cap 2MB, research summaries 1500 chars. Large outputs spooled via store rows (append-only), not RAM; agents receive excerpts only. No unbounded queues: asyncio semaphore + ready-set gather; STOP-file prevents runaway. Metrics: tracemalloc peak in bench(); tests assert caps. Distinction aux-space vs process RSS documented in ALGORITHM_COMPLEXITY.md.

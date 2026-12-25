@@ -1,0 +1,2 @@
+mode: plan-only   # plan-only | approved-auto (still OS password prompt, never stored)
+verify_checksums: true
