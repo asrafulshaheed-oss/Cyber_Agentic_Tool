@@ -73,8 +73,9 @@ const S = {
   findingCounts: {},
   findingFilter: {sev: 'all', q: '', aid: ''},
   busy: false,
-  jobId: null,
-  pollTimer: null,
+  running: {},
+  pendingKey: '',
+  convSeq: 0,
   wsPath: '',
   wsFile: '',
   tools: null,
@@ -118,48 +119,275 @@ async function api(path, opts = {}) {
 }
 
 /* ------------------------------ markdown ------------------------------ */
+/* Inline markdown. Input must already be HTML-escaped (esc()) so that the
+   generated tags are the only markup in the output. */
 function inlineMd(s) {
-  return s
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
+  // Code spans first: their content must not be re-processed for other inline
+  // rules, so stash them out, apply the other rules, then restore.
+  const spans = [];
+  let work = String(s).replace(/`([^`]+)`/g, (_, code) => {
+    spans.push(code);
+    return `\u0000MDCODE${spans.length - 1}\u0000`;
+  });
+  work = work
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, '<img src="$2" alt="$1" loading="lazy">')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+      // Allow only safe schemes/relative targets; anything else stays plain text
+      // (blocks javascript:/data: link injection from model or page output).
+      if (!/^(?:https?:\/\/|mailto:|#|\/(?!\/))/i.test(url)) return label;
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    })
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    .replace(/(^|[^_\w])_([^_\n]+)_(?![_\w])/g, '$1<em>$2</em>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  return work.replace(/\u0000MDCODE(\d+)\u0000/g, (_, i) => `<code>${spans[Number(i)]}</code>`);
 }
-function renderMdChunk(chunk) {
-  const lines = chunk.split('\n');
-  let html = '';
-  let list = null;
-  const flush = () => { if (list) { html += `</${list}>`; list = null; } };
-  for (const raw of lines) {
-    const line = esc(raw);
-    if (/^\s*$/.test(raw)) { flush(); continue; }
-    let m;
-    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) {
-      flush();
-      const lvl = Math.min(5, m[1].length + 1);
-      html += `<h${lvl}>${inlineMd(m[2])}</h${lvl}>`;
-    } else if ((m = line.match(/^\s*[-*•]\s+(.*)$/))) {
-      if (list !== 'ul') { flush(); html += '<ul>'; list = 'ul'; }
-      html += `<li>${inlineMd(m[1])}</li>`;
-    } else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
-      if (list !== 'ol') { flush(); html += '<ol>'; list = 'ol'; }
-      html += `<li>${inlineMd(m[1])}</li>`;
-    } else {
-      flush();
-      html += `<p>${inlineMd(line)}</p>`;
-    }
+
+/* Split a table row on unescaped pipes and trim the cell padding. */
+function splitRow(line) {
+  let s = line.trim();
+  s = s.replace(/^\|/, '').replace(/\|$/, '');
+  const cells = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && s[i + 1] === '|') { cur += '|'; i++; continue; }
+    if (ch === '`') inCode = !inCode;
+    if (ch === '|' && !inCode) { cells.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
   }
-  flush();
+  cells.push(cur.trim());
+  return cells;
+}
+
+/* True when the line is a table delimiter row: | --- | :--: | --- | */
+function isTableSep(line) {
+  return /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(line)
+    && line.includes('-') && line.includes('|');
+}
+
+function alignOf(cell) {
+  const c = cell.trim();
+  if (/^:.*:$/.test(c)) return 'center';
+  if (/:$/.test(c)) return 'right';
+  if (/^:/.test(c)) return 'left';
+  return '';
+}
+
+function renderTable(rows, aligns) {
+  if (!rows.length) return '';
+  const head = rows[0];
+  const body = rows.slice(1);
+  const al = (i) => (aligns[i] ? ` style="text-align:${aligns[i]}"` : '');
+  let html = '<div class="md-table-wrap"><table><thead><tr>';
+  // Cells come from the raw line, so escape them before inline processing —
+  // otherwise HTML inside a markdown table would be injected verbatim.
+  head.forEach((c, i) => { html += `<th${al(i)}>${inlineMd(esc(c))}</th>`; });
+  html += '</tr></thead><tbody>';
+  body.forEach((r) => {
+    html += '<tr>';
+    for (let i = 0; i < head.length; i++) {
+      html += `<td${al(i)}>${inlineMd(esc(r[i] == null ? '' : r[i]))}</td>`;
+    }
+    html += '</tr>';
+  });
+  html += '</tbody></table></div>';
   return html;
 }
+
+/* Render a block of markdown (no fenced code) to HTML. */
+function renderMdChunk(chunk) {
+  const lines = String(chunk).split('\n');
+  let html = '';
+  let list = null;      // 'ul' | 'ol'
+  let listDepth = 0;
+  let itemOpen = false; // a <li> is currently open (closed lazily)
+  let para = null;      // buffered paragraph lines
+  let quote = null;     // buffered blockquote lines
+  const closeItem = () => { if (itemOpen) { html += '</li>'; itemOpen = false; } };
+  const flushList = () => {
+    while (listDepth > 0) { closeItem(); html += `</${list}>`; listDepth--; }
+    list = null; itemOpen = false;
+  };
+  const flushPara = () => {
+    if (para) { html += `<p>${inlineMd(para.join('<br>'))}</p>`; para = null; }
+  };
+  const flushQuote = () => {
+    if (quote) { html += `<blockquote>${renderMdChunk(quote.join('\n'))}</blockquote>`; quote = null; }
+  };
+  const flushAll = () => { flushPara(); flushQuote(); flushList(); };
+
+  const openList = (kind, depth) => {
+    while (listDepth > depth) { closeItem(); html += `</${list}>`; listDepth--; }
+    while (listDepth < depth) {
+      html += `<${kind}>`;
+      listDepth++;
+      list = kind;
+    }
+    if (list !== kind) { closeItem(); html += `</${list}>`; html += `<${kind}>`; list = kind; }
+  };
+  const addItem = (inner) => {
+    closeItem();
+    html += `<li>${inner}`;
+    itemOpen = true;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = esc(raw);
+
+    if (/^\s*$/.test(raw)) { flushAll(); continue; }
+
+    // Setext heading: a paragraph line followed by === or --- underline.
+    if (/^\s*(?:={2,}|-{2,})\s*$/.test(raw) && para && para.length === 1
+        && !/^\s*\|/.test(raw)) {
+      const t = para[0];
+      flushList(); flushQuote();
+      const lvl = raw.trim().startsWith('=') ? 1 : 2;
+      html += `<h${lvl}>${inlineMd(t)}</h${lvl}>`;
+      para = null;
+      continue;
+    }
+
+    // Horizontal rule: ---, ***, ___
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(raw) && !/^\s*\|/.test(raw)) {
+      flushAll();
+      html += '<hr>';
+      continue;
+    }
+
+    // Table: a header row followed by a delimiter row. Models often emit blank
+    // lines between the two, so skip over them when looking for the separator.
+    if (line.includes('|')) {
+      let sep = -1;
+      for (let j = i + 1; j < lines.length && j <= i + 3; j++) {
+        if (/^\s*$/.test(lines[j])) continue;
+        if (isTableSep(lines[j])) { sep = j; }
+        break;
+      }
+      if (sep > 0) {
+        flushAll();
+        const head = splitRow(raw);
+        const aligns = splitRow(lines[sep]).map(alignOf);
+        i = sep + 1;
+        const rows = [];
+        // Body rows may also be separated by blank lines; keep scanning while the
+        // next non-blank line is still a table row.
+        while (i < lines.length) {
+          if (/^\s*$/.test(lines[i])) {
+            // Look ahead: a blank line only ends the table if no further row follows.
+            let k = i;
+            while (k < lines.length && /^\s*$/.test(lines[k])) k++;
+            if (k >= lines.length) break;
+            const cand = lines[k];
+            if (!cand.includes('|') || isTableSep(cand)) break;
+            // A blank line followed by a header + separator starts a *new* table:
+            // stop here so the next iteration renders it with its own alignment.
+            let m = k + 1;
+            while (m < lines.length && /^\s*$/.test(lines[m])) m++;
+            if (m < lines.length && isTableSep(lines[m])) break;
+            i = k;
+            continue;
+          }
+          if (!lines[i].includes('|') || isTableSep(lines[i])) break;
+          rows.push(splitRow(lines[i]));
+          i++;
+        }
+        i--;
+        html += renderTable([head, ...rows], aligns);
+        continue;
+      }
+    }
+
+    // Blockquote
+    if (/^\s*&gt;\s?/.test(line) || /^\s*>\s?/.test(raw)) {
+      flushPara(); flushList();
+      const q = raw.replace(/^\s*>\s?/, '');
+      (quote = quote || []).push(q);
+      continue;
+    }
+
+    // ATX heading
+    let m;
+    if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      flushAll();
+      const lvl = Math.min(6, m[1].length);
+      html += `<h${lvl}>${inlineMd(m[2])}</h${lvl}>`;
+      continue;
+    }
+
+    // Task list item (- [ ] / - [x])
+    if ((m = line.match(/^(\s*)[-*•]\s+\[([ xX])\]\s+(.*)$/))) {
+      flushPara(); flushQuote();
+      const depth = Math.floor(m[1].replace(/\t/g, '  ').length / 2) + 1;
+      openList('ul', depth);
+      const checked = m[2].toLowerCase() === 'x';
+      addItem(`<span class="md-task"><input type="checkbox" disabled${checked ? ' checked' : ''}> ${inlineMd(m[3])}</span>`);
+      continue;
+    }
+
+    // Bulleted list
+    if ((m = line.match(/^(\s*)[-*•]\s+(.*)$/))) {
+      flushPara(); flushQuote();
+      const indent = m[1].replace(/\t/g, '  ').length;
+      const depth = Math.floor(indent / 2) + 1;
+      openList('ul', depth);
+      addItem(inlineMd(m[2]));
+      continue;
+    }
+
+    // Ordered list
+    if ((m = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/))) {
+      flushPara(); flushQuote();
+      const indent = m[1].replace(/\t/g, '  ').length;
+      const depth = Math.floor(indent / 2) + 1;
+      openList('ol', depth);
+      addItem(inlineMd(m[3]));
+      continue;
+    }
+
+    // Indented continuation of the current list item (2+ spaces, no new marker)
+    if (itemOpen && /^\s{2,}\S/.test(raw) && !/^\s*(?:[-*•]|\d+[.)])\s/.test(raw)) {
+      html += ` ${inlineMd(raw.trim())}`;
+      continue;
+    }
+
+    // Plain paragraph line
+    flushList(); flushQuote();
+    (para = para || []).push(line);
+  }
+  flushAll();
+  return html;
+}
+
 function renderMarkdown(text) {
-  const parts = String(text ?? '').split(/```/);
+  const parts = String(text ?? '').replace(/\r\n?/g, '\n').split(/```/);
   let out = '';
   for (let i = 0; i < parts.length; i++) {
     if (i % 2 === 1) {
-      const code = parts[i].replace(/^[a-zA-Z0-9_+-]*\n/, '');
-      out += `<pre><code>${esc(code)}</code></pre>`;
+      // Fenced code block. The language tag may sit on the same line as the
+      // opening fence (```php) or on its own line.
+      const block = parts[i];
+      const nl = block.indexOf('\n');
+      let lang = '';
+      let code = block;
+      if (nl >= 0) {
+        const first = block.slice(0, nl).trim();
+        if (/^[a-zA-Z0-9_+#.-]*$/.test(first)) {
+          lang = first;
+          code = block.slice(nl + 1);
+        }
+      }
+      code = code.replace(/\n$/, '');
+      const label = lang ? `<span class="md-code-lang">${esc(lang)}</span>` : '';
+      out += `<div class="md-code">${label}<pre><code>${esc(code)}</code></pre>`
+        + `<button type="button" class="md-copy" title="Copy code">Copy</button></div>`;
     } else {
       out += renderMdChunk(parts[i]);
     }
@@ -222,11 +450,14 @@ function renderConvList() {
     list.innerHTML = '<div class="conv-empty">No conversations yet. Type a message to start one.</div>';
     return;
   }
-  list.innerHTML = sessions.map((s) => `
+  list.innerHTML = sessions.map((s) => {
+    const running = (S.running || {})[s.id];
+    return `
     <div class="conv-item ${s.id === S.sessionId ? 'active' : ''}" data-id="${esc(s.id)}">
       <div class="ci-title">${esc(s.title || 'New session')}</div>
-      <div class="ci-meta"><span>${esc(fmtAgo(s.updated))}</span><span>·</span><span>${s.messages || 0} msg</span></div>
-    </div>`).join('');
+      <div class="ci-meta"><span>${esc(fmtAgo(s.updated))}</span><span>·</span><span>${s.messages || 0} msg</span>${running && !running.finished ? '<span>·</span><span class="ci-working">● working…</span>' : ''}</div>
+    </div>`;
+  }).join('');
 }
 
 function scrollChat() {
@@ -257,12 +488,27 @@ function renderTodos(todos) {
     list.map((t) => `<div class="td-item ${t.done ? 'done' : ''}"><span>${t.done ? '☑' : '☐'}</span><span>${esc(t.text || '')}</span></div>`).join('');
 }
 
+function currentConvKey() {
+  if (S.sessionId) return S.sessionId;
+  if (!S.pendingKey) S.pendingKey = 'new-' + (++S.convSeq);
+  return S.pendingKey;
+}
+
+function detachRunningRefs() {
+  Object.values(S.running || {}).forEach((j) => { if (j) j.refs = null; });
+}
+
+function cancelAllJobs() {
+  Object.values(S.running || {}).forEach((j) => {
+    if (j) { j.finished = true; if (j.timer) clearTimeout(j.timer); }
+  });
+  S.running = {};
+}
+
 function newConversation() {
+  detachRunningRefs();
   S.sessionId = null;
-  S.busy = false;
-  S.jobId = null;
-  if (S.pollTimer) clearTimeout(S.pollTimer);
-  S.pollTimer = null;
+  S.pendingKey = 'new-' + (++S.convSeq);
   const msgs = $('#messages');
   if (msgs) msgs.innerHTML = '';
   const qr = $('#quick-replies');
@@ -405,8 +651,11 @@ async function openSession(sid, silent = false) {
     if (!silent) toast(e.message, true);
     return;
   }
-  if (S.jobId) { toast('Wait for the current agent turn to finish before switching conversations.', true); return; }
+  // Switching conversations never stops a running agent turn: its job keeps
+  // polling in the background and its pending card is re-attached here.
+  detachRunningRefs();
   S.sessionId = sid;
+  S.pendingKey = '';
   const msgs = $('#messages');
   msgs.innerHTML = '';
   const list = d.messages || [];
@@ -432,91 +681,130 @@ async function openSession(sid, silent = false) {
     if (sel) sel.value = d.permission;
     if (S.state) S.state.permission = d.permission;
   }
+  const job = (S.running || {})[sid];
+  let running = false;
+  if (job && !job.finished) {
+    // If the turn already landed in the DB (job finishing between polls), don't
+    // duplicate it — just wait for the poll to finalize and refresh the view.
+    const persisted = list.some((m) => m.role === 'assistant'
+      && Number(m.created || 0) >= Number(job.started || 0) - 1);
+    if (!persisted) {
+      if (job.userText) appendUser(job.userText);
+      job.refs = appendPending();
+      if (job.events && job.events.length) renderJobEvents(job.refs, job.events);
+      running = true;
+    }
+  }
   updateEmptyState();
   renderTodos(d.todos || []);
   renderConvList();
   setQuickReplies([]);
-  setBusy(false);
+  setBusy(running);
   scrollChat();
   const ta = $('#chat-input');
   if (ta && !silent) ta.focus();
 }
 
-async function finalizeDone(job, refs, started) {
-  const reply = job.reply || '';
-  const secs = ((job.finished || Date.now() / 1000) - started);
-  finishAssistant(refs, reply, {meta: `Cyber Agent · ${fmtTime(Date.now() / 1000)} · ${secs.toFixed(1)}s`, events: job.events || []});
-  setBusy(false);
-  S.jobId = null;
-  if (job.session_id) S.sessionId = job.session_id;
-  const aid = job.assessment_id || '';
-  if (aid && (reply.startsWith('Done. Assessment') || reply.includes('finding(s)'))) {
-    const actions = document.createElement('div');
-    actions.className = 'msg-actions';
-    actions.innerHTML = `<button class="btn btn-sm" data-open-findings="${esc(aid)}">View findings (${esc(aid)})</button>
-      <button class="btn btn-sm" data-open-report="${esc(aid)}">Open report ↗</button>
-      <button class="btn btn-sm" data-open-tasks="${esc(aid)}">Task timeline</button>`;
-    refs.answer.appendChild(actions);
+async function finalizeDone(j, job) {
+  const reply = j.reply || '';
+  const started = job.started;
+  const secs = ((j.finished || Date.now() / 1000) - started);
+  const sid = j.session_id || job.sessionId || '';
+  const onThisConversation = currentConvKey() === job.key;
+  const visible = !!job.refs && onThisConversation;
+  if (visible) {
+    finishAssistant(job.refs, reply, {meta: `Cyber Agent · ${fmtTime(Date.now() / 1000)} · ${secs.toFixed(1)}s`, events: j.events || []});
+    if (job.key !== sid && sid) { S.sessionId = sid; S.pendingKey = ''; }
+    const aid = j.assessment_id || '';
+    if (aid && (reply.startsWith('Done. Assessment') || reply.includes('finding(s)'))) {
+      const actions = document.createElement('div');
+      actions.className = 'msg-actions';
+      actions.innerHTML = `<button class="btn btn-sm" data-open-findings="${esc(aid)}">View findings (${esc(aid)})</button>
+        <button class="btn btn-sm" data-open-report="${esc(aid)}">Open report ↗</button>
+        <button class="btn btn-sm" data-open-tasks="${esc(aid)}">Task timeline</button>`;
+      job.refs.answer.appendChild(actions);
+    }
+    if (reply.startsWith('Before I scan ')) {
+      setQuickReplies([
+        {label: "✓ I'm authorized — scan it", send: 'yes'},
+        {label: 'Cancel', secondary: true, send: ''},
+      ]);
+    } else if (reply.includes("Permission mode is 'ask'")) {
+      setQuickReplies([
+        {label: '✓ Yes, proceed', send: 'yes'},
+        {label: 'Cancel', secondary: true, send: ''},
+      ]);
+    } else if (aid || (S.sessionId && reply.match(/finding/i))) {
+      setQuickReplies([
+        {label: 'Explain the top finding', send: 'Explain the top finding in simple terms'},
+        {label: 'How do I exploit it? (authorized lab)', send: 'How can I exploit the top finding in this authorized lab?'},
+        {label: 'How do I fix it?', send: 'How do I fix the top finding?'},
+        {label: 'Give me the report', send: 'what did you find?', secondary: true},
+      ]);
+    } else {
+      setQuickReplies([]);
+    }
+    setBusy(false);
+    scrollChat();
+  } else if (onThisConversation) {
+    if (job.key !== sid && sid) { S.sessionId = sid; S.pendingKey = ''; }
+    setBusy(false);
   }
-  if (reply.startsWith('Before I scan ')) {
-    setQuickReplies([
-      {label: "✓ I'm authorized — scan it", send: 'yes'},
-      {label: 'Cancel', secondary: true, send: ''},
-    ]);
-  } else if (reply.includes("Permission mode is 'ask'")) {
-    setQuickReplies([
-      {label: '✓ Yes, proceed', send: 'yes'},
-      {label: 'Cancel', secondary: true, send: ''},
-    ]);
-  } else if (aid || (S.sessionId && reply.match(/finding/i))) {
-    setQuickReplies([
-      {label: 'Explain the top finding', send: 'Explain the top finding in simple terms'},
-      {label: 'How do I exploit it? (authorized lab)', send: 'How can I exploit the top finding in this authorized lab?'},
-      {label: 'How do I fix it?', send: 'How do I fix the top finding?'},
-      {label: 'Give me the report', send: 'what did you find?', secondary: true},
-    ]);
-  } else {
-    setQuickReplies([]);
-  }
+  delete S.running[job.key];
   refreshSessions();
-  try {
-    const st = await api('/api/state' + (S.sessionId ? '?session_id=' + encodeURIComponent(S.sessionId) : ''));
-    S.state = st; S.models = st.models; S.assessments = st.assessments || [];
-    renderSidebar(); renderBadges(); renderTodos(st.todos || []);
-  } catch (e) { /* ignore */ }
-  renderSelectors();
-  if (S.route === 'models') renderModelsPage();
-  scrollChat();
+  if (onThisConversation) {
+    try {
+      const st = await api('/api/state' + (S.sessionId ? '?session_id=' + encodeURIComponent(S.sessionId) : ''));
+      S.state = st; S.models = st.models; S.assessments = st.assessments || [];
+      renderSidebar(); renderBadges(); renderTodos(st.todos || []);
+    } catch (e) { /* ignore */ }
+    renderSelectors();
+    if (S.route === 'models') renderModelsPage();
+  } else {
+    try {
+      const st = await api('/api/state');
+      S.state = st; S.models = st.models; S.assessments = st.assessments || [];
+      renderSidebar(); renderBadges();
+    } catch (e) { /* ignore */ }
+    toast('Agent turn finished in the background — reply saved');
+  }
 }
 
-function finalizeJobError(refs, message, started) {
-  const secs = ((Date.now() / 1000) - started);
-  finishAssistant(refs, message || 'Unknown error', {error: true, meta: `Error · ${secs.toFixed(1)}s`, busySeconds: secs});
-  setBusy(false);
-  S.jobId = null;
-  setQuickReplies([]);
+function finalizeJobError(job, message) {
+  const secs = ((Date.now() / 1000) - job.started);
+  const onThisConversation = currentConvKey() === job.key;
+  const visible = !!job.refs && onThisConversation;
+  if (visible) {
+    finishAssistant(job.refs, message || 'Unknown error', {error: true, meta: `Error · ${secs.toFixed(1)}s`, busySeconds: secs});
+    setQuickReplies([]);
+  }
+  delete S.running[job.key];
+  if (onThisConversation) setBusy(false);
   toast(message || 'Agent job failed', true);
 }
 
-function pollJob(jobId, refs, started) {
+function pollJob(job) {
   const tick = async () => {
-    if (S.jobId !== jobId) return;
-    let job;
+    if (!job || job.finished) return;
+    let j;
     try {
-      job = await api('/api/jobs/' + encodeURIComponent(jobId));
+      j = await api('/api/jobs/' + encodeURIComponent(job.jobId));
     } catch (e) {
-      finalizeJobError(refs, e.message, started);
+      job.finished = true;
+      finalizeJobError(job, e.message);
       return;
     }
-    renderJobEvents(refs, job.events || []);
-    if (job.status === 'running') {
-      S.pollTimer = setTimeout(tick, 420);
+    job.events = j.events || job.events || [];
+    if (job.refs && currentConvKey() === job.key) renderJobEvents(job.refs, job.events);
+    if (j.status === 'running') {
+      job.timer = setTimeout(tick, 420);
       return;
     }
-    if (job.status === 'done') await finalizeDone(job, refs, started);
-    else finalizeJobError(refs, job.error || 'Unknown error', started);
+    job.finished = true;
+    if (j.status === 'done') await finalizeDone(j, job);
+    else finalizeJobError(job, j.error || 'Unknown error');
   };
-  S.pollTimer = setTimeout(tick, 120);
+  job.timer = setTimeout(tick, 120);
 }
 
 function hideSlashPopup() {
@@ -550,7 +838,11 @@ function applySlashCommand(cmd) {
 }
 
 async function sendMessage(textOverride) {
-  if (S.busy) { toast('The agent is still working — wait for the current turn to finish.'); return; }
+  const key = currentConvKey();
+  if (S.running[key]) {
+    toast('The agent is still working in this conversation — wait for it to finish or switch to another conversation.');
+    return;
+  }
   const ta = $('#chat-input');
   const text = String(textOverride !== undefined ? textOverride : (ta ? ta.value : '')).trim();
   if (!text) return;
@@ -564,12 +856,17 @@ async function sendMessage(textOverride) {
   if (ta) { ta.value = ''; autoGrow(); }
   const refs = appendPending();
   const started = Date.now() / 1000;
+  const job = {jobId: '', key, sessionId: S.sessionId || '', started, userText: text,
+               events: [], refs, finished: false, timer: null};
+  S.running[key] = job;
   try {
     const res = await api('/api/chat', {method: 'POST', body: {session_id: S.sessionId, text}});
-    S.jobId = res.job_id;
-    pollJob(res.job_id, refs, started);
+    job.jobId = res.job_id;
+    if (res.session_id) job.sessionId = res.session_id;
+    pollJob(job);
   } catch (e) {
-    finalizeJobError(refs, e.message, started);
+    job.finished = true;
+    finalizeJobError(job, e.message);
   }
 }
 
@@ -1689,6 +1986,7 @@ function bindGlobalUI() {
       const res = await api('/api/history/clear', {method: 'POST', body: {}});
       const d = res.deleted || {};
       toast(`History cleared: ${d.sessions || 0} conversation(s), ${d.findings || 0} finding(s), ${d.assessments || 0} assessment(s)`);
+      cancelAllJobs();
       newConversation();
       try { await loadState(); } catch (e) { /* ignore */ }
       renderSessionsPage();
@@ -1753,6 +2051,25 @@ function bindGlobalUI() {
     if (f) { ev.preventDefault(); ev.stopPropagation(); window.openFindingsFor(f.dataset.openFindings); return; }
     const t = ev.target.closest('[data-open-tasks]');
     if (t) { ev.preventDefault(); ev.stopPropagation(); window.openTasksFor(t.dataset.openTasks); return; }
+    // copy button on fenced code blocks
+    const cp = ev.target.closest('.md-copy');
+    if (cp) {
+      ev.preventDefault(); ev.stopPropagation();
+      const box = cp.closest('.md-code');
+      const code = box ? box.querySelector('code') : null;
+      if (!code) return;
+      const text = code.textContent;
+      const done = () => { const old = cp.textContent; cp.textContent = 'Copied'; setTimeout(() => { cp.textContent = old; }, 1400); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => {});
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) {}
+        ta.remove();
+      }
+      return;
+    }
   });
 
   // selectors
@@ -1761,6 +2078,7 @@ function bindGlobalUI() {
     try {
       await api('/api/models/prefer', {method: 'POST', body: {name: selModel.value}});
       S.models.preferred = selModel.value;
+      (S.models.providers || []).forEach((p) => { p.preferred = p.name === selModel.value; });
       if (S.state) S.state.models.preferred = selModel.value;
       toast('Pinned preferred model: ' + selModel.value + ' (failover still applies)');
       renderSidebar();
@@ -1870,6 +2188,8 @@ function bindGlobalUI() {
       try {
         const res = await api('/api/sessions/' + encodeURIComponent(id), {method: 'DELETE'});
         toast('Conversation deleted' + (res.deleted_findings ? ' with ' + res.deleted_findings + ' finding(s)' : ''));
+        const rj = (S.running || {})[id];
+        if (rj) { rj.finished = true; if (rj.timer) clearTimeout(rj.timer); delete S.running[id]; }
         if (S.sessionId === id) newConversation();
         await refreshSessions();
         try { await loadState(); } catch (e) { /* ignore */ }

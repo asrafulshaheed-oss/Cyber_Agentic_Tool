@@ -988,3 +988,138 @@ def test_gui_env_and_registry_provider_edit_delete_restore(gui_server_env):
     assert code == 400 and "cannot be removed" in err["error"]
     code, err = _req(base, "POST", "/api/providers/update", {"kind": "mock", "name": "mock"})
     assert code == 400 and "cannot be edited" in err["error"]
+
+
+def test_gui_activated_profile_becomes_preferred_and_selectable(gui_server):
+    """A profile saved/activated from the GUI must show up as the selected model.
+
+    Regression: save_profile/activate_profile rebuilt the router with the *old*
+    preferred name, so the GUI selector kept pointing at the previous model and
+    the newly connected profile looked like it could not be selected.
+    """
+    base, tmp_path, stub = gui_server
+
+    stub.routes[("GET", "/v1/models")] = lambda rec: _ok(
+        {"data": [{"id": "stub-model-a", "context_length": 128000},
+                  {"id": "stub-model-b", "context_length": 64000}]})
+    stub.routes[("GET", "/props")] = lambda rec: _ok({"model_alias": "stub-model-a"})
+    stub.routes[("POST", "/v1/chat/completions")] = lambda rec: (
+        _sse([{"choices": [{"delta": {"content": "OK"}}]}]) if rec["body"].get("stream")
+        else _ok({"choices": [{"message": {"content": "OK"}}], "usage": {}}))
+
+    # A first profile, activated — becomes preferred.
+    code, r1 = _req(base, "POST", "/api/llm/profiles", {
+        "name": "alpha", "format": "openai", "model": "stub-model-a",
+        "base_url": stub.base + "/v1", "api_key": "sk-alpha-1111", "activate": True})
+    assert code == 200 and r1["ok"]
+    assert r1["active_profile"] == r1["profile"]["id"]
+
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert code == 200
+    assert m["preferred"] == "alpha", "activated profile should be pinned as preferred"
+    alpha = next(p for p in m["providers"] if p["name"] == "alpha")
+    assert alpha["preferred"] is True
+    assert alpha["active_profile"] is True
+    assert alpha["kind"] == "profile"
+    # The GUI selector lists every provider, so the profile must be present.
+    assert "alpha" in [p["name"] for p in m["providers"]]
+
+    # A second profile activated later takes over the selection.
+    code, r2 = _req(base, "POST", "/api/llm/profiles", {
+        "name": "beta", "format": "openai", "model": "stub-model-b",
+        "base_url": stub.base + "/v1", "api_key": "sk-beta-2222", "activate": True})
+    assert code == 200 and r2["ok"]
+
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == "beta"
+    beta = next(p for p in m["providers"] if p["name"] == "beta")
+    assert beta["preferred"] is True and beta["active_profile"] is True
+    assert next(p for p in m["providers"] if p["name"] == "alpha")["preferred"] is False
+
+    # Explicit activation of an existing profile also re-pins it.
+    code, act = _req(base, "POST", "/api/llm/profiles/active", {"id": r1["profile"]["id"]})
+    assert code == 200 and act["ok"]
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == "alpha"
+    assert next(p for p in m["providers"] if p["name"] == "alpha")["preferred"] is True
+
+    # A manual pin via /api/models/prefer still wins over the active profile.
+    code, pref = _req(base, "POST", "/api/models/prefer", {"name": "mock"})
+    assert code == 200 and pref["preferred"] == "mock"
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == "mock"
+
+
+def test_gui_profile_rename_and_delete_keep_preferred_in_sync(gui_server):
+    """Renaming a pinned profile updates the pin; deleting it clears the stale pin."""
+    base, tmp_path, stub = gui_server
+    stub.routes[("GET", "/v1/models")] = lambda rec: _ok(
+        {"data": [{"id": "stub-model-a", "context_length": 128000}]})
+    stub.routes[("GET", "/props")] = lambda rec: _ok({"model_alias": "stub-model-a"})
+
+    code, r = _req(base, "POST", "/api/llm/profiles", {
+        "name": "orig", "format": "openai", "model": "stub-model-a",
+        "base_url": stub.base + "/v1", "api_key": "sk-orig-1111", "activate": True})
+    assert code == 200 and r["ok"]
+    pid = r["profile"]["id"]
+
+    # Rename the pinned profile via edit -> preferred follows the new name.
+    code, upd = _req(base, "POST", "/api/llm/profiles", {
+        "id": pid, "name": "renamed", "format": "openai", "model": "stub-model-a",
+        "base_url": stub.base + "/v1", "api_key": ""})
+    assert code == 200 and upd["profile"]["name"] == "renamed"
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == "renamed"
+    assert next(p for p in m["providers"] if p["name"] == "renamed")["preferred"] is True
+    assert not any(p["name"] == "orig" for p in m["providers"])
+
+    # Deleting the pinned profile clears the stale pin.
+    code, dele = _req(base, "POST", "/api/llm/profiles/delete", {"id": pid})
+    assert code == 200 and dele["ok"]
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == ""
+    assert not any(p["preferred"] for p in m["providers"])
+
+
+def test_gui_quick_connect_model_is_preferred_and_selectable(gui_server):
+    """A server connected from the GUI quick-connect form is pinned + selectable."""
+    base, tmp_path, stub = gui_server
+
+    stub.routes[("GET", "/v1/models")] = lambda rec: _ok(
+        {"data": [{"id": "stub-model-a", "context_length": 128000}]})
+    stub.routes[("GET", "/props")] = lambda rec: _ok({"model_alias": "stub-model-a"})
+    stub.routes[("POST", "/v1/chat/completions")] = lambda rec: (
+        _sse([{"choices": [{"delta": {"content": "OK"}}]}]) if rec["body"].get("stream")
+        else _ok({"choices": [{"message": {"content": "OK"}}], "usage": {}}))
+
+    code, conn = _req(base, "POST", "/api/models/connect", {
+        "url": stub.base + "/v1", "name": "quick-model", "api_key": "sk-quick-3333"})
+    assert code == 200 and conn["ok"]
+    assert conn["models"]["preferred"] == "quick-model"
+    q = next(p for p in conn["models"]["providers"] if p["name"] == "quick-model")
+    assert q["preferred"] is True
+    assert q["kind"] == "registry" and q["editable"] is True
+
+    code, m = _req(base, "GET", "/api/models?force=1")
+    assert m["preferred"] == "quick-model"
+    assert "quick-model" in [p["name"] for p in m["providers"]]
+
+
+def test_gui_static_assets_ship_markdown_renderer(gui_server):
+    """The GUI bundle must ship the markdown renderer with table/hr support.
+
+    Regression: the chat bubble used a minimal renderer that left GFM tables
+    and horizontal rules visible as raw markdown noise.
+    """
+    base, tmp_path, stub = gui_server
+    code, html = _req(base, "GET", "/static/app.js")
+    assert code == 200
+    js = html if isinstance(html, str) else html.decode()
+    assert "renderMdChunk" in js
+    assert "renderTable" in js
+    assert "md-table-wrap" in js
+    assert "<hr>" in js
+    assert "md-code-lang" in js
+    # The old renderer had no table support at all.
+    assert "isTableSep" in js
+

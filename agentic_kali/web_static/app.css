@@ -240,13 +240,38 @@ html[data-theme="dark"] .pill-select select option { background: var(--card); }
 .msg-card p { margin: 0 0 8px; }
 .msg-card p:last-child { margin-bottom: 0; }
 .msg-card h1, .msg-card h2, .msg-card h3, .msg-card h4 { margin: 10px 0 6px; font-size: 14px; }
+.msg-card h1 { font-size: 16px; }
+.msg-card h2 { font-size: 15px; }
+.msg-card h3 { font-size: 14px; }
+.msg-card h5, .msg-card h6 { margin: 8px 0 4px; font-size: 12.5px; color: var(--text2); }
 .msg-card ul, .msg-card ol { margin: 4px 0 8px; padding-left: 20px; }
 .msg-card li { margin: 2px 0; }
+.msg-card li > ul, .msg-card li > ol { margin: 2px 0; }
+.msg-card hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+.msg-card blockquote { margin: 8px 0; padding: 4px 0 4px 11px; border-left: 3px solid var(--accent); color: var(--text2); }
+.msg-card blockquote p:last-child { margin-bottom: 0; }
+.msg-card del { opacity: .65; }
+.msg-card a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.msg-card img { max-width: 100%; border-radius: 8px; margin: 6px 0; }
+.msg-card li.md-task, .msg-card span.md-task { list-style: none; }
+.msg-card span.md-task { display: inline-flex; align-items: baseline; gap: 6px; }
+.msg-card li.md-task input, .msg-card span.md-task input { margin-right: 0; accent-color: var(--accent); }
 .msg-card pre { background: #141416; color: #e4e4e7; padding: 10px 12px; border-radius: 9px; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; margin: 8px 0; }
 .msg-card code { background: rgba(107, 52, 219, .08); color: var(--accent); padding: 1px 4px; border-radius: 4px; font-family: var(--mono); font-size: 11.8px; }
 .msg-card pre code { background: transparent; color: inherit; padding: 0; }
-.msg-card table { border-collapse: collapse; margin: 8px 0; font-size: 12px; width: 100%; }
-.msg-card th, .msg-card td { border: 1px solid var(--border); padding: 4px 7px; text-align: left; }
+/* fenced code block with language tag + copy button */
+.msg-card .md-code { position: relative; margin: 8px 0; }
+.msg-card .md-code pre { margin: 0; padding: 24px 12px 10px; }
+.msg-card .md-code-lang { position: absolute; top: 0; right: 0; font-size: 10px; color: var(--muted); background: rgba(255,255,255,.04); border-radius: 0 9px 0 8px; padding: 2px 8px; font-family: var(--mono); }
+.msg-card .md-copy { position: absolute; top: 4px; left: 6px; font-size: 10px; color: var(--muted); background: rgba(255,255,255,.05); border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; cursor: pointer; opacity: 0; transition: opacity .12s; }
+.msg-card .md-code:hover .md-copy { opacity: 1; }
+.msg-card .md-copy:hover { color: var(--text); border-color: var(--accent); }
+/* markdown tables */
+.msg-card .md-table-wrap { overflow-x: auto; margin: 8px 0; border-radius: 8px; }
+.msg-card table { border-collapse: collapse; margin: 0; font-size: 12px; width: 100%; }
+.msg-card th, .msg-card td { border: 1px solid var(--border); padding: 4px 7px; text-align: left; vertical-align: top; }
+.msg-card th { background: var(--surface2); font-weight: 600; color: var(--text2); white-space: nowrap; }
+.msg-card tbody tr:nth-child(even) { background: rgba(255,255,255,.015); }
 
 .composer-wrap { border-top: 1px solid var(--border-soft); padding: 10px 22px 12px; background: var(--main); }
 .composer {
@@ -396,8 +421,9 @@ html[data-theme="dark"] .badge.low { background: #2b3442; color: #cbd5e1; }
 
 /* ---------------- toast ---------------- */
 .toast {
-  position: fixed; right: 22px; bottom: 22px; background: #141416; color: #fff; padding: 10px 14px;
+  position: fixed; right: 22px; bottom: 96px; background: #141416; color: #fff; padding: 10px 14px;
   border-radius: 11px; font-size: 12.5px; box-shadow: 0 10px 30px rgba(0, 0, 0, .25); z-index: 999; max-width: 420px;
+  pointer-events: none;
 }
 .toast.error { background: #9f1239; }
 html[data-theme="dark"] .toast { background: #f4f4f5; color: #141416; }
@@ -504,3 +530,4 @@ html[data-theme="dark"] .toast.error { background: #9f1239; color: #fff; }
 .hidden-providers { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -6px 0 16px; }
 .hidden-providers[hidden] { display: none; }
 .hidden-providers code { background: var(--surface2); border-radius: 5px; padding: 1px 5px; font-family: var(--mono); font-size: 11px; }
+.ci-working { color: var(--accent); font-weight: 600; }

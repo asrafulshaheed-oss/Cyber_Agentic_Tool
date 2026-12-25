@@ -92,6 +92,14 @@ The chat is a real conversation between you and the AI agent, like Crush-Colab/O
 - Offline (mock provider) the agent still answers follow-ups deterministically from the stored findings
   (explanation, PoC/payload, fix). See `benchmark_logs/live_chat_explain.txt` and `live_chat_exploit.txt` for real
   DeepSeek follow-up answers about the Juice Shop SQLi/login and `/ftp/` findings.
+- **Conversations are independent.** You can switch to another conversation (or start a new one) while the agent is
+  still working in the current one — the turn keeps running in the background and its pending card re-attaches when
+  you come back. The conversation list marks running conversations with **● working…**, and a toast tells you when a
+  background turn finishes. Each conversation has its own job/queue, so a slow scan never blocks other chats.
+- **Clean markdown output** — assistant replies render GFM tables, headings, nested/task lists, blockquotes,
+  horizontal rules, links/images and fenced code blocks (with a language tag and **Copy** button) instead of raw
+  `|`, `---` or ```` ``` ```` noise. All model/page text is HTML-escaped before rendering and links are restricted
+  to safe schemes (`http(s)`, `mailto`, `#`, relative), so reply content cannot inject HTML or `javascript:` links.
 
 ### Slash commands (type `/` in the chat box — an autocomplete palette appears)
 
@@ -139,7 +147,9 @@ format/endpoint/proxy route is unchanged.
 5. Click **⇣ Fetch models** to load the endpoint's model list (or keep the preset id), then **⚡ Test connection** —
    you should see `✓ Connected in … ms · model … · reply: “…”`.
 6. Click **Save** (the first profile auto-activates) or **Save & activate**. The active profile heads the failover
-   pool; set **Pool priority** on backups and add as many providers as you like.
+   pool and is **pinned as the preferred model**, so the top-bar **Model** selector immediately shows and uses it
+   (you can also pick it manually there or with **★ Use this model**). Set **Pool priority** on backups and add as
+   many providers as you like. Renaming or deleting the pinned profile keeps the pin in sync.
 
 | Provider | Format | Base URL | Example model |
 |---|---|---|---|
@@ -379,7 +389,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # 74 tests, offline, no network/keys needed (~18 s)
+python3 -m pytest tests -q                 # 78 tests, offline, no network/keys needed (~21 s)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks                 # cache + 1000-task DAG micro-benchmarks
 ```

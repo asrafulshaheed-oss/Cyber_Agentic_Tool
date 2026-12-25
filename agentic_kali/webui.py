@@ -590,8 +590,13 @@ class WebUIService:
             self._assert_name_free(cand_name, kind="profile",
                                    profile_id=(existing.id if existing else ""))
         profile = self.profile_store.upsert(payload)
+        # Keep the preferred pin in sync when the pinned profile is renamed.
+        if existing and self.preferred == existing.name and profile.name != existing.name:
+            self.preferred = profile.name
         if payload.get("activate") or not self.profile_store.active_id():
             self.profile_store.activate(profile.id)
+            # Auto-pin the newly activated profile so the GUI selector reflects it.
+            self.preferred = profile.name
         self._rebuild_routers(prefer=self.preferred or None)
         return {"ok": True, "profile": profile.public(),
                 "profiles": self._public_profiles(),
@@ -600,14 +605,19 @@ class WebUIService:
 
     def delete_profile(self, profile_id: str) -> dict:
         pid = str(profile_id or "").strip()
+        existing = self.profile_store.get(pid)
         if not self.profile_store.remove(pid):
             raise KeyError(f"profile not found: {pid}")
+        if existing and self.preferred == existing.name:
+            self.preferred = ""
         self._rebuild_routers(prefer=self.preferred or None)
         return {"ok": True, "deleted": pid, "profiles": self._public_profiles(),
                 "active_profile": self.profile_store.active_id(), "pool": self.pool_status()}
 
     def activate_profile(self, profile_id: str) -> dict:
         profile = self.profile_store.activate(str(profile_id or "").strip())
+        # Pin preferred to the activated profile so the GUI selector reflects it.
+        self.preferred = profile.name
         self._rebuild_routers(prefer=self.preferred or None)
         return {"ok": True, "active": profile.id, "profile": profile.public(),
                 "profiles": self._public_profiles(), "pool": self.pool_status()}
