@@ -1,0 +1,23 @@
+previously I told my ai agent : /home/kali/Documents/Project_Security/Extra/now.txt
+now project need improvement.
+
+ 
+Your task is to improve the projects. 
+
+/home/kali/Documents/Project_Security/Extra/
+first read all files there . 
+then analyze the whole directory  /home/kali/Documents/Project_Security/
+try to understand the both project Artex and Cyber_Agentic_Tool first 
+analyze everything of them and specially read : both README.md for both projects 
+and then work on . Improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/
+improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  according to : '/home/kali/Documents/Project_Security/Extra/next1.md'  '/home/kali/Documents/Project_Security/Extra/next2.md' '/home/kali/Documents/Project_Security/Extra/next3.md'
+
+don't forget to update progress at least every 5 to 10 minutes 
+double check for any bugs or possible issues  before final. 
+
+ask user if you have any doubt. 
+you may need to  update github repo and before that update README.md first : /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/ only 
+but ask the permission of user first .
+
+don't forget to update progress at least every 5 to 10 minutes 
+double check for any bugs or possible issues  before final. 
