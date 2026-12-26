@@ -105,3 +105,23 @@ Legend: ✅ implemented and tested · ◐ adapted/partial with documented differ
 ARTEX screenshots and Crush-Colab README were used for **design reference only**. No ARTEX (AGPL-3.0) or
 Crush code was copied; the GUI, web engine and agent logic are clean-room Python. Websearch/webfetch
 providers are the OpenCode-style system in `agentic_kali/research.py`; Crash Club web code is never imported.
+
+
+## Review-driven improvements (session 2)
+
+- **Reliability**: Python 3.11 f-string compatibility fix; progress tracker counts evidence
+  rows, graph changes, verified/terminal findings, completed hypotheses, coverage growth and
+  persistent assets; planner emits `planner_progress` events and avoids false exhaustion.
+- **LLM Chief Planner**: advisory strategic intent proposals over the model router, strictly
+  validated by deterministic code (typed kinds, scope, known finding IDs, payload allowlist,
+  bypass-key stripping, bounded count/priority); deterministic lifecycle intents and
+  conclusions remain authoritative; automatic deterministic fallback.
+- **Sandbox/egress hardening**: seccomp-bpf deny-list + inet socket block, Landlock
+  confinement on the degraded rlimit tier, best-effort cgroup v2, isolation level reporting,
+  startup self-test, recording-proxy env injection for sandboxed HTTP tools, approval-required
+  raw-socket tool class, classifier hardening for combined shell flags and command wrappers.
+- **Evidence intelligence**: local-CA HTTPS MITM recording proxy, cookie import + headless
+  Chromium CDP session capture, independent replay-based EvidenceValidator, dual-graph
+  anchors + prior-asset reuse.
+- **Ecosystem**: optional GPG signature verification for portable tools, memory provenance/
+  confidence/expiry/dedupe/target isolation, outcome metrics, adversarial test suite in CI.

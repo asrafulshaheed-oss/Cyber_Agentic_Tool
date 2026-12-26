@@ -93,7 +93,9 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 | Scope gate / target confirmation / PrivilegeGuard | Preserved and strengthened; no bypass flag added; new autonomy routes go through the same `PolicyEngine`, scope and approval model | ✅ |
 | Secret masking | Masking at write time in traffic blobs, evidence, reports, audit; MCP result redaction | ✅ |
 | UI: graph, todolist, traces, traffic, approvals, tools, retest, budgets | Browser GUI views **Autonomy** (graph/todolist/intents/budget/approvals/lifecycle/egress denials), **Traces & Traffic** (search + exchange viewer), **Extensions**, **Tools → Portable tool manager**, **Findings → Evidence replay** (`/findings/<id>/evidence`), plus existing Chat/Tasks/Findings/Sessions/Models/Stats | ✅ |
-| Web UI browser automation / CDP | Not implemented — no browser automation dependency; auth sessions partial as noted | — |
+| Web UI browser automation / CDP | `auth_sessions.py`: headless Chromium launched through the recording proxy, cookies captured over CDP with a stdlib WebSocket client; cookie export import (Netscape/JSON) wired into `HttpSession`, planner probes and replay | ✅ |
+| LLM Chief Planner | `chief_planner.py`: optional advisory strategic planner over `ctx.router`; deterministic validation (typed intents, scope, known findings, bypass-key stripping), deterministic lifecycle floor + authoritative conclusions, fallback on timeout/error/invalid JSON/mock-only | ✅ (Cyber design) |
+| Outcome metrics | `metrics.py`: time-to-first-discovery, time-to-first-verified, reproduction rate, duplicate investigation rate, requests/tokens per verified finding, RSS/CPU, recoveries; stored in finalize result + `metrics` trace | ✅ (Cyber design) |
 
 ## 8. Testing, CI, performance
 
@@ -103,17 +105,18 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 | Local mock vulnerable app integration (recon → find → prove with recorded traffic → verified → retest → report, no Docker) | ✅ `test_planner_integration_vuln_lab_proved_lifecycle_and_report` |
 | Kill process mid-task + resume | ✅ `test_planner_resume_after_process_kill` |
 | Offline operation | ✅ full suite runs with `AGENTIC_KALI_OFFLINE=1` |
-| Adversarial sandbox escape / egress bypass / unconfirmed target | ✅ covered in `test_sandbox.py`, `test_egress_guard.py`, `test_tool_manager.py`, existing scope tests |
+| Adversarial sandbox escape / egress bypass / unconfirmed target | ✅ `tests/test_adversarial.py`: fs read/write escape, dangerous syscalls, socket egress (strong + degraded rlimit backends), backend-downgrade regression, metadata/DNS-rebinding/proxy denials, LLM + direct-worker scope expansion, classifier chaining (`bash -lc`, `env`, `command`, `timeout`, `xargs`), LLM bypass keys, tool tamper/TOCTOU |
+| LLM chief planner / progress / evidence / memory / GPG / metrics tests | ✅ `test_chief_planner.py`, `test_progress.py`, `test_evidence_intel.py`, `test_memory.py`, `test_gpg_tools.py`, `test_metrics.py` |
 | CI workflow (lint, unit tests, offline integration) | ✅ `.github/workflows/ci.yml` |
 | Measured performance docs | ✅ `docs/BENCHMARK_RESULTS.md`, `docs/PERFORMANCE_ARCHITECTURE.md`, `docs/ALGORITHM_COMPLEXITY.md` |
 
 ## Known limitations (honest list)
 
-1. **TLS interception of third-party clients**: own HTTP/HTTPS client traffic is captured directly; external tools routed through the proxy have CONNECT tunnels policy-checked/logged but not decrypted (no generated CA).
+1. **TLS interception**: local CA + per-host leaf certificates implemented in `RecordingProxy` (`mitm=True`) using the `openssl` CLI; records allowlisted HTTPS CONNECT exchanges. Requires `openssl`; without it the proxy falls back to allowlist-checked tunnel logging (never open). Upstream TLS verification uses system CAs unless an explicit `upstream_ca` is supplied.
 2. **Portable manifest pins**: no checksum was fabricated; operator must supply verified pins via override before install is enabled.
-3. **cgroup v2 / bwrap seccomp**: rlimits + namespaces + cap drop + timeout/process-group kill are always enforced; cgroup delegation and bwrap seccomp-fd injection are not automatic.
-4. **Authenticated sessions / browser takeover**: schema + store methods exist; cookie/header import into the HTTP client and CDP browser automation are not wired.
-5. **GPG signature verification**: sha256 + HTTPS host allowlist only.
+3. **cgroup v2 / seccomp / Landlock**: seccomp-bpf (deny-list + inet-socket block for `network=False`) and Landlock (rlimit tier) are applied when the kernel supports them; cgroup v2 limits are applied only when a writable delegated cgroup is available; isolation level (`strong`/`medium`/`degraded`) is reported per run and verified by a startup self-test.
+4. **Authenticated sessions / browser takeover**: cookie export import (Netscape/JSON) and headless Chromium CDP capture are wired into `HttpSession`, planner probes and replay; live browser capture requires Chromium installed.
+5. **GPG signature verification**: optional per manifest entry (`signature_url`, `gpg_key_url`, `gpg_key_fingerprint`); verified in an isolated temporary keyring via `gpg` before extraction; requires `gpg` installed. Entries without signature fields still rely on the sha256 pin + HTTPS host allowlist.
 6. **Multi-node / distributed workers**: intentionally single-host (local-first constraint).
 7. **Privileged (sudo) execution containment tier**: unprivileged user-namespace backends cannot execute a setuid `sudo` binary, so the interactive sudo path uses `SandboxRunner.run_interactive` (rlimit tier: scrubbed env, private scratch cwd/HOME/TMPDIR, rlimits, new process group, timeout kill, TTY inherited, output never captured). All non-sudo tools still use the strongest namespace backend.
 8. **Password handling**: by design there is no application password-collection dialog and no `sudo -S`; authentication is owned entirely by the OS `sudo` prompt on the operator's terminal. Headless/API runs skip rung 3 (and package installs) and proceed to alternatives.

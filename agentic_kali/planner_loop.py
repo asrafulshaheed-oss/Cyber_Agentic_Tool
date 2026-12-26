@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 
 from .agents import HANDLERS, Context, _capture_evidence_for_finding, _validate_host_arg
 from .dag import Task, TaskGraph, TaskStatus
+from .execution import RAW_SOCKET_TOOLS
+from .progress import HYPOTHESIS_TERMINAL, ProgressMetrics, progress_reasons
 from .security import wrap_untrusted
 
 INTENT_KINDS = ("recon", "probe", "exploit_attempt", "verify", "retest",
@@ -105,6 +107,10 @@ class WakeSnapshot:
     approvals: list[dict]
     memory: list[dict] = field(default_factory=list)
     skills: list[dict] = field(default_factory=list)
+    evidence_count: int = 0
+    completed_hypotheses: int = 0
+    coverage: dict = field(default_factory=dict)
+    assets: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -121,6 +127,10 @@ class WakeSnapshot:
             "budget": self.budget, "approvals_pending": sum(
                 1 for a in self.approvals if a.get("status") == "pending"),
             "memory_notes": len(self.memory), "skills": [s.get("name") for s in self.skills],
+            "evidence_count": self.evidence_count,
+            "completed_hypotheses": self.completed_hypotheses,
+            "coverage": dict(self.coverage),
+            "asset_count": len(self.assets),
         }
 
 
@@ -139,6 +149,7 @@ class AutonomousLoop:
         # Per-worker wall-clock cap (0 = rely on the task wall-clock budget).
         self.worker_timeout = max(0.0, float(worker_timeout or 0.0))
         self.stop_reason = ""
+        self._chief_planner = None
         try:
             self.ctx.on_event = self.on_event
         except Exception:
@@ -155,11 +166,15 @@ class AutonomousLoop:
         if not targets:
             raise ValueError("at least one target is required")
         aid = self.ctx.store.create_assessment(objective, {"targets": targets})
-        return await self._drive(aid, objective, targets, max_turns=max_turns,
-                                 max_tool_calls=max_tool_calls, max_tokens=max_tokens,
-                                 max_requests=max_requests, max_wall_s=max_wall_s,
-                                 no_bootstrap=no_bootstrap, rate_per_sec=rate_per_sec,
-                                 host_concurrency=host_concurrency, fresh=True)
+        proxy = await self._start_recording_proxy(aid)
+        try:
+            return await self._drive(aid, objective, targets, max_turns=max_turns,
+                                     max_tool_calls=max_tool_calls, max_tokens=max_tokens,
+                                     max_requests=max_requests, max_wall_s=max_wall_s,
+                                     no_bootstrap=no_bootstrap, rate_per_sec=rate_per_sec,
+                                     host_concurrency=host_concurrency, fresh=True)
+        finally:
+            await self._stop_recording_proxy(proxy)
 
     async def resume(self, aid: str, *, no_bootstrap: bool = True, **budget) -> dict:
         """Continue a persisted assessment after restart / approval decision."""
@@ -174,11 +189,58 @@ class AutonomousLoop:
         objective = payload.get("objective") or a.get("objective") or "assessment"
         targets = payload.get("targets") or (a.get("scope") or {}).get("targets") or []
         # Crash recovery: any intent left running is requeued (idempotent workers).
+        requeued = 0
         for it in self.ctx.store.list_intents(ptid, status="running"):
             self.ctx.store.set_intent_status(it["id"], "queued", error="requeued after restart")
+            requeued += 1
+        if requeued:
+            payload["recoveries"] = int(payload.get("recoveries") or 0) + requeued
+            self.ctx.store.put_task(aid, {
+                "task_id": ptid, "agent_type": "planner", "objective": objective[:400],
+                "status": "running", "payload": payload, "attempts": 0, "goal": objective[:400]})
         self.ctx.store.set_assessment_status(aid, "running")
-        return await self._drive(aid, objective, list(targets), no_bootstrap=no_bootstrap,
-                                 fresh=False, **budget)
+        proxy = await self._start_recording_proxy(aid)
+        try:
+            return await self._drive(aid, objective, list(targets), no_bootstrap=no_bootstrap,
+                                     fresh=False, **budget)
+        finally:
+            await self._stop_recording_proxy(proxy)
+
+    async def _start_recording_proxy(self, aid: str):
+        """Start a per-assessment recording egress proxy for sandboxed tools."""
+        sup = getattr(self.ctx, "supervisor", None)
+        traffic = getattr(self.ctx, "traffic", None)
+        egress = getattr(self.ctx, "egress", None)
+        if sup is None or traffic is None or egress is None:
+            return None
+        try:
+            from .traffic import RecordingProxy
+            proxy = RecordingProxy(traffic, egress, getattr(self.ctx, "governor", None),
+                                   assessment_id=aid, task_id=planner_task_id(aid),
+                                   source="sandbox-proxy", mitm=True)
+            await proxy.start()
+            if hasattr(sup, "set_proxy"):
+                sup.set_proxy(proxy.url, ca_bundle=getattr(proxy, "ca_cert_path", ""))
+            self._recording_proxy = proxy
+            self._emit("egress_proxy", f"recording proxy on {proxy.url}")
+            return proxy
+        except Exception as e:
+            self._emit("egress_proxy", f"recording proxy unavailable: {type(e).__name__}: {e}"[:200])
+            return None
+
+    async def _stop_recording_proxy(self, proxy) -> None:
+        if proxy is None:
+            return
+        try:
+            sup = getattr(self.ctx, "supervisor", None)
+            if hasattr(sup, "set_proxy"):
+                sup.set_proxy("")
+        except Exception:
+            pass
+        try:
+            await proxy.close()
+        except Exception:
+            pass
 
     @staticmethod
     def task_id_for(aid: str) -> str:
@@ -264,20 +326,34 @@ class AutonomousLoop:
             self._resolve_approval_waiters(aid, ptid)
 
             snap = self._snapshot(aid, ptid, objective, targets)
-            sig = self._progress_signature(snap)
+            metrics = self._progress_metrics(snap)
+            sig = metrics.signature()
+            prev_metrics = None
+            raw_prev = payload.get("last_metrics")
+            if isinstance(raw_prev, dict):
+                try:
+                    prev_metrics = ProgressMetrics(**raw_prev)
+                except Exception:
+                    prev_metrics = None
             if sig == last_sig:
                 no_progress += 1
+                self._emit("planner_progress", f"wake {wakeups}: no durable progress "
+                                               f"(stall {no_progress}/{self.max_no_progress})")
             else:
                 no_progress = 0
                 last_sig = sig
+                reasons = progress_reasons(prev_metrics, metrics)
+                if reasons and reasons != ["initial-snapshot"]:
+                    self._emit("planner_progress", f"wake {wakeups}: progress " + ", ".join(reasons))
             self._sync_todo(snap)
-            payload.update({"wakeups": wakeups, "no_progress": no_progress, "last_sig": last_sig})
+            payload.update({"wakeups": wakeups, "no_progress": no_progress, "last_sig": last_sig,
+                            "last_metrics": metrics.to_dict()})
             self._persist_state(aid, ptid, objective, payload)
             self._emit("planner_wake", f"wake {wakeups}: {len(snap.findings)} finding(s), "
                                        f"{len(snap.graph.get('nodes') or [])} node(s), "
                                        f"budget {self._budget_line(snap.budget)}")
 
-            specs = self._plan(snap, no_progress)
+            specs = await self._plan_async(snap, no_progress, aid=aid, ptid=ptid)
             for spec in specs:
                 if spec.get("kind") not in INTENT_KINDS:
                     continue
@@ -483,6 +559,29 @@ class AutonomousLoop:
             skills = load_planner_skills(getattr(self.ctx, "settings", None), objective, targets, limit=5)
         except Exception:
             pass
+        try:
+            hyp = store.hypothesis_counts(ptid)
+            completed_hyp = sum(v for k, v in hyp.items() if k in HYPOTHESIS_TERMINAL)
+        except Exception:
+            completed_hyp = 0
+        try:
+            evidence_count = store.evidence_count(aid)
+        except Exception:
+            evidence_count = 0
+        try:
+            coverage = store.coverage_counts(aid)
+        except Exception:
+            coverage = {}
+        assets: list[dict] = []
+        seen_assets: set[str] = set()
+        for t in targets:
+            try:
+                for a in store.list_assets(t, limit=200):
+                    if a.get("id") not in seen_assets:
+                        seen_assets.add(a.get("id"))
+                        assets.append(a)
+            except Exception:
+                pass
         return WakeSnapshot(
             assessment_id=aid, task_id=ptid, objective=objective, targets=list(targets),
             graph=graph, todolist=store.list_todo(ptid),
@@ -490,21 +589,22 @@ class AutonomousLoop:
             traces=store.list_traces(aid, limit=25), findings=findings,
             budget=store.get_budget(ptid) or {},
             approvals=store.list_approvals(task_id=ptid, limit=200),
-            memory=mem, skills=skills)
+            memory=mem, skills=skills,
+            evidence_count=evidence_count,
+            completed_hypotheses=completed_hyp,
+            coverage=coverage,
+            assets=assets)
+
+    @staticmethod
+    def _progress_metrics(snap: WakeSnapshot) -> ProgressMetrics:
+        return ProgressMetrics.from_snapshot(snap)
 
     @staticmethod
     def _progress_signature(snap: WakeSnapshot) -> str:
-        """Only durable knowledge counts as progress: graph edges/nodes,
-        evidence rows and verified findings (not traces/todos/intents)."""
-        g = snap.graph
-        verified = sum(1 for f in snap.findings if f.get("status") in VERIFIED_LIFECYCLE)
-        ev = 0
-        try:
-            # bubble up evidence count via findings links is noisy; use graph + findings.
-            pass
-        except Exception:
-            pass
-        return f"{len(g.get('nodes') or [])}:{len(g.get('edges') or [])}:{len(snap.findings)}:{verified}:{ev}"
+        """Only durable knowledge counts as progress: exploration graph
+        nodes/edges, evidence rows, finding lifecycle advancement, completed
+        hypotheses and coverage growth (never traces/todos/retries)."""
+        return ProgressMetrics.from_snapshot(snap).signature()
 
     def _budget_line(self, b: dict) -> str:
         if not b:
@@ -513,6 +613,69 @@ class AutonomousLoop:
                 f"tools {b.get('tool_calls_used', 0)}/{b.get('max_tool_calls', 0)} "
                 f"requests {b.get('requests_used', 0)}/{b.get('max_requests', 0)} "
                 f"tokens {b.get('tokens_used', 0)}/{b.get('max_tokens', 0)}")
+
+    async def _plan_async(self, snap: WakeSnapshot, no_progress: int, *,
+                          aid: str = "", ptid: str = "") -> list[dict]:
+        """Deterministic plan + advisory LLM Chief Planner (validated)."""
+        det = self._plan(snap, no_progress)
+        planner = self._chief_planner
+        if planner is None:
+            try:
+                from .chief_planner import ChiefPlanner
+                planner = ChiefPlanner.from_context(self.ctx)
+            except Exception:
+                planner = None
+            self._chief_planner = planner
+        if planner is None:
+            return det
+        store = self.ctx.store
+        try:
+            usage_before = int((store.usage_summary() or {}).get("total_tokens") or 0)
+        except Exception:
+            usage_before = 0
+        try:
+            decision = await planner.propose(snap, det, no_progress=no_progress)
+        except Exception as e:
+            self._emit("planner_llm_fallback", f"LLM planner error: {type(e).__name__}: {e}"[:240])
+            return det
+        if decision.source == "llm":
+            self._emit("planner_llm",
+                       f"LLM chief planner ({decision.provider}/{decision.model}) proposed "
+                       f"{len(decision.intents)} intent(s), dropped {len(decision.dropped)}")
+        attempted = (decision.source == "llm" or bool(decision.dropped) or
+                     decision.reason in ("llm timeout", "llm error", "llm invalid json",
+                                         "llm proposed no valid new intents"))
+        if attempted:
+            if decision.source != "llm":
+                self._emit("planner_llm_fallback", f"deterministic fallback: {decision.reason}")
+            if decision.dropped:
+                self._emit("planner_llm_rejected",
+                           "rejected LLM proposals: " + ", ".join(
+                               f"{d.get('kind') or '?'}:{d.get('reason')}" for d in decision.dropped[:6]))
+            try:
+                store.add_trace(
+                    aid, task_id=ptid, worker="chief-planner", kind="planner",
+                    tool="llm_chief_planner" if decision.source == "llm" else "deterministic_fallback",
+                    target=", ".join(snap.targets or [])[:300],
+                    status="ok" if decision.source == "llm" else "fallback",
+                    preview=(decision.reasoning or decision.reason)[:500],
+                    meta={"source": decision.source, "reason": decision.reason,
+                          "provider": decision.provider, "model": decision.model,
+                          "tokens": decision.tokens, "no_progress": no_progress,
+                          "intent_kinds": [s.get("kind") for s in decision.intents],
+                          "dropped": decision.dropped[:20]})
+            except Exception:
+                pass
+        try:
+            usage_after = int((store.usage_summary() or {}).get("total_tokens") or 0)
+            delta = usage_after - usage_before
+            if delta > 0:
+                store.increment_budget(ptid, tokens=delta)
+            elif decision.tokens:
+                store.increment_budget(ptid, tokens=decision.tokens)
+        except Exception:
+            pass
+        return decision.intents
 
     def _plan(self, snap: WakeSnapshot, no_progress: int) -> list[dict]:
         """Deterministic evidence-driven planner. Emits typed intents only."""
@@ -539,7 +702,9 @@ class AutonomousLoop:
                 continue
             payload = {"target": target, "url": target, "step_id": step,
                        "tools": ["curl", "dig", "nmap", "openssl", "nuclei"],
-                       "prior_traces": len(store.search_traces(target, aid=aid, limit=5))}
+                       "prior_traces": len(store.search_traces(target, aid=aid, limit=5)),
+                       "prior_assets": len([a for a in (getattr(snap, "assets", None) or [])
+                                            if a.get("target") == target])}
             out.append({"kind": "recon", "target": target,
                         "objective": f"Recon and assess {target}",
                         "priority": 1, "payload": payload})
@@ -606,6 +771,18 @@ class AutonomousLoop:
             seen_params: set[tuple[str, str]] = set()
             graph_nodes = (snap.graph.get("nodes") or [])
             param_nodes = [n for n in graph_nodes if n.get("kind") == "param"]
+            # Reuse persistent asset-graph knowledge from prior assessments:
+            # parameters discovered for this target before are proposed even
+            # if the current exploration graph has not rediscovered them yet.
+            known_keys = {str(n.get("node_key") or "") for n in param_nodes}
+            for a in (getattr(snap, "assets", None) or []):
+                if a.get("kind") == "param":
+                    k = str(a.get("key") or "")
+                    if k and k not in known_keys:
+                        param_nodes.append({"kind": "param", "node_key": k,
+                                            "data": a.get("data") or {},
+                                            "prior_asset": True})
+                        known_keys.add(k)
             budget_left = self.max_parallel - len(out)
             for pn in param_nodes:
                 key = str(pn.get("node_key") or "")
@@ -888,7 +1065,7 @@ class AutonomousLoop:
         if not argv:
             return False
         prog = argv[0].rsplit("/", 1)[-1]
-        if prog in ACTIVE_TOOLS:
+        if prog in ACTIVE_TOOLS or prog in RAW_SOCKET_TOOLS:
             return True
         if any(tok in _DANGEROUS_FLAGS for tok in argv[1:]):
             return True
@@ -962,6 +1139,36 @@ class AutonomousLoop:
             store.put_task(aid, row)
 
         await asyncio.gather(*(one(*s) for s in specs), return_exceptions=True)
+        # Record the actual isolation level + startup sandbox self-test and the
+        # pinned tool manifest hash so the run is reproducible/auditable.
+        try:
+            sandbox = getattr(getattr(self.ctx, "supervisor", None), "sandbox", None)
+            if sandbox is not None:
+                from .sandbox import self_test as _sbx_self_test
+                st = await _sbx_self_test(sandbox)
+                store.add_trace(
+                    aid, task_id=planner_task_id(aid), worker="sandbox", kind="isolation",
+                    tool="sandbox_self_test", target=", ".join(targets)[:300],
+                    status="ok" if st.get("ok") else "degraded",
+                    preview=(f"backend={st.get('backend')} isolation={st.get('isolation')} "
+                             f"degraded={st.get('degraded')} checks={st.get('checks')}"),
+                    meta={"isolation": st})
+                self._emit("sandbox_isolation",
+                           f"isolation={st.get('isolation')} backend={st.get('backend')} "
+                           f"degraded={st.get('degraded')} self_test={'ok' if st.get('ok') else 'FAIL'}")
+        except Exception as e:
+            self._emit("sandbox_isolation", f"self-test unavailable: {type(e).__name__}")
+        try:
+            tm = getattr(self.ctx, "tool_manager", None)
+            if tm is not None:
+                snap = tm.manifest_snapshot()
+                store.add_trace(
+                    aid, task_id=planner_task_id(aid), worker="planner", kind="tool_manifest",
+                    tool="manifest", target="", status="ok",
+                    preview=f"manifest_sha256={snap.get('manifest_sha256')} tools={len(snap.get('tools') or [])}",
+                    meta=snap)
+        except Exception:
+            pass
         try:
             store.upsert_asset(",".join(targets), "assessment", aid,
                                {"objective": objective, "targets": targets})
@@ -1196,6 +1403,7 @@ class AutonomousLoop:
                                  data={"url": res.get("url") or target})
         assets_target = target
         root_asset = store.upsert_asset(assets_target, "target", target, {"url": res.get("url") or target})
+        store.add_anchor(aid, root, root_asset, assets_target)
         pages = res.get("pages") or []
         for p in pages[:80]:
             url = str(p.get("url") or "")
@@ -1207,6 +1415,7 @@ class AutonomousLoop:
             a_ep = store.upsert_asset(assets_target, "endpoint", url,
                                       {"status": p.get("status"), "title": p.get("title", "")})
             store.add_asset_edge(assets_target, root_asset, a_ep, "discovers")
+            store.add_anchor(aid, ep, a_ep, assets_target)
         for fid in res.get("finding_ids") or []:
             f = store.get_finding(fid)
             if not f:
@@ -1218,10 +1427,17 @@ class AutonomousLoop:
             store.add_graph_edge(aid, root, ep, "discovers")
             parent = ep
             param = detail.get("param")
+            a_ep0 = store.upsert_asset(assets_target, "endpoint", ep_key, {"url": ep_key})
+            store.add_anchor(aid, ep, a_ep0, assets_target)
             if param:
                 pnode = store.ensure_node(aid, "param", f"{ep_key}#{param}", target=target,
                                           data={"param": param, "method": detail.get("method", "GET")})
                 store.add_graph_edge(aid, ep, pnode, "has_parameter")
+                a_param = store.upsert_asset(assets_target, "param", f"{ep_key}#{param}",
+                                             {"param": param, "url": ep_key,
+                                              "method": detail.get("method", "GET")})
+                store.add_asset_edge(assets_target, a_ep0, a_param, "has_parameter")
+                store.add_anchor(aid, pnode, a_param, assets_target)
                 parent = pnode
             fnode = store.ensure_node(aid, "finding", fid, target=str(f.get("asset") or target),
                                       data={"title": f.get("title"), "severity": f.get("severity"),
@@ -1232,6 +1448,7 @@ class AutonomousLoop:
             a_f = store.upsert_asset(assets_target, "finding", fid,
                                      {"title": f.get("title"), "severity": f.get("severity")})
             store.add_asset_edge(assets_target, a_ep, a_f, "has_finding", evidence_id=ev_id)
+            store.add_anchor(aid, fnode, a_f, assets_target)
 
     # ------------------------------------------------------------------
     # workers
@@ -1354,11 +1571,13 @@ class AutonomousLoop:
         root = store.ensure_node(aid, "target", root_target, target=root_target,
                                  data={"url": root_target})
         root_asset = store.upsert_asset(root_target, "target", root_target, {"url": root_target})
+        store.add_anchor(aid, root, root_asset, root_target)
         ep_key = asset or url
         ep = store.ensure_node(aid, "endpoint", ep_key, target=root_target, data={"url": ep_key})
         store.add_graph_edge(aid, root, ep, "discovers")
         a_ep = store.upsert_asset(root_target, "endpoint", ep_key, {"url": ep_key})
         store.add_asset_edge(root_target, root_asset, a_ep, "discovers")
+        store.add_anchor(aid, ep, a_ep, root_target)
         parent = ep
         param = detail.get("param")
         if param:
@@ -1366,6 +1585,11 @@ class AutonomousLoop:
             pnode = store.ensure_node(aid, "param", pkey, target=root_target,
                                       data={"param": param, "method": detail.get("method", "GET")})
             store.add_graph_edge(aid, ep, pnode, "has_parameter")
+            a_param = store.upsert_asset(root_target, "param", pkey,
+                                         {"param": param, "url": ep_key,
+                                          "method": detail.get("method", "GET")})
+            store.add_asset_edge(root_target, a_ep, a_param, "has_parameter")
+            store.add_anchor(aid, pnode, a_param, root_target)
             parent = pnode
         fnode = store.ensure_node(aid, "finding", fid, target=str(f.get("asset") or root_target),
                                   data={"title": f.get("title"), "severity": f.get("severity"),
@@ -1375,6 +1599,7 @@ class AutonomousLoop:
         a_f = store.upsert_asset(root_target, "finding", fid,
                                  {"title": f.get("title"), "severity": f.get("severity")})
         store.add_asset_edge(root_target, a_ep, a_f, "has_finding", evidence_id=ev_id)
+        store.add_anchor(aid, fnode, a_f, root_target)
 
     def _scratch_dir(self) -> str:
         try:
@@ -1553,56 +1778,35 @@ class AutonomousLoop:
         if traffic is None:
             return {"ok": False, "finding_id": fid, "verified": False, "reproduced": False,
                     "error": "traffic store unavailable: cannot verify without replayable evidence"}
-        evs = store.finding_evidence(fid)
-        replayable: list[tuple[dict, dict]] = []
-        for ev in evs:
-            sha = ev.get("sha256") or ""
-            if sha and ev.get("path") and not traffic.blobs.verify(sha):
-                continue  # tampered / missing raw bytes: fail closed
-            tid = ev.get("trace_id") or ""
-            if tid:
-                for ex in store.exchanges_for_trace(tid):
-                    replayable.append((ev, ex))
-        if not replayable:
-            return {"ok": False, "finding_id": fid, "verified": False, "reproduced": False,
-                    "error": "no replayable evidence (trace_id + recorded exchange required)"}
-        from .traffic import advance_finding, replay_exchange
-        detail = f.get("detail") or {}
-        markers = [str(x) for x in (detail.get("payload"), detail.get("param"))
-                   if x and len(str(x)) >= 3]
-        replays: list[dict] = []
-        reproduced = False
-        for _ev, ex in replayable[:3]:
-            try:
-                rp = await replay_exchange(traffic, self.ctx, ex["id"], assessment_id=aid)
-            except Exception as e:
-                replays.append({"original_exchange": ex["id"], "error": f"{type(e).__name__}: {e}"})
-                continue
-            replays.append(rp)
-            if not rp.get("error") and rp.get("same_status"):
-                if rp.get("same_body"):
-                    reproduced = True
-                elif markers:
-                    try:
-                        full = traffic.exchange_full(rp["exchange_id"])
-                        if any(m in (full.get("resp_body") or "") for m in markers):
-                            reproduced = True
-                    except Exception:
-                        pass
-            if reproduced:
-                break
-        if not reproduced:
+        from .evidence_validator import EvidenceValidator
+        from .traffic import advance_finding
+        verdict = await EvidenceValidator.validate(traffic, self.ctx, fid)
+        try:
+            store.add_trace(
+                aid, task_id=ptid, worker="evidence-validator", kind="evidence_validation",
+                tool="EvidenceValidator", target=str(f.get("asset") or "")[:300],
+                status="verified" if verdict.get("verified") else "rejected",
+                preview=("; ".join(verdict.get("reasons") or []) or
+                         f"reproduced={verdict.get('checks', {}).get('replay_reproduced')}")[:500],
+                meta={k: v for k, v in verdict.items() if k != "replays"})
+        except Exception:
+            pass
+        replays = verdict.get("replays") or []
+        if not verdict.get("verified"):
+            err = "; ".join(verdict.get("reasons") or [])
+            if verdict.get("checks", {}).get("exchange_bound") and not verdict.get("checks", {}).get("replay_reproduced"):
+                err = "reproduction did not match the recorded proof"
             return {"ok": False, "finding_id": fid, "verified": False,
                     "status": f.get("status"), "reproduced": False,
                     "replays": replays[:3], "requests": len(replays),
-                    "error": "reproduction did not match the recorded proof"}
+                    "validator": {k: v for k, v in verdict.items() if k != "replays"},
+                    "error": err or "evidence validation failed"}
         new_eids = [traffic.evidence_from_exchange(rp["exchange_id"], finding_id=fid)
                     for rp in replays if rp.get("exchange_id")]
         eid = new_eids[0] if new_eids else ""
         if not eid:
             return {"ok": False, "finding_id": fid, "verified": False,
                     "error": "could not bind replay evidence"}
-        # Promote validation flag in the finding blob, then fail-closed transition.
         blob = {k: v for k, v in f.items()
                 if k not in ("id", "assessment_id", "finding_id", "status", "retest_state",
                              "verified", "evidence_links", "validation_status")}
@@ -1613,7 +1817,7 @@ class AutonomousLoop:
         try:
             store.add_finding(aid, blob)
             advance_finding(store, fid, "verified", eid,
-                            note="verified by exact recorded-request replay")
+                            note="verified by independent EvidenceValidator replay")
         except Exception as e:
             return {"ok": False, "finding_id": fid, "verified": False,
                     "error": f"lifecycle transition failed: {type(e).__name__}: {e}"}
@@ -1621,7 +1825,8 @@ class AutonomousLoop:
         return {"ok": bool(final.get("status") == "verified"), "finding_id": fid, "verified": True,
                 "status": final.get("status"), "reproduced": True,
                 "evidence_ids": new_eids[:3], "requests": len(replays),
-                "replays": [{k: v for k, v in rp.items() if k != "request_body"} for rp in replays[:3]]}
+                "validator": {k: v for k, v in verdict.items() if k != "replays"},
+                "replays": replays[:3]}
 
     async def _intent_retest(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
         fid = str((intent.get("payload") or {}).get("finding_id") or "")
@@ -1802,13 +2007,18 @@ class AutonomousLoop:
         if not norm:
             raise ValueError(f"invalid http(s) URL: {url!r}")
         self.ctx.policy.check_target(norm)
+        try:
+            from .auth_sessions import auth_headers_for
+            auth_headers = auth_headers_for(getattr(self.ctx, "store", None), norm)
+        except Exception:
+            auth_headers = {}
         sess = HttpSession(
             self.ctx.scope_manager, norm,
             timeout=min(float(timeout), float(getattr(self.ctx.settings, "web_timeout", 12) or 12)),
             rate=float(getattr(self.ctx.settings, "scan_rate", 8.0) or 8.0),
             capture=getattr(self.ctx, "traffic", None), assessment_id=aid, task_id=ptid,
             egress=getattr(self.ctx, "egress", None), governor=getattr(self.ctx, "governor", None),
-            source="planner")
+            source="planner", extra_headers=auth_headers)
         resp = await sess.request(norm, method=method.upper(), data=data, headers=headers or {},
                                   follow=False, timeout=min(float(timeout), 15.0))
         eid = sess.exchanges[-1] if sess.exchanges else ""
@@ -1831,13 +2041,18 @@ class AutonomousLoop:
         if not base:
             raise ValueError(f"invalid URL for probe: {url!r}")
         self.ctx.policy.check_target(base)
+        try:
+            from .auth_sessions import auth_headers_for
+            auth_headers = auth_headers_for(getattr(self.ctx, "store", None), base)
+        except Exception:
+            auth_headers = {}
         sess = HttpSession(
             self.ctx.scope_manager, base,
             timeout=min(float(getattr(self.ctx.settings, "web_timeout", 12) or 12), 15.0),
             rate=float(getattr(self.ctx.settings, "scan_rate", 8.0) or 8.0),
             capture=getattr(self.ctx, "traffic", None), assessment_id=aid, task_id=ptid,
             egress=getattr(self.ctx, "egress", None), governor=getattr(self.ctx, "governor", None),
-            source="planner-probe")
+            source="planner-probe", extra_headers=auth_headers)
         params = {str(k): str(v) for k, v in (extra_params or {}).items()}
         expected = (url.split("?", 1)[1] if "?" in url else "")
         if not params and expected:
@@ -1894,6 +2109,21 @@ class AutonomousLoop:
         evidence = store.list_evidence(aid, limit=100000)
         report = build_report({"id": aid, "objective": objective, "status": terminal_status},
                               all_findings, evidence, tasks, include_suspected=False)
+        try:
+            from .metrics import collect_run_metrics
+            prow = store.get_task(ptid) or {}
+            ppayload = _safe_json(prow.get("payload_json"), {})
+            metrics = collect_run_metrics(
+                store, aid, ptid, recoveries=int(ppayload.get("recoveries") or 0))
+        except Exception:
+            metrics = {}
+        try:
+            store.add_trace(
+                aid, task_id=ptid, worker="planner", kind="metrics", tool="metrics",
+                target=", ".join(targets)[:300], status="ok",
+                preview=json.dumps(metrics, default=str)[:800], meta=metrics)
+        except Exception:
+            pass
         return {
             "assessment_id": aid, "graph": tg, "tasks": tasks,
             "findings": all_findings, "report": report,
@@ -1902,4 +2132,5 @@ class AutonomousLoop:
             "intents": store.list_intents(ptid, limit=1000),
             "budget": store.get_budget(ptid) or {},
             "todo": store.list_todo(ptid),
+            "metrics": metrics,
         }

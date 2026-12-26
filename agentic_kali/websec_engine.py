@@ -188,6 +188,12 @@ class WebSecEngine:
 
     def _new_session(self, seed: str) -> HttpSession:
         s = self.settings
+        auth_headers = {}
+        try:
+            from .auth_sessions import auth_headers_for
+            auth_headers = auth_headers_for(getattr(self.ctx, "store", None), seed)
+        except Exception:
+            auth_headers = {}
         return HttpSession(self.ctx.scope_manager, seed,
                            timeout=min(float(getattr(s, "web_timeout", 12) or 12), 15.0),
                            rate=float(getattr(s, "scan_rate", 8.0) or 8.0),
@@ -198,7 +204,7 @@ class WebSecEngine:
                            task_id=self.task_id,
                            egress=getattr(self.ctx, "egress", None),
                            governor=getattr(self.ctx, "governor", None),
-                           source="websec")
+                           source="websec", extra_headers=auth_headers)
 
     async def _pick_seed(self, url: str) -> tuple[str, HttpSession]:
         raw = (url or "").strip()

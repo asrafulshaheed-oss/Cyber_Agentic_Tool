@@ -14,6 +14,11 @@ from dataclasses import dataclass
 from .sandbox import SandboxLimits, SandboxResult, SandboxRunner
 
 _ALLOWED_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "TERM"}
+# Raw-socket utilities cannot use an HTTP proxy; they are treated as a
+# separate execution class (explicit approval + scope-validated argv) and the
+# chosen enforcement mode is recorded in every trace.
+RAW_SOCKET_TOOLS = {"nmap", "masscan", "hping3", "zmap", "unicornscan", "naabu",
+                    "mtr", "traceroute", "ping", "arp-scan", "netdiscover"}
 
 # Backwards-compatible alias: the result shape is a superset of the old one.
 ExecResult = SandboxResult
@@ -30,6 +35,8 @@ class Supervisor:
         self.tool_manager = tool_manager
         self.traffic = traffic  # TrafficStore for raw stdout/stderr blob + trace rows
         self.runs = 0
+        self.proxy_url = ""
+        self.ca_bundle = ""
         self.sandbox = sandbox or SandboxRunner(
             runs_root=runs_root, max_output_bytes=max_output_bytes, backend=backend,
             tools_root=tools_root or (getattr(tool_manager, "root", None) if tool_manager else None),
@@ -37,6 +44,11 @@ class Supervisor:
 
     def _env(self) -> dict:
         return {k: v for k, v in os.environ.items() if k in _ALLOWED_ENV}
+
+    def set_proxy(self, url: str, ca_bundle: str = "") -> None:
+        """Route sandboxed HTTP-capable tools through the recording egress proxy."""
+        self.proxy_url = str(url or "")
+        self.ca_bundle = str(ca_bundle or "")
 
     def _persist_trace(self, argv: list[str], result: SandboxResult, trace: dict,
                        start_ts: float, end_ts: float) -> str:
@@ -67,7 +79,9 @@ class Supervisor:
                 parent_trace_id=trace.get("parent_trace_id", ""),
                 meta={"backend": result.backend, "duration_s": result.duration_s,
                       "timed_out": result.timed_out, "truncated": result.truncated,
-                      "network": result.network, "intent_id": trace.get("intent_id", "")})
+                      "network": result.network, "intent_id": trace.get("intent_id", ""),
+                      "isolation": result.isolation, "degraded": result.degraded,
+                      "egress_enforcement": result.egress_enforcement})
             return tid
         except Exception:
             return ""
@@ -93,9 +107,29 @@ class Supervisor:
                 run_env = self.tool_manager.sandbox_env(names, backend=backend, extra=run_env)
             except Exception:
                 pass
+        # Egress controls: HTTP-capable tools get the recording proxy env when
+        # one is attached; raw-socket tools cannot use an HTTP proxy and are
+        # handled as an explicit approval+scope class (never silently proxied).
+        prog = str(argv[0]).rsplit("/", 1)[-1]
+        raw_socket = prog in RAW_SOCKET_TOOLS
+        if network and self.proxy_url and not raw_socket:
+            run_env.update({
+                "HTTP_PROXY": self.proxy_url, "HTTPS_PROXY": self.proxy_url,
+                "ALL_PROXY": self.proxy_url, "http_proxy": self.proxy_url,
+                "https_proxy": self.proxy_url, "all_proxy": self.proxy_url,
+                "NO_PROXY": "", "no_proxy": "",
+            })
+            if self.ca_bundle:
+                run_env.update({"SSL_CERT_FILE": self.ca_bundle,
+                                "REQUESTS_CA_BUNDLE": self.ca_bundle,
+                                "CURL_CA_BUNDLE": self.ca_bundle})
         result = await self.sandbox.run(
             argv, timeout=timeout, network=network, env=run_env, workspace=workspace,
-            max_output_bytes=self.max_output_bytes, cwd_label=str(argv[0]).rsplit("/", 1)[-1])
+            max_output_bytes=self.max_output_bytes, cwd_label=prog)
+        if raw_socket and network:
+            result.egress_enforcement = "raw-socket:approval+scope"
+        elif network and self.proxy_url:
+            result.egress_enforcement = "recording-proxy"
         if result.backend == "failed":
             msg = result.error or "failed to start sandboxed process"
             if "No such file" in msg or "not found" in msg:

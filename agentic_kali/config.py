@@ -96,6 +96,11 @@ class Settings:
         self.compact_chars = max(4000, env_int("AGENTIC_KALI_COMPACT_CHARS", 16000))
         self.default_provider = env("MODEL_DEFAULT_PROVIDER", "")
         self.default_effort = env("MODEL_DEFAULT_EFFORT", "")
+        # LLM Chief Planner: auto (use when a healthy non-mock model exists),
+        # on (same, explicit), off (deterministic planner only).
+        self.llm_planner = (env("AGENTIC_KALI_LLM_PLANNER", "auto") or "auto").strip().lower()
+        self.llm_planner_timeout = env_float("AGENTIC_KALI_LLM_PLANNER_TIMEOUT", 20.0)
+        self.llm_planner_max_intents = env_int("AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS", 6)
 
     def provider_envs(self) -> list[dict]:
         """Provider specifications from env (+ GUI overrides). API keys referenced

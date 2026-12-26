@@ -42,14 +42,25 @@ network target outside confirmed scope.
 
 ## 4. What is NOT claimed
 
-- No third-party TLS MITM CA: Cyber captures its own HTTP(S) exchanges directly; the
-  recording proxy logs/allowlists CONNECT tunnels.
-- No GPG signature verification for portable tools; sha256 pin + HTTPS allowlist only.
-- rlimit fallback tier provides resource limits, not filesystem/network isolation; it is
-  labelled as such and only used for the interactive sudo path (setuid binaries cannot run
-  inside unprivileged user namespaces).
-- Raw-socket tools bypass an application-level HTTP proxy; scope is enforced at the
-  tool-adapter layer and network namespaces when available.
+- **HTTPS interception** requires the `openssl` CLI to generate a local CA + per-host leaf
+  certificates (`proxy_ca/`, 0700/0600). Without openssl the recording proxy logs and
+  allowlist-checks CONNECT tunnels only (never opens them). Upstream TLS is verified
+  against system CAs unless an explicit `upstream_ca` is configured.
+- **GPG verification** is opt-in per manifest entry (`signature_url`, `gpg_key_url`,
+  `gpg_key_fingerprint`) and requires `gpg`; entries without signature fields rely on the
+  sha256 pin + HTTPS host allowlist only.
+- **rlimit fallback tier** is explicitly `degraded` (not equivalent to namespaces). It adds
+  Landlock filesystem write confinement (workspace only) and seccomp-bpf syscall/socket
+  filtering where the kernel supports them, but it is still reported as `degraded`.
+- **cgroup v2 limits** are best-effort and applied only when a writable delegated cgroup
+  exists; otherwise rlimits remain the resource bound.
+- **Raw-socket tools** (nmap, masscan, hping3, zmap, ...) cannot use an application-level
+  HTTP proxy. They are a separate approval-required class (`raw-socket:approval+scope`),
+  validated against scope and recorded as such in traces; HTTP-capable tools are routed
+  through the per-assessment recording proxy.
+- **LLM Chief Planner** is advisory only: deterministic validation rejects out-of-scope
+  targets, unknown kinds/findings, malformed payloads and approval/privilege bypass keys;
+  deterministic lifecycle intents and conclusions always win; fallback is automatic.
 
 ## 5. Test coverage
 
@@ -63,3 +74,10 @@ network target outside confirmed scope.
   budget ceiling, wall-clock deadline, crash resume, approvals.
 - `tests/test_webui.py` — CSRF guard on every mutation route, secret masking in traffic
   and evidence views, approval-gated tool install/resolve.
+- `tests/test_adversarial.py` — end-to-end escape/egress/scope/classifier/tamper attacks
+  (all fail closed), including backend-downgrade regression and degraded-rlimit confinement.
+- `tests/test_chief_planner.py`, `tests/test_progress.py`, `tests/test_evidence_intel.py`,
+  `tests/test_memory.py`, `tests/test_gpg_tools.py`, `tests/test_metrics.py` — LLM planner
+  validation/fallback, progress accounting, HTTPS MITM, cookie/CDP auth, independent
+  evidence validation, dual-graph anchors, memory isolation/expiry, GPG verification,
+  outcome metrics.

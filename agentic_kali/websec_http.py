@@ -144,13 +144,14 @@ class HttpSession:
                  user_agent: str = "AgenticKali-WebSec/1.0 (authorized assessment)",
                  capture=None, assessment_id: str = "", task_id: str = "",
                  egress=None, governor=None, source: str = "http",
-                 capture_kind: str = "http"):
+                 capture_kind: str = "http", extra_headers: dict | None = None):
         self.scope = scope_manager
         self.seed_url = seed_url
         self.seed_host = (urllib.parse.urlparse(seed_url).hostname or "").lower()
         self.timeout = timeout
         self.max_body = max_body
         self.user_agent = user_agent
+        self.extra_headers = {str(k): str(v) for k, v in (extra_headers or {}).items()}
         self.limiter = RateLimiter(rate)
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self._opener = urllib.request.build_opener(_NoRedirect())
@@ -172,6 +173,9 @@ class HttpSession:
     def _merged_headers(self, method: str, data: bytes | None, headers: dict | None) -> dict[str, str]:
         h = {"User-Agent": self.user_agent, "Accept": "*/*",
              "Accept-Language": "en-US,en;q=0.8", "Connection": "close"}
+        # Stored authenticated-session headers (e.g. Cookie) are applied first
+        # so an explicit per-request header can still override them.
+        h.update(self.extra_headers)
         h.update(headers or {})
         if data is not None and "Content-Type" not in h and "content-type" not in h:
             h["Content-Type"] = "application/x-www-form-urlencoded"

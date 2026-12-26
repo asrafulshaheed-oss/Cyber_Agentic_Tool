@@ -87,6 +87,9 @@ class PortableTool:
     trust_tier: str = "official"
     repo: str = ""
     pinned: bool = False
+    signature_url: str = ""
+    gpg_key_url: str = ""
+    gpg_key_fingerprint: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -100,7 +103,8 @@ class PortableTool:
         if isinstance(clean.get("verify_cmd"), str):
             clean["verify_cmd"] = clean["verify_cmd"].split() if clean["verify_cmd"] else []
         for k in ("version", "binary", "description", "source_url", "sha256", "extract_mode",
-                  "bin_path", "license", "trust_tier", "repo"):
+                  "bin_path", "license", "trust_tier", "repo", "signature_url",
+                  "gpg_key_url", "gpg_key_fingerprint"):
             if clean.get(k) is None:
                 clean[k] = ""
         clean["size"] = int(clean.get("size") or 0)
@@ -238,6 +242,59 @@ def default_download(url: str, dest: str | Path, *, max_bytes: int = MAX_DOWNLOA
                 h.update(chunk)
                 fh.write(chunk)
     return h.hexdigest(), size, final_url
+
+
+def _verify_gpg_signature(archive_path: str, sig_bytes: bytes, key_bytes: bytes,
+                          expected_fingerprint: str = "") -> dict:
+    """Verify a detached GPG signature in an isolated keyring (fail closed).
+
+    Uses the system ``gpg`` binary if present; never touches the user's real
+    keyring (temporary GNUPGHOME, 0700).  Returns ``{ok, fingerprint, error}``.
+    """
+    gpg = shutil.which("gpg") or shutil.which("gpg2")
+    if not gpg:
+        return {"ok": False, "fingerprint": "", "error": "gpg binary not installed"}
+    home = tempfile.mkdtemp(prefix="agentic-gpg-")
+    try:
+        os.chmod(home, 0o700)
+        key_path = Path(home) / "pubkey.asc"
+        sig_path = Path(home) / "release.sig"
+        key_path.write_bytes(key_bytes)
+        sig_path.write_bytes(sig_bytes)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home,
+               "GNUPGHOME": home, "LANG": "C.UTF-8"}
+        imp = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", home, "--import", str(key_path)],
+            capture_output=True, text=True, timeout=20, env=env)
+        if imp.returncode != 0:
+            return {"ok": False, "fingerprint": "", "error": f"gpg key import failed: {imp.stderr[:200]}"}
+        ver = subprocess.run(
+            [gpg, "--batch", "--no-tty", "--homedir", home, "--status-fd", "1",
+             "--verify", str(sig_path), str(archive_path)],
+            capture_output=True, text=True, timeout=30, env=env)
+        status = ver.stdout or ""
+        fingerprint = ""
+        valid = False
+        for line in status.splitlines():
+            if line.startswith("[GNUPG:] VALIDSIG "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    fingerprint = parts[2].upper()
+                    valid = True
+            elif line.startswith("[GNUPG:] BADSIG ") or line.startswith("[GNUPG:] ERRSIG "):
+                valid = False
+        if not valid or ver.returncode != 0:
+            return {"ok": False, "fingerprint": fingerprint,
+                    "error": f"gpg signature invalid: {(ver.stderr or status)[:200]}"}
+        exp = (expected_fingerprint or "").replace(" ", "").upper()
+        if exp and not fingerprint.endswith(exp):
+            return {"ok": False, "fingerprint": fingerprint,
+                    "error": f"gpg signer fingerprint mismatch: expected {exp}, got {fingerprint}"}
+        return {"ok": True, "fingerprint": fingerprint, "error": ""}
+    except Exception as e:
+        return {"ok": False, "fingerprint": "", "error": f"{type(e).__name__}: {e}"[:200]}
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 class ToolManager:
@@ -459,6 +516,15 @@ class ToolManager:
                 meta.get("manifest_entry_sha256") == _entry_hash(t))
             if not out["checks"]["manifest_entry"]:
                 out["errors"].append("manifest entry changed since installation")
+        if t and (t.signature_url or t.gpg_key_url):
+            ok_sig = bool(meta.get("gpg_verified"))
+            fp = str(meta.get("gpg_fingerprint") or "").upper()
+            exp_fp = (t.gpg_key_fingerprint or "").replace(" ", "").upper()
+            if ok_sig and exp_fp and not fp.endswith(exp_fp):
+                ok_sig = False
+            out["checks"]["gpg_signature"] = ok_sig
+            if not ok_sig:
+                out["errors"].append("manifest requires GPG verification but install has no valid signature record")
         # verify_cmd (version probe) — routed through sandbox when runner provided.
         verify_cmd = list((t.verify_cmd if t else []) or meta.get("verify_cmd") or [])
         if verify_cmd:
@@ -582,6 +648,27 @@ class ToolManager:
                 return {**base, "status": "rejected",
                         "error": "downloader result disagrees with on-disk bytes"}
             got_sha, got_size = actual_sha, actual_size
+            # 3b. Optional publisher GPG signature verification (fail closed when
+            # configured in the manifest; independent of the sha256 pin).
+            gpg_info = {"ok": False, "fingerprint": ""}
+            if t.signature_url or t.gpg_key_url:
+                if not (t.signature_url and t.gpg_key_url):
+                    return {**base, "status": "rejected",
+                            "error": "GPG verification is incomplete: both signature_url and "
+                                     "gpg_key_url are required in the manifest"}
+                try:
+                    _check_url(t.signature_url, self.trusted_hosts)
+                    _check_url(t.gpg_key_url, self.trusted_hosts)
+                    sig_bytes = self._fetch_bytes(t.signature_url, 1 << 20)
+                    key_bytes = self._fetch_bytes(t.gpg_key_url, 1 << 20)
+                    gpg_info = _verify_gpg_signature(tmp_download, sig_bytes, key_bytes,
+                                                     t.gpg_key_fingerprint)
+                except Exception as e:
+                    gpg_info = {"ok": False, "fingerprint": "",
+                                "error": f"{type(e).__name__}: {e}"[:200]}
+                if not gpg_info.get("ok"):
+                    return {**base, "status": "rejected",
+                            "error": f"gpg signature verification failed: {gpg_info.get('error')}"}
             # 4. Extract into a temp dir, then atomically move into place.
             tmp_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
             try:
@@ -617,6 +704,8 @@ class ToolManager:
                 "trust_tier": t.trust_tier, "repo": t.repo,
                 "manifest_entry_sha256": _entry_hash(t),
                 "manifest_sha256": self.manifest_hash(), "installed_at": time.time(),
+                "gpg_verified": bool(gpg_info.get("ok")),
+                "gpg_fingerprint": gpg_info.get("fingerprint", ""),
             }
             (vdir / ".installed.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
             return {**base, "status": "installed", "executable": str(exe.resolve()),
@@ -631,6 +720,18 @@ class ToolManager:
             except OSError:
                 pass
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _fetch_bytes(self, url: str, max_bytes: int) -> bytes:
+        fd, tmp = tempfile.mkstemp(prefix=".meta-", dir=str(self.root))
+        os.close(fd)
+        try:
+            self._download(url, tmp, max_bytes)
+            return Path(tmp).read_bytes()
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def _download(self, url: str, dest: str, max_bytes: int) -> tuple[str, int, str]:
         """Invoke injected or default downloader and normalize its return."""

@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, target TEXT, kind TEXT, k
   first_seen REAL, last_seen REAL, UNIQUE(target, kind, key));
 CREATE TABLE IF NOT EXISTS asset_edges(id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT, src TEXT, dst TEXT,
   relation TEXT, evidence_id TEXT DEFAULT '', created REAL, UNIQUE(target, src, dst, relation));
+-- Anchors link a per-assessment exploration node to a persistent asset node.
+CREATE TABLE IF NOT EXISTS graph_anchors(id INTEGER PRIMARY KEY AUTOINCREMENT, assessment_id TEXT,
+  node_id TEXT, asset_id TEXT, target TEXT, relation TEXT DEFAULT 'anchored_to', created REAL,
+  UNIQUE(assessment_id, node_id, asset_id));
+CREATE INDEX IF NOT EXISTS idx_anchors_aid ON graph_anchors(assessment_id);
+CREATE INDEX IF NOT EXISTS idx_anchors_asset ON graph_anchors(asset_id);
 CREATE TABLE IF NOT EXISTS graph_nodes(id TEXT PRIMARY KEY, assessment_id TEXT, kind TEXT, target TEXT,
   node_key TEXT, data_json TEXT, created REAL, UNIQUE(assessment_id, kind, node_key));
 CREATE TABLE IF NOT EXISTS graph_edges(id INTEGER PRIMARY KEY AUTOINCREMENT, assessment_id TEXT, src TEXT, dst TEXT,
@@ -127,6 +133,12 @@ _NEW_COLUMNS = {
     "tasks": {
         "goal": "TEXT DEFAULT ''", "parent_id": "TEXT DEFAULT ''",
         "intent_id": "TEXT DEFAULT ''", "worker": "TEXT DEFAULT ''",
+    },
+    "memory": {
+        "source": "TEXT DEFAULT ''", "confidence": "REAL DEFAULT 0.5",
+        "expires_at": "REAL DEFAULT 0", "target": "TEXT DEFAULT ''",
+        "use_count": "INTEGER DEFAULT 0", "last_used": "REAL DEFAULT 0",
+        "content_hash": "TEXT DEFAULT ''", "client": "TEXT DEFAULT ''",
     },
 }
 
@@ -453,6 +465,32 @@ class Store:
                                  (aid, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    def evidence_count(self, aid: str) -> int:
+        r = self.conn.execute(
+            "SELECT COUNT(*) FROM evidence WHERE assessment_id=?", (aid,)).fetchone()
+        return int(r[0] if r else 0)
+
+    def hypothesis_counts(self, task_id: str) -> dict:
+        """Counts of hypothesis (exploit_attempt) intents by terminal state."""
+        rows = self.conn.execute(
+            "SELECT status, COUNT(*) FROM intents WHERE task_id=? AND kind='exploit_attempt' "
+            "GROUP BY status", (task_id,)).fetchall()
+        return {r[0]: int(r[1]) for r in rows}
+
+    def coverage_counts(self, aid: str) -> dict:
+        """Distinct discovered coverage from the per-assessment exploration graph."""
+        rows = self.conn.execute(
+            "SELECT kind, COUNT(*) FROM graph_nodes WHERE assessment_id=? GROUP BY kind",
+            (aid,)).fetchall()
+        by_kind = {r[0]: int(r[1]) for r in rows}
+        return {
+            "targets": by_kind.get("target", 0) + by_kind.get("host", 0),
+            "endpoints": by_kind.get("endpoint", 0) + by_kind.get("path", 0),
+            "params": by_kind.get("param", 0),
+            "services": by_kind.get("service", 0),
+            "findings": by_kind.get("finding", 0),
+        }
+
     # ======================================================================
     # knowledge graphs: per-assessment exploration + persistent assets
     # ======================================================================
@@ -530,6 +568,55 @@ class Store:
     def asset_edges(self, target: str) -> list[dict]:
         rows = self.conn.execute("SELECT * FROM asset_edges WHERE target=? ORDER BY id", (target,)).fetchall()
         return [dict(r) for r in rows]
+
+    def add_anchor(self, aid: str, node_id: str, asset_id: str, target: str = "",
+                   relation: str = "anchored_to") -> bool:
+        """Link an exploration-graph node to a persistent asset-graph node."""
+        if not aid or not node_id or not asset_id:
+            return False
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO graph_anchors(assessment_id, node_id, asset_id, target, "
+                "relation, created) VALUES (?,?,?,?,?,?)",
+                (aid, node_id, asset_id, target or "", relation, _now()))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def list_anchors(self, aid: str | None = None, asset_id: str | None = None,
+                     target: str | None = None, limit: int = 1000) -> list[dict]:
+        sql = "SELECT * FROM graph_anchors WHERE 1=1"
+        args: list = []
+        if aid:
+            sql += " AND assessment_id=?"
+            args.append(aid)
+        if asset_id:
+            sql += " AND asset_id=?"
+            args.append(asset_id)
+        if target:
+            sql += " AND target=?"
+            args.append(target)
+        sql += " ORDER BY id LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def asset_context(self, target: str, limit: int = 500) -> dict:
+        """Persistent asset graph for a target joined to prior exploration nodes."""
+        assets = self.list_assets(target, limit=limit)
+        edges = self.asset_edges(target)
+        anchors = self.list_anchors(target=target, limit=limit)
+        node_ids = {a["node_id"] for a in anchors}
+        nodes: list[dict] = []
+        if node_ids:
+            marks = ",".join("?" for _ in node_ids)
+            rows = self.conn.execute(
+                f"SELECT * FROM graph_nodes WHERE id IN ({marks}) ORDER BY created LIMIT ?",
+                (*node_ids, limit)).fetchall()
+            for r in rows:
+                d = dict(r)
+                d["data"] = _jloads(d.pop("data_json", "{}"), {})
+                nodes.append(d)
+        return {"target": target, "assets": assets, "asset_edges": edges,
+                "anchors": anchors, "exploration_nodes": nodes}
 
     # ======================================================================
     # durable todolist + typed intent queue
@@ -1041,19 +1128,72 @@ class Store:
             self.conn.commit()
             return cur.rowcount > 0
 
-    def put_memory(self, scope: str, mem_key: str, content: str, tags: str = "") -> str:
-        now = _now()
+    def put_memory(self, scope: str, mem_key: str, content: str, tags: str = "", *,
+                   source: str = "", confidence: float = 0.5, ttl_s: float = 0,
+                   target: str = "", client: str = "", now: float | None = None) -> str:
+        """Upsert a memory note with provenance, confidence, expiry and dedupe.
+
+        Duplicate knowledge (same scope + normalized content hash) updates the
+        existing row instead of creating a second copy.  ``scope`` remains the
+        strict isolation boundary between targets/assessments/clients.
+        """
+        now = _now() if now is None else float(now)
+        content = (content or "")[:20000]
+        norm = " ".join(content.lower().split())
+        chash = hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
         mid = "M-" + _sha(f"{scope}|{mem_key}")[:12]
+        try:
+            conf = max(0.0, min(1.0, float(confidence)))
+        except (TypeError, ValueError):
+            conf = 0.5
+        exp = float(now + ttl_s) if float(ttl_s or 0) > 0 else 0.0
+        tgt = target or (scope if str(scope).startswith(("http://", "https://")) else "")
         with self._lock:
+            dup = self.conn.execute(
+                "SELECT id, use_count FROM memory WHERE scope=? AND content_hash=? AND id != ? "
+                "ORDER BY updated DESC LIMIT 1", (scope, chash, mid)).fetchone()
+            if dup:
+                # Duplicate observation: refresh provenance/timestamps, bump use.
+                self.conn.execute(
+                    "UPDATE memory SET tags=?, source=?, confidence=MAX(confidence, ?), "
+                    "expires_at=CASE WHEN ?>0 THEN ? ELSE expires_at END, target=?, client=?, "
+                    "use_count=use_count+1, updated=? WHERE id=?",
+                    (tags[:500], source[:200], conf, exp, exp, tgt[:300], client[:120], now,
+                     dup["id"]))
+                self.conn.commit()
+                return dup["id"]
             self.conn.execute(
-                "INSERT INTO memory(id, scope, mem_key, content, tags, created, updated) VALUES (?,?,?,?,?,?,?) "
+                "INSERT INTO memory(id, scope, mem_key, content, tags, created, updated, source, "
+                "confidence, expires_at, target, use_count, last_used, content_hash, client) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(scope, mem_key) DO UPDATE SET content=excluded.content, tags=excluded.tags, "
+                "source=excluded.source, confidence=excluded.confidence, expires_at=excluded.expires_at, "
+                "target=excluded.target, client=excluded.client, content_hash=excluded.content_hash, "
                 "updated=excluded.updated",
-                (mid, scope, mem_key, (content or "")[:20000], tags[:500], now, now))
+                (mid, scope, mem_key, content, tags[:500], now, now, source[:200], conf,
+                 exp, tgt[:300], 0, 0.0, chash, client[:120]))
             self.conn.commit()
         return mid
 
-    def search_memory(self, query: str, scope: str | None = None, limit: int = 10) -> list[dict]:
+    def _memory_where(self, *, scope: str | None = None, target: str | None = None,
+                      include_expired: bool = False, now: float | None = None) -> tuple[str, list]:
+        now = _now() if now is None else float(now)
+        clauses: list[str] = []
+        args: list = []
+        if not include_expired:
+            clauses.append("(expires_at IS NULL OR expires_at = 0 OR expires_at > ?)")
+            args.append(now)
+        if scope:
+            clauses.append("scope=?")
+            args.append(scope)
+        if target:
+            clauses.append("target=?")
+            args.append(target)
+        return (" AND ".join(clauses) if clauses else "1=1"), args
+
+    def search_memory(self, query: str, scope: str | None = None, limit: int = 10, *,
+                      include_expired: bool = False, target: str | None = None,
+                      touch: bool = False) -> list[dict]:
         import re
         tokens = re.findall(r"[A-Za-z0-9_.\-]{2,}", query or "")[:6]
         if not tokens:
@@ -1063,21 +1203,38 @@ class Store:
         for t in tokens:
             like = f"%{t}%"
             args += [like, like, like]
-        sql = f"SELECT * FROM memory WHERE {where}"
-        if scope:
-            sql += " AND scope=?"
-            args.append(scope)
-        sql += " ORDER BY updated DESC LIMIT ?"
-        args.append(limit)
-        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+        base, bargs = self._memory_where(scope=scope, target=target,
+                                         include_expired=include_expired)
+        sql = f"SELECT * FROM memory WHERE {where} AND {base} ORDER BY updated DESC LIMIT ?"
+        args.extend(bargs)
+        args.append(int(limit))
+        rows = [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+        if touch and rows:
+            now = _now()
+            with self._lock:
+                for r in rows:
+                    self.conn.execute(
+                        "UPDATE memory SET use_count=use_count+1, last_used=? WHERE id=?",
+                        (now, r["id"]))
+                self.conn.commit()
+        return rows
 
-    def list_memory(self, scope: str | None = None, limit: int = 200) -> list[dict]:
-        if scope:
-            rows = self.conn.execute("SELECT * FROM memory WHERE scope=? ORDER BY updated DESC LIMIT ?",
-                                     (scope, limit)).fetchall()
-        else:
-            rows = self.conn.execute("SELECT * FROM memory ORDER BY updated DESC LIMIT ?", (limit,)).fetchall()
+    def list_memory(self, scope: str | None = None, limit: int = 200, *,
+                    include_expired: bool = False, target: str | None = None) -> list[dict]:
+        base, bargs = self._memory_where(scope=scope, target=target,
+                                         include_expired=include_expired)
+        sql = f"SELECT * FROM memory WHERE {base} ORDER BY updated DESC LIMIT ?"
+        rows = self.conn.execute(sql, (*bargs, int(limit))).fetchall()
         return [dict(r) for r in rows]
+
+    def purge_expired_memory(self, now: float | None = None) -> int:
+        now = _now() if now is None else float(now)
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM memory WHERE expires_at IS NOT NULL AND expires_at > 0 AND expires_at <= ?",
+                (now,))
+            self.conn.commit()
+            return cur.rowcount
 
     def record_egress_denial(self, aid: str, host: str, port: int, reason: str) -> None:
         with self._lock:

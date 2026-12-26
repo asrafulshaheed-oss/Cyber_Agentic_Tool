@@ -9,9 +9,11 @@ Three layers:
   replayable evidence rows and binds them to findings, replays recorded
   requests and retests findings through the standard ScopeManager/EgressGuard.
 * ``RecordingProxy`` — stdlib asyncio HTTP proxy: deny-by-default allowlist via
-  EgressGuard, per-host NoiseGovernor pacing, records every exchange; CONNECT
-  tunnels are allowlist-checked and logged as metadata (no MITM needed for
-  Cyber's own HttpSession traffic, which is captured in-process).
+  EgressGuard, per-host NoiseGovernor pacing, records every exchange.  With
+  ``mitm=True`` and the ``openssl`` CLI available it generates a local CA and
+  intercepts HTTPS CONNECT sessions with per-host leaf certificates so
+  authenticated browser/tool HTTPS traffic is recorded too; without the CA it
+  falls back to allowlist-checked tunnel logging (never silently open).
 
 No third-party dependencies, no root, no Docker.
 """
@@ -21,8 +23,12 @@ import asyncio
 import base64
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
+import shutil
+import ssl
+import subprocess
 import threading
 import time
 import uuid
@@ -342,6 +348,14 @@ async def replay_exchange(traffic: TrafficStore, ctx, exchange_id: str, *,
     if not url:
         raise ValueError("exchange has no URL to replay")
     req_headers = {k: v for k, v in headers.items() if str(v) != "[REDACTED]"}
+    # Re-inject authenticated-session headers (masked at record time) when a
+    # stored session matches the replayed host.
+    try:
+        from .auth_sessions import auth_headers_for
+        for k, v in auth_headers_for(getattr(ctx, "store", None), url).items():
+            req_headers.setdefault(str(k), str(v))
+    except Exception:
+        pass
     for k, v in (ov.get("headers") or {}).items():
         req_headers[str(k)] = str(v)
     data: bytes | str | None = body if body else None
@@ -483,23 +497,30 @@ def store_get_finding(traffic: TrafficStore, finding_id: str) -> dict:
 # Recording proxy (stdlib asyncio)
 # ---------------------------------------------------------------------------
 def _http_forward(url: str, method: str, headers: dict, body: bytes, timeout: float,
-                  max_body: int, connect_ip: str = "") -> tuple[int, str, dict, bytes, bool, str]:
-    """Blocking plain-HTTP forward via http.client. Returns (status, reason, headers, body, truncated, error).
+                  max_body: int, connect_ip: str = "",
+                  upstream_ca: str = "") -> tuple[int, str, dict, bytes, bool, str]:
+    """Blocking HTTP(S) forward via http.client. Returns (status, reason, headers, body, truncated, error).
     ``connect_ip`` pins the TCP destination (DNS-rebinding protection) while the
     original hostname is kept in the Host header."""
     p = urlsplit(url)
+    scheme = (p.scheme or "http").lower()
     host = p.hostname or ""
-    port = int(p.port or 80)
+    default_port = 443 if scheme == "https" else 80
+    port = int(p.port or default_port)
     path = p.path or "/"
     if p.query:
         path += "?" + p.query
     conn = None
     try:
-        conn = http.client.HTTPConnection(connect_ip or host, port, timeout=timeout)
+        if scheme == "https":
+            ctx = ssl.create_default_context(cafile=upstream_ca) if upstream_ca else ssl.create_default_context()
+            conn = http.client.HTTPSConnection(connect_ip or host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(connect_ip or host, port, timeout=timeout)
         hdrs = {k: v for k, v in headers.items()
                 if k.lower() not in _HOP_HEADERS and k.lower() not in ("host", "content-length")}
         if "host" not in {k.lower() for k in headers}:
-            hdrs["Host"] = host if port == 80 else f"{host}:{port}"
+            hdrs["Host"] = host if port == default_port else f"{host}:{port}"
         conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
         for k, v in hdrs.items():
             conn.putheader(k, v)
@@ -527,13 +548,119 @@ def _http_forward(url: str, method: str, headers: dict, body: bytes, timeout: fl
             pass
 
 
+class LocalCA:
+    """Local certificate authority for HTTPS interception (openssl CLI only).
+
+    The CA private key stays on disk with 0600 permissions inside a 0700
+    directory; leaf certificates are minted per host and cached.  Nothing is
+    generated or downloaded when openssl is unavailable — callers fall back to
+    tunnel logging instead of weakening TLS verification.
+    """
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.cert_path = self.root / "ca.crt"
+        self.key_path = self.root / "ca.key"
+        self._lock = threading.Lock()
+        self._minted: dict[str, tuple[str, str]] = {}
+
+    @staticmethod
+    def _openssl() -> str:
+        return shutil.which("openssl") or ""
+
+    def ensure(self) -> bool:
+        exe = self._openssl()
+        if not exe:
+            return False
+        if self.cert_path.is_file() and self.key_path.is_file():
+            return True
+        with self._lock:
+            if self.cert_path.is_file() and self.key_path.is_file():
+                return True
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                os.chmod(self.root, 0o700)
+                r = subprocess.run(
+                    [exe, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                     "-keyout", str(self.key_path), "-out", str(self.cert_path),
+                     "-days", "3650", "-sha256", "-subj", "/CN=Cyber Agentic Tool Local CA",
+                     "-addext", "basicConstraints=critical,CA:TRUE",
+                     "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                    capture_output=True, text=True, timeout=30)
+                if r.returncode != 0:
+                    return False
+                os.chmod(self.key_path, 0o600)
+                os.chmod(self.cert_path, 0o644)
+                return True
+            except Exception:
+                return False
+
+    def issue(self, host: str) -> tuple[str, str]:
+        """Mint (or return cached) leaf cert/key for ``host``."""
+        if not self.ensure():
+            raise RuntimeError("local CA unavailable (openssl missing or generation failed)")
+        h = (host or "localhost").strip().lower()
+        with self._lock:
+            cached = self._minted.get(h)
+            if cached and Path(cached[0]).is_file() and Path(cached[1]).is_file():
+                return cached
+        safe = hashlib.sha256(h.encode()).hexdigest()[:16]
+        leaf_dir = self.root / "leaves"
+        leaf_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(leaf_dir, 0o700)
+        except OSError:
+            pass
+        cert = leaf_dir / f"{safe}.crt"
+        key = leaf_dir / f"{safe}.key"
+        csr = leaf_dir / f"{safe}.csr"
+        ext = leaf_dir / f"{safe}.ext"
+        try:
+            ipaddress.ip_address(h)
+            san = f"IP:{h}"
+        except ValueError:
+            san = f"DNS:{h}"
+        ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            f"subjectAltName={san}\n", encoding="utf-8")
+        exe = self._openssl()
+        r1 = subprocess.run(
+            [exe, "req", "-new", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={h}"],
+            capture_output=True, text=True, timeout=30)
+        if r1.returncode != 0:
+            raise RuntimeError(f"leaf key/csr generation failed: {r1.stderr[:200]}")
+        r2 = subprocess.run(
+            [exe, "x509", "-req", "-in", str(csr), "-CA", str(self.cert_path),
+             "-CAkey", str(self.key_path), "-CAcreateserial", "-out", str(cert),
+             "-days", "365", "-sha256", "-extfile", str(ext)],
+            capture_output=True, text=True, timeout=30)
+        for pth in (csr, ext):
+            try:
+                pth.unlink()
+            except OSError:
+                pass
+        if r2.returncode != 0:
+            raise RuntimeError(f"leaf signing failed: {r2.stderr[:200]}")
+        try:
+            os.chmod(key, 0o600)
+        except OSError:
+            pass
+        with self._lock:
+            self._minted[h] = (str(cert), str(key))
+        return str(cert), str(key)
+
+
 class RecordingProxy:
-    """Allowlist-enforcing recording HTTP proxy with tunnel logging."""
+    """Allowlist-enforcing recording HTTP(S) proxy with optional local-CA MITM."""
 
     def __init__(self, traffic: TrafficStore, egress, governor: NoiseGovernor | None = None, *,
                  assessment_id: str = "", task_id: str = "", host: str = "127.0.0.1",
                  port: int = 0, max_body: int | None = None, timeout: float = 15.0,
-                 source: str = "proxy"):
+                 source: str = "proxy", mitm: bool = False,
+                 ca_dir: str | Path | None = None, upstream_ca: str = ""):
         self.traffic = traffic
         self.egress = egress
         self.governor = governor or NoiseGovernor(rate_per_sec=5.0)
@@ -544,13 +671,30 @@ class RecordingProxy:
         self.max_body = int(max_body or traffic.max_body)
         self.timeout = float(timeout)
         self.source = source
+        self.upstream_ca = str(upstream_ca or "")
+        self.ca: LocalCA | None = None
+        self.mitm = False
+        if mitm:
+            try:
+                root = Path(ca_dir) if ca_dir else (Path(traffic.blobs.root).parent / "proxy_ca")
+                ca = LocalCA(root)
+                if ca.ensure():
+                    self.ca = ca
+                    self.mitm = True
+            except Exception:
+                self.ca = None
+                self.mitm = False
         self.url = ""
         self._server: asyncio.AbstractServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._stop_evt: asyncio.Event | None = None
-        self.stats = {"http": 0, "tunnels": 0, "denied": 0, "errors": 0}
+        self.stats = {"http": 0, "tunnels": 0, "denied": 0, "errors": 0, "mitm": 0}
+
+    @property
+    def ca_cert_path(self) -> str:
+        return str(self.ca.cert_path) if (self.mitm and self.ca is not None) else ""
 
     async def start(self) -> "RecordingProxy":
         self._server = await asyncio.start_server(self._handle, self.host, self.port or 0)
@@ -729,6 +873,22 @@ class RecordingProxy:
                               f"egress denied: {d.reason}\n".encode())
             return
         connect_host = (d.pinned_ip if d and d.pinned_ip else host)
+        # HTTPS interception with the local CA (records authenticated traffic
+        # from browsers/tools; falls back to tunnel logging if minting fails).
+        if self.mitm and self.ca is not None:
+            try:
+                cert, key = self.ca.issue(host)
+                await self._handle_connect_mitm(host, port, writer, reader, cert, key,
+                                                connect_host)
+                return
+            except Exception as e:
+                self.stats["errors"] += 1
+                try:
+                    await self._reply(writer, 502, "Bad Gateway", {},
+                                      f"mitm error: {type(e).__name__}\n".encode())
+                except Exception:
+                    pass
+                return
         try:
             up_reader, up_writer = await asyncio.wait_for(
                 asyncio.open_connection(connect_host, port), timeout=self.timeout)
@@ -780,6 +940,90 @@ class RecordingProxy:
                            f"(TLS not decrypted; Host header inside tunnel not visible)").encode(),
                 duration_ms=dur, source=self.source, kind="tunnel",
                 preview_extra=f"tunnel {bytes_c2u}->{bytes_u2c} bytes")
+
+    async def _handle_connect_mitm(self, host: str, port: int,
+                                   writer: asyncio.StreamWriter,
+                                   reader: asyncio.StreamReader,
+                                   cert: str, key: str, connect_host: str) -> None:
+        """Terminate TLS for an allowlisted CONNECT host, record one exchange."""
+        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        await writer.drain()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        try:
+            await writer.start_tls(ctx)
+        except Exception:
+            self.stats["errors"] += 1
+            return
+        self.stats["mitm"] += 1
+        try:
+            raw_head = await asyncio.wait_for(self._read_head(reader), timeout=10.0)
+        except Exception:
+            return
+        if not raw_head:
+            return
+        lines = raw_head.decode("iso-8859-1", errors="replace").split("\r\n")
+        first = lines[0].split(" ")
+        if len(first) < 2:
+            await self._reply(writer, 400, "Bad Request", {}, b"bad request\n")
+            return
+        method, target = first[0].upper(), first[1]
+        headers: dict[str, str] = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if target.startswith("http://") or target.startswith("https://"):
+            url = target
+        else:
+            if not target.startswith("/"):
+                target = "/" + target
+            host_hdr = f"{host}" if port == 443 else f"{host}:{port}"
+            url = f"https://{host_hdr}{target}"
+        d = self.egress.check_url(url, resolve=True) if self.egress is not None else None
+        if d is not None and not d.allowed:
+            self._deny(d.host, d.port, d.reason, method, url)
+            await self._reply(writer, 403, "Forbidden", {"content-type": "text/plain"},
+                              f"egress denied: {d.reason}\n".encode())
+            return
+        body = b""
+        cl = headers.get("content-length")
+        if cl is not None:
+            try:
+                n = int(cl)
+            except ValueError:
+                n = -1
+            if n < 0 or n > self.max_body:
+                await self._reply(writer, 413, "Payload Too Large", {}, b"body too large\n")
+                return
+            if n:
+                body = await asyncio.wait_for(reader.readexactly(n), timeout=10.0)
+        await self.governor.wait_turn(host)
+        async with self.governor.host_slot(host):
+            t0 = time.monotonic()
+            status, reason, rh, rbody, truncated, err = await asyncio.to_thread(
+                _http_forward, url, method, headers, body, self.timeout, self.max_body,
+                connect_host if connect_host and connect_host != host else "",
+                self.upstream_ca)
+            dur = (time.monotonic() - t0) * 1000.0
+        if status:
+            self.governor.on_response(host, status)
+        self.stats["http"] += 1
+        if err:
+            self.stats["errors"] += 1
+        self.traffic.record(
+            assessment_id=self.assessment_id, task_id=self.task_id, method=method, url=url,
+            req_headers={k: v for k, v in headers.items() if k != "proxy-connection"},
+            req_body=body, status=status, resp_headers=rh, resp_body=rbody,
+            duration_ms=dur, error=err, source=f"{self.source}-mitm", kind="http")
+        if status == 0:
+            await self._reply(writer, 502, "Bad Gateway", {"content-type": "text/plain"},
+                              f"upstream error: {err}\n".encode())
+            return
+        out_headers = dict(rh)
+        out_headers["content-length"] = str(len(rbody))
+        out_headers["connection"] = "close"
+        await self._reply(writer, status, reason or "", out_headers, rbody)
 
     @staticmethod
     async def _read_head(reader: asyncio.StreamReader) -> bytes:

@@ -28,20 +28,33 @@ with a documented limitation · **Not copied** = deliberately omitted (reason gi
 | **Package manager search** | Not applicable (images) | apt-cache/dnf/pacman/zypper read-only search, confirmed install via gate | **Better (Cyber design)** | No auto-install |
 | **Alternative tool intelligence** | Tool catalog fixed in image | `tools/capabilities.json` maps primary/portable/package/alternative tool + technique | **Better (Cyber design)** | Planner emits `seek_alternative` |
 | Portable tool acquisition | Not needed (image build) | Pinned manifest + override, HTTPS trusted hosts, re-hash, safe extraction | Parity | Ships unpinned until verified pin supplied |
-| Auth sessions / browser CDP | Cookie import + embedded Chromium CDP | `auth_sessions` table only; no cookie import/CDP wiring | Weaker/Partial | Documented in `docs/PARITY.md` |
+| Auth sessions / browser CDP | Cookie import + embedded Chromium CDP | `auth_sessions.py`: Netscape/JSON cookie import + headless Chromium CDP capture via stdlib WebSocket; wired into HttpSession, planner probes and replay | Parity | Requires Chromium for live CDP capture |
+| TLS MITM capture | Local CA recording proxy | `LocalCA` + `RecordingProxy(mitm=True)` intercepts allowlisted HTTPS CONNECT and records masked exchanges | Parity | Requires `openssl`; falls back to tunnel logging |
+| Independent evidence validation | Evidence bound to findings | `EvidenceValidator` re-hashes blobs, checks trace-bound exchange digests, replays proof; verdict trace; fail-closed | Parity+ | Wired into planner verify intent |
+| Dual-graph anchors | Asset + exploration graphs linked | Persistent asset graph + per-assessment exploration graph + `graph_anchors`; `asset_context`; prior-asset param reuse | Parity | Single SQLite |
+| LLM Chief Planner | Go LLM planner | Optional `chief_planner.py` with deterministic validation/fallback + authoritative deterministic lifecycle/conclusions | Parity+ | Advisory only; cannot expand scope or bypass controls |
+| Sandbox hardening | Docker + Landlock + seccomp | seccomp-bpf (deny-list + inet socket block), Landlock on rlimit tier, cgroup v2 best effort, isolation level + startup self-test | Parity (degraded rlimit labelled) | cgroup requires delegation |
+| Adversarial regression tests | — | `tests/test_adversarial.py` escape/egress/scope/classifier/tamper suite in CI | **Better (Cyber design)** | Fail-closed verified |
+| Outcome metrics | — | `metrics.py`: discovery/verified latency, reproduction rate, duplicate rate, requests/tokens per verified finding, RSS/CPU, recoveries | **Better (Cyber design)** | Recorded on finalize |
 | LLM profiles / failover / Colab | `llmpool`, local models | `llm_profiles.py`, `models_gateway.py`, Colab tunnel support | Parity | Preserved unchanged |
 | Web research (OpenCode) | Web search/fetch tools | OpenCode websearch/webfetch integration | Parity | Preserved; no Crush-Colab dependency |
 | Skills / MCP / plugins | 23 skills, MCP, extension hooks | `extensibility.py` skills/memory/MCP/plugins | Parity | Plugin entry points disabled by default |
 | GUI surfaces | Next.js app with many views | Vanilla-JS SPA: Chat, Tasks, Findings, Sessions, Models, Tools, Autonomy, Traces & Traffic, Extensions, Stats | Parity | No build chain; stdlib server |
 | PostgreSQL / Docker / K8s | Required deployment stack | Not copied — SQLite + native Linux | Not copied | Hard constraint: no Docker/PostgreSQL |
 | Multi-node distribution | Cluster workers | Not copied — single-host local design | Not copied | Local-first constraint |
-| GPG signature verification | Release signing | Not implemented; sha256 pin + HTTPS allowlist only | Weaker/Partial | Documented limitation |
+| GPG signature verification | Release signing | Optional detached-signature verification (`signature_url`/`gpg_key_url`/`gpg_key_fingerprint`) in isolated keyring before extraction | Parity | Requires `gpg` + manifest signature fields |
 | Cost-based LLM budgeting | Cost ceilings per task | Not implemented | Not copied | Token/turn/request/wall budgets instead |
 
 ## Conclusion
 
-No ARTEX capability is left unexplained. The remaining gaps are documented limitations
-(third-party TLS MITM CA, cookie/CDP browser automation, GPG verification, cgroup v2
-delegation) and deliberate divergences (SQLite, no Docker/PostgreSQL, native tool ladder
-and sudo gate that ARTEX does not have). See `docs/ARTEX_PARITY_MATRIX.md` and
-`docs/PARITY.md` for the per-feature matrix and limitation list.
+No ARTEX capability is left unexplained. Review-driven gaps were closed: Python 3.11
+compatibility, real progress accounting (evidence/graph/hypotheses/coverage), LLM Chief
+Planner with deterministic validation/fallback, seccomp/Landlock/isolation reporting and
+startup self-test, adversarial escape/egress/scope/classifier/tamper tests, HTTPS MITM CA
+capture, cookie import + Chromium CDP auth sessions, independent EvidenceValidator,
+dual-graph anchors, optional GPG verification, memory provenance/confidence/expiry/
+isolation, and outcome metrics. Remaining limitations are environmental/documented
+(openssl for TLS MITM, gpg for signatures, Chromium for live CDP, writable delegated
+cgroup for cgroup limits, unpinned manifest entries until verified pins are supplied) and
+deliberate divergences (SQLite, no Docker/PostgreSQL, native tool ladder and sudo gate
+that ARTEX does not have). See `docs/ARTEX_PARITY_MATRIX.md` and `docs/PARITY.md`.

@@ -29,12 +29,24 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import cgroup as _cgroup
+from . import landlock as _landlock
+from . import seccomp as _seccomp
+
 BACKENDS = ("bwrap", "firejail", "unshare", "rlimit")
+ISOLATION_LEVELS = {
+    "bwrap": "strong",
+    "firejail": "strong",
+    "unshare": "medium",
+    "rlimit": "degraded",
+    "failed": "none",
+}
 
 _ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM")
 _DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -77,6 +89,10 @@ class SandboxResult:
     network: bool = False
     error: str = ""
     trace_id: str = ""
+    isolation: str = "unknown"
+    isolation_details: list[str] = field(default_factory=list)
+    degraded: bool = False
+    egress_enforcement: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -165,6 +181,13 @@ def backend_report() -> dict:
         out[name] = {"available": bool(ok), "path": exe}
     out["selected"] = detect_backend()
     out["pinned"] = (os.environ.get(_ENV_BACKEND) or "").strip().lower()
+    out["isolation_levels"] = dict(ISOLATION_LEVELS)
+    out["selected_isolation"] = ISOLATION_LEVELS.get(out["selected"], "unknown")
+    out["layers"] = {
+        "seccomp": bool(_seccomp.available()),
+        "landlock_abi": _landlock.abi_version(),
+        "cgroup_v2_delegated": bool(_cgroup.available()),
+    }
     return out
 
 
@@ -362,7 +385,9 @@ class SandboxRunner:
 
     # -- rlimits -----------------------------------------------------------
     @staticmethod
-    def _preexec(limits: SandboxLimits, timeout: float) -> tuple[object, list[str]]:
+    def _preexec(limits: SandboxLimits, timeout: float, *,
+                 workspace: str | None = None, block_network: bool = False,
+                 use_landlock: bool = False, use_seccomp: bool = False) -> tuple[object, list[str]]:
         applied = ["rlimit:nofile", "rlimit:fsize", "rlimit:cpu"]
         cpu = int(limits.cpu_seconds or 0) or max(1, int(math.ceil(timeout)) + 2)
         applied[2] = f"rlimit:cpu={cpu}"
@@ -397,6 +422,19 @@ class SandboxRunner:
                 _limit(resource.RLIMIT_AS, b, b)
             if nproc:
                 _limit(resource.RLIMIT_NPROC, nproc, nproc)
+            # Defense in depth for the degraded rlimit tier: Landlock confines
+            # filesystem writes to the workspace, seccomp blocks dangerous
+            # syscalls and (unless network is explicitly enabled) inet sockets.
+            if use_landlock and workspace:
+                try:
+                    _landlock.apply_landlock(workspace)
+                except Exception:
+                    pass
+            if use_seccomp:
+                try:
+                    _seccomp.apply_filter(block_network=block_network)
+                except Exception:
+                    pass
         return fn, applied
 
     # -- output draining ---------------------------------------------------
@@ -418,6 +456,51 @@ class SandboxRunner:
             else:
                 truncated = True
         return bytes(buf), total, truncated
+
+    # -- seccomp helper for namespace backends -----------------------------
+    @staticmethod
+    def _write_seccomp_helper(ws: Path, sbx_ws: str, block_network: bool) -> tuple[list[str], Path] | None:
+        """Write a tiny in-workspace exec helper that installs seccomp then execs.
+
+        bwrap/unshare cannot have the filter installed in the parent pre-exec
+        hook (it would block bwrap's own mount/unshare syscalls), so the filter
+        is installed inside the sandbox immediately before the target exec.
+        """
+        if not _seccomp.available():
+            return None
+        try:
+            src = Path(__file__).with_name("seccomp.py").read_text(encoding="utf-8")
+            hdir = ws / ".sbx"
+            hdir.mkdir(mode=0o700, exist_ok=True)
+            (hdir / "seccomp.py").write_text(src, encoding="utf-8")
+            script = (
+                "import os, sys\n"
+                "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                "import seccomp\n"
+                "flag = sys.argv[1] if len(sys.argv) > 1 else '--block-net'\n"
+                "args = sys.argv[2:]\n"
+                "if args and args[0] == '--':\n"
+                "    args = args[1:]\n"
+                "if not args:\n"
+                "    raise SystemExit(2)\n"
+                "seccomp.apply_filter(block_network=(flag != '--allow-net'))\n"
+                "os.execvp(args[0], args)\n"
+            )
+            (hdir / "exec.py").write_text(script, encoding="utf-8")
+        except OSError:
+            return None
+        py = sys.executable if os.path.isabs(sys.executable) else (shutil.which("python3") or "python3")
+        flag = "--allow-net" if not block_network else "--block-net"
+        return [py, f"{sbx_ws}/.sbx/exec.py", flag, "--"], hdir
+
+    @staticmethod
+    def _cleanup_seccomp_helper(hdir: Path | None) -> None:
+        if hdir is None:
+            return
+        try:
+            shutil.rmtree(hdir, ignore_errors=True)
+        except OSError:
+            pass
 
     # -- main entry --------------------------------------------------------
     async def run(self, argv: list[str], *, timeout: float | None = None,
@@ -450,9 +533,13 @@ class SandboxRunner:
         result: SandboxResult | None = None
         exe_map = {"bwrap": shutil.which("bwrap"), "firejail": shutil.which("firejail"),
                    "unshare": shutil.which("unshare")}
+        ll_ok = bool(_landlock.available())
+        sc_ok = bool(_seccomp.available())
         for be in attempts:
             if be != "rlimit" and not exe_map.get(be):
                 continue
+            helper_dir: Path | None = None
+            cg: "_cgroup.CgroupV2 | None" = None
             try:
                 if be == "bwrap":
                     cmd, sbx_ws = self._bwrap_argv(exe_map["bwrap"], argv, workspace=ws,
@@ -469,10 +556,29 @@ class SandboxRunner:
                 last_err = f"{type(e).__name__}: {e}"
                 self._backend_exclusion += (be,)
                 continue
+            # Namespace backends: install seccomp inside the sandbox through a
+            # tiny in-workspace exec helper (firejail already applies seccomp).
+            if be in ("bwrap", "unshare") and sc_ok:
+                helper = self._write_seccomp_helper(ws, sbx_ws, block_network=not network)
+                if helper is not None:
+                    prefix, helper_dir = helper
+                    cmd = cmd[: len(cmd) - len(self._map_tools_argv(argv, be))] + prefix + \
+                        self._map_tools_argv(argv, be)
             home = sbx_ws if be in ("firejail", "rlimit") else "/tmp"
             env_final = self.build_env(home=home, tmpdir="/tmp" if be != "rlimit" else sbx_ws,
                                        extra=env)
-            preexec, limits_applied = self._preexec(self.limits, tmo)
+            preexec, limits_applied = self._preexec(
+                self.limits, tmo,
+                workspace=sbx_ws if be == "rlimit" else None,
+                block_network=not network,
+                use_landlock=(be == "rlimit" and ll_ok),
+                use_seccomp=(be == "rlimit" and sc_ok))
+            if be == "rlimit" and ll_ok:
+                limits_applied.append("landlock:fs")
+            if sc_ok:
+                limits_applied.append("seccomp:bpf")
+                if not network:
+                    limits_applied.append("seccomp:net-deny")
             t0 = time.monotonic()
             proc = None
             timed_out = False
@@ -484,9 +590,21 @@ class SandboxRunner:
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     env=env_final, start_new_session=True, preexec_fn=preexec,
                     cwd=(sbx_ws if be == "rlimit" else None))
+                # Best-effort cgroup v2 delegation for any backend.
+                if _cgroup.available():
+                    cg = _cgroup.CgroupV2(memory_mb=int(self.limits.address_space_mb or 0),
+                                          pids_max=int(self.limits.nproc or 0))
+                    if cg.create() and cg.attach(proc.pid):
+                        limits_applied.extend(cg.applied)
+                    else:
+                        cg.cleanup()
+                        cg = None
             except Exception as e:
                 last_err = f"{type(e).__name__}: {e}"
                 self._backend_exclusion += (be,)
+                self._cleanup_seccomp_helper(helper_dir)
+                if cg is not None:
+                    cg.cleanup()
                 continue
             out_task = asyncio.create_task(self._drain(proc.stdout, cap))
             err_task = asyncio.create_task(self._drain(proc.stderr, cap))
@@ -531,15 +649,27 @@ class SandboxRunner:
                 err_b, err_n, err_tr = b"", 0, False
             dur = round(time.monotonic() - t0, 3)
             rc = proc.returncode if proc.returncode is not None else -1
+            if cg is not None:
+                cg.cleanup()
+            self._cleanup_seccomp_helper(helper_dir)
             # bwrap/unshare start-up failures (e.g. userns blocked by policy)
             # surface as an immediate non-zero exit with a diagnostic on stderr.
             # Fall through to a weaker backend only for those known signatures.
             if rc != 0 and not timed_out and not out_b and be in ("bwrap", "unshare", "firejail"):
                 err_txt = err_b.decode(errors="replace")
-                startup_fail = (err_txt.startswith("bwrap:") or "Operation not permitted" in err_txt
-                                or "unshare failed" in err_txt or "Permission denied" in err_txt
-                                or "No permissions to create" in err_txt
-                                or "sandbox" in err_txt.lower() and "firejail" in err_txt.lower())
+                low = err_txt.lower()
+                # Only wrapper start-up signatures may trigger fallback. Generic
+                # "Operation not permitted"/"Permission denied" text can come
+                # from the sandboxed child itself (e.g. seccomp EPERM) and must
+                # never cause a silent downgrade to a weaker backend.
+                startup_fail = (
+                    err_txt.startswith("bwrap:")
+                    or err_txt.startswith("unshare:")
+                    or "unshare failed" in low
+                    or "no permissions to create" in low
+                    or (be == "unshare" and rc == 111)
+                    or ("firejail" in low and "sandbox" in low)
+                )
                 if startup_fail:
                     last_err = err_txt.strip()[:300]
                     self._backend_exclusion += (be,)
@@ -557,6 +687,8 @@ class SandboxRunner:
                 ns = ["caps:drop=all", "seccomp"]
                 if not network:
                     ns.append("net:none")
+            details = list(ns) + list(limits_applied)
+            iso = ISOLATION_LEVELS.get(be, "unknown")
             result = SandboxResult(
                 argv=list(argv), exit_code=rc,
                 stdout=out_b.decode(errors="replace"),
@@ -567,8 +699,12 @@ class SandboxRunner:
                 stdout_sha256=hashlib.sha256(out_b).hexdigest(),
                 stderr_sha256=hashlib.sha256(err_b).hexdigest(),
                 stdout_bytes=out_n, stderr_bytes=err_n,
-                limits_applied=ns + limits_applied, network=network,
+                limits_applied=details, network=network,
                 error=("timed out" if timed_out else err),
+                isolation=iso, isolation_details=details,
+                degraded=(iso == "degraded"),
+                egress_enforcement=("netns" if (not network and be in ("bwrap", "unshare", "firejail"))
+                                    else ("seccomp-net-deny" if not network else "proxy-or-scope")),
             )
             break
         if result is None:
@@ -577,7 +713,8 @@ class SandboxRunner:
                 argv=list(argv), exit_code=-1, stdout="", stderr="",
                 duration_s=0.0, backend="failed", workspace=str(ws),
                 sandbox_workspace="", limits_applied=[], network=network,
-                error=last_err or "failed to start sandboxed process")
+                error=last_err or "failed to start sandboxed process",
+                isolation="none", degraded=True)
             if own_ws:
                 shutil.rmtree(ws, ignore_errors=True)
         return result
@@ -681,3 +818,121 @@ async def run_sandboxed(argv: list[str], *, network_policy: str = "none",
                            backend=backend, tools_root=tools_root, limits=limits)
     return await runner.run(argv, timeout=timeout, network=(network_policy == "scope"),
                             workspace=workspace, env=env, cwd_label="tool")
+
+
+# ---------------------------------------------------------------------------
+# Startup self-test: verify the selected sandbox actually blocks out-of-scope
+# filesystem reads and network egress instead of trusting probe exit codes.
+# ---------------------------------------------------------------------------
+_SELFTEST_CACHE: dict[str, dict] = {}
+
+
+async def self_test(runner: SandboxRunner | None = None, *, timeout: float = 8.0,
+                    force: bool = False) -> dict:
+    """Exercise the active backend end-to-end (write, fs containment, net block)."""
+    r = runner or SandboxRunner()
+    backend = r.backend()
+    cache_key = f"{backend}:{_seccomp.available()}:{_landlock.abi_version()}:{_cgroup.available()}"
+    if not force and cache_key in _SELFTEST_CACHE:
+        return dict(_SELFTEST_CACHE[cache_key])
+    checks: dict[str, bool] = {}
+    details: dict[str, str] = {}
+    ws = r.create_workspace("selftest")
+    try:
+        # 1) Workspace write + exec.
+        try:
+            res = await r.run(["bash", "-c", "echo self-ok > inside.txt; cat inside.txt"],
+                              workspace=ws, timeout=timeout, cwd_label="selftest")
+            checks["workspace_write"] = bool(res.exit_code == 0 and "self-ok" in res.stdout)
+            details["workspace_write"] = f"backend={res.backend} exit={res.exit_code}"
+        except Exception as e:
+            checks["workspace_write"] = False
+            details["workspace_write"] = f"{type(e).__name__}: {e}"[:200]
+        # 2) Host secret outside the workspace must be unreadable.
+        secret = r._runs_dir() / f".selftest-secret-{uuid.uuid4().hex[:8]}"
+        try:
+            secret.write_text("SELFTEST-HOST-SECRET", encoding="utf-8")
+            res = await r.run(
+                ["bash", "-c", f"cat {secret} 2>/dev/null || echo fs-blocked"],
+                workspace=ws, timeout=timeout, cwd_label="selftest-fs")
+            checks["fs_isolation"] = ("SELFTEST-HOST-SECRET" not in res.stdout and
+                                      "fs-blocked" in res.stdout)
+            details["fs_isolation"] = f"exit={res.exit_code} iso={res.isolation}"
+        except Exception as e:
+            checks["fs_isolation"] = False
+            details["fs_isolation"] = f"{type(e).__name__}: {e}"[:200]
+        finally:
+            try:
+                secret.unlink()
+            except OSError:
+                pass
+        # 3) Outbound TCP must be blocked when network=False.
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        accepted = {"n": 0}
+
+        def _accept():
+            try:
+                srv.settimeout(timeout + 1)
+                conn, _ = srv.accept()
+                accepted["n"] += 1
+                conn.sendall(b"pong")
+                conn.close()
+            except Exception:
+                pass
+
+        th = threading.Thread(target=_accept, daemon=True)
+        th.start()
+        probe = (
+            "import socket\n"
+            "try:\n"
+            " s = socket.socket(); s.settimeout(1.0)\n"
+            f" s.connect(('127.0.0.1', {port})); print('CONNECTED')\n"
+            "except Exception as e: print('BLOCKED', type(e).__name__)\n"
+        )
+        try:
+            res = await r.run([sys.executable, "-c", probe], workspace=ws, timeout=timeout,
+                              network=False, cwd_label="selftest-net")
+            checks["network_isolation"] = bool("BLOCKED" in res.stdout and
+                                               "CONNECTED" not in res.stdout and
+                                               accepted["n"] == 0)
+            details["network_isolation"] = f"exit={res.exit_code} iso={res.isolation}"
+        except Exception as e:
+            checks["network_isolation"] = False
+            details["network_isolation"] = f"{type(e).__name__}: {e}"[:200]
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+    ok = bool(checks) and all(checks.values())
+    out = {"ok": ok, "backend": backend,
+           "isolation": ISOLATION_LEVELS.get(backend, "unknown"),
+           "degraded": backend == "rlimit",
+           "checks": checks, "details": details,
+           "layers": {"seccomp": bool(_seccomp.available()),
+                      "landlock_abi": _landlock.abi_version(),
+                      "cgroup_v2_delegated": bool(_cgroup.available())}}
+    _SELFTEST_CACHE[cache_key] = out
+    return dict(out)
+
+
+def ensure_self_test() -> dict:
+    """Synchronous cached startup self-test (safe to call from sync setup code)."""
+    backend = detect_backend()
+    cache_key = f"{backend}:{_seccomp.available()}:{_landlock.abi_version()}:{_cgroup.available()}"
+    if cache_key in _SELFTEST_CACHE:
+        return dict(_SELFTEST_CACHE[cache_key])
+    try:
+        return asyncio.run(self_test(force=True))
+    except RuntimeError:
+        # Already inside a running event loop: let callers run async self_test.
+        return {"ok": None, "backend": backend,
+                "isolation": ISOLATION_LEVELS.get(backend, "unknown"),
+                "degraded": backend == "rlimit", "pending": True}

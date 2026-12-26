@@ -75,10 +75,26 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_webui.py::test_gui_autonomy_traces_traffic_evidence_tools_and_extensions
-      - name: Adversarial sandbox, egress, tool-ladder and parallel-worker checks
+      - name: Sandbox startup self-test (isolation levels + seccomp/Landlock report)
+        env:
+          AGENTIC_KALI_OFFLINE: "1"
+        run: |
+          python cyber-agent.py sandbox --probe > /tmp/sandbox_probe.json
+          python - <<'PY'
+          import json
+          rep = json.load(open('/tmp/sandbox_probe.json'))
+          st = rep.get('self_test') or {}
+          assert st.get('ok') is True, st
+          assert st.get('isolation') in ('strong', 'medium', 'degraded'), st
+          print('self_test ok:', st.get('backend'), st.get('isolation'), st.get('checks'))
+          PY
+      - name: Adversarial sandbox, egress, scope, classifier, tamper and planner-safety checks
         env:
           AGENTIC_KALI_OFFLINE: "1"
         run: >-
           python -m pytest -q
           tests/test_sandbox.py tests/test_egress_guard.py tests/test_tool_manager.py
           tests/test_tool_resolver.py tests/test_parallel_planner.py
+          tests/test_adversarial.py tests/test_chief_planner.py tests/test_progress.py
+          tests/test_evidence_intel.py tests/test_memory.py tests/test_gpg_tools.py
+          tests/test_metrics.py

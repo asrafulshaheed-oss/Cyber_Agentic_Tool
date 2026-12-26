@@ -467,11 +467,14 @@ async def probe_login_bypass(session: HttpSession, point: Point) -> list[dict]:
             logged_in = True
         if logged_in and not (base_fail_terms is None and not base_cookies and base.status in (200, 302)):
             url, body = point.send_args(ov)
+            # Precompute outside the f-string: backslashes in f-string
+            # expressions are a SyntaxError before Python 3.12 (PEP 701).
+            excerpt = re.sub(r"\s+", " ", r.body[:220])
             proof = (f"Baseline invalid login -> HTTP {base.status} {base.location[:120]} "
                      f"cookies={sorted(base_cookies)}\n"
                      f"Payload ({uf}={payload!r}, {pw}='x') -> HTTP {r.status} {r.location[:120]} "
                      f"new_cookies={new_cookies}\n"
-                     f"Response excerpt: {re.sub(r'\\s+', ' ', r.body[:220])}")
+                     f"Response excerpt: {excerpt}")
             return [make_finding(
                 point.url, f"SQL injection authentication bypass in login form ({uf})", "high",
                 "sqli_auth_bypass", confidence=0.85,

@@ -242,6 +242,147 @@ def _strip_root_wrapper(argv: list[str]) -> tuple[list[str], list[str]]:
     return inner[i:], flags
 
 
+def _shell_script_arg(args: list[str]) -> str | None:
+    """Return the script string for ``sh/bash -c`` (including combined flags
+    such as ``-lc``, ``-ec``, ``-xc``); ``None`` if not a command-string shell."""
+    for i, tok in enumerate(args):
+        if tok == "--":
+            return None
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", tok or ""):
+            return args[i + 1] if i + 1 < len(args) else ""
+        if not tok.startswith("-"):
+            return None
+    return None
+
+
+def _unwrap_command_wrapper(prog: str, args: list[str]) -> tuple[list[str], str, str]:
+    """Unwrap benign command wrappers so chained payloads are classified.
+
+    Returns ``(inner_argv, extra_level, extra_reason)``.  A wrapper that can
+    supply arguments from outside the argv (e.g. ``xargs``) raises the floor to
+    CAUTION even when the inner command itself looks benign.
+    """
+    a = [str(x) for x in args]
+    i = 0
+    extra_level, extra_reason = SAFE, ""
+    if prog == "env":
+        while i < len(a):
+            tok = a[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-u", "-C", "-S", "--unset", "--chdir", "--split-string"):
+                if tok in ("-S", "--split-string") and i + 1 < len(a):
+                    try:
+                        split = shlex.split(a[i + 1], posix=True)
+                    except Exception:
+                        split = a[i + 1].split()
+                    a = split + a[i + 2:]
+                    i = 0
+                    continue
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                i += 1
+                continue
+            break
+        return a[i:], extra_level, extra_reason
+    if prog == "command":
+        if any(t in ("-v", "-V") for t in a):
+            return [], SAFE, ""
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            i += 1
+        return a[i:], extra_level, extra_reason
+    if prog == "exec":
+        while i < len(a):
+            tok = a[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok == "-a":
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            break
+        return a[i:], extra_level, extra_reason
+    if prog in ("nohup", "setsid", "stdbuf"):
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if prog == "stdbuf" and a[i] in ("-i", "-o", "-e") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        return a[i:], extra_level, extra_reason
+    if prog == "nice":
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if a[i] in ("-n", "--adjustment") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        return a[i:], extra_level, extra_reason
+    if prog == "ionice":
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if a[i] in ("-c", "-n", "-p") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        return a[i:], extra_level, extra_reason
+    if prog == "timeout":
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if a[i] in ("-s", "-k", "--signal", "--kill-after") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        if i < len(a):
+            i += 1  # duration token
+        return a[i:], extra_level, extra_reason
+    if prog == "taskset":
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if a[i] in ("-c", "--cpu-list") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        if i < len(a) and not a[i].startswith("-"):
+            i += 1  # mask/list token
+        return a[i:], extra_level, extra_reason
+    if prog == "busybox":
+        return a[i:], extra_level, extra_reason
+    if prog == "xargs":
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "--":
+                i += 1
+                break
+            if a[i] in ("-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a") and i + 1 < len(a):
+                i += 2
+                continue
+            i += 1
+        extra_level, extra_reason = CAUTION, "xargs supplies arguments from stdin"
+        return a[i:], extra_level, extra_reason
+    return a, extra_level, extra_reason
+
+
 def _classify_single(argv: list[str], *, scratch_dir: str,
                      scope_check: Callable[[str], bool] | None,
                      matches: list[str]) -> tuple[str, str, bool]:
@@ -265,13 +406,27 @@ def _classify_single(argv: list[str], *, scratch_dir: str,
         return _classify_single(inner, scratch_dir=scratch_dir,
                                 scope_check=scope_check, matches=matches)
 
+    # --- wrapper commands: unwrap to the real command --------------------
+    if prog in ("env", "command", "exec", "nohup", "setsid", "nice", "ionice",
+                "timeout", "stdbuf", "taskset", "busybox", "xargs", "sudo", "doas"):
+        inner, extra_level, extra_reason = _unwrap_command_wrapper(prog, args)
+        if inner:
+            lvl, reason, rev = _classify_single(inner, scratch_dir=scratch_dir,
+                                                scope_check=scope_check, matches=matches)
+            if lvl == DESTRUCTIVE:
+                return lvl, reason, False
+            if extra_level == CAUTION:
+                return CAUTION, f"{prog} wrapper: {extra_reason}; {reason}"[:400], rev
+            return lvl, reason, rev
+        if extra_level == CAUTION:
+            return CAUTION, extra_reason, True
+        if prog in ("command", "env", "nice", "ionice", "nohup", "setsid", "stdbuf",
+                    "taskset", "timeout", "busybox"):
+            return SAFE, f"{prog} without a command", True
+
     # --- shell strings ----------------------------------------------------
-    if prog in ("sh", "bash", "zsh", "dash", "ksh", "ash") and "-c" in args:
-        try:
-            idx = args.index("-c")
-            script = args[idx + 1] if idx + 1 < len(args) else ""
-        except Exception:
-            script = ""
+    script = _shell_script_arg(args) if prog in ("sh", "bash", "zsh", "dash", "ksh", "ash") else None
+    if script is not None:
         return _classify_shell(script, scratch_dir=scratch_dir,
                                scope_check=scope_check, matches=matches)
 

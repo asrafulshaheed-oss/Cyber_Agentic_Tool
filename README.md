@@ -362,21 +362,60 @@ instead of a one-shot DAG. The legacy fixed-DAG pipeline is still available with
   **exhaustion detector** (N wake-ups without new graph edges/evidence) prevent runaway loops.
 - **Crash resume**: `planner resume <assessment>` requeues interrupted intents from durable SQLite state
   without repeating completed work.
-- SQLite schema v3 adds: `graph_nodes/edges`, `assets/asset_edges`, `todolist`, `intents`, `traces`
-  (+FTS5), `blobs`, `exchanges`, `evidence_links`, `approvals`, `budgets`, `auth_sessions`, `memory`.
+- SQLite schema v3 adds: `graph_nodes/edges`, `assets/asset_edges`, `graph_anchors`, `todolist`, `intents`,
+  `traces` (+FTS5), `blobs`, `exchanges`, `evidence_links`, `approvals`, `budgets`, `auth_sessions`, `memory`.
+- **Progress tracker** (`progress.py`): durable progress counts exploration graph nodes/edges, evidence rows,
+  verified/terminal findings, completed hypotheses, coverage growth (targets/endpoints/params/services) and
+  persistent assets. Traces, todolist churn and retries are excluded so a worker spinning on the same failing
+  tool cannot mask a stall; new evidence alone counts as progress (fixes false "exhausted" conclusions).
+- **Dual graph + anchors**: the persistent asset graph (`assets/asset_edges`) is linked to each per-assessment
+  exploration graph (`graph_nodes/edges`) through `graph_anchors`; `store.asset_context(target)` joins them,
+  and the planner reuses parameters from prior assessments' asset graph before rediscovering them.
+- **LLM Chief Planner** (optional, `agentic_kali/chief_planner.py`): when a healthy non-mock model exists
+  (`AGENTIC_KALI_LLM_PLANNER=auto|on|off`, default `auto`; `AGENTIC_KALI_LLM_PLANNER_TIMEOUT=20`;
+  `AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS=6`) it reads a compact untrusted-framed snapshot and proposes typed
+  intents. Independent deterministic validation drops unknown kinds, out-of-scope targets, unknown finding
+  IDs, malformed payloads and any approval/privilege-bypass keys (`approved`, `sudo`, `bypass_scope`,
+  `skip_sandbox`, `password`, ...). Mandatory deterministic lifecycle intents are always kept, deterministic
+  conclusions are authoritative, and timeout/invalid JSON/mock-only environments fall back to the
+  deterministic planner. Decisions and rejected proposals are persisted as `planner` traces and counted
+  against the token budget.
+- **Independent Evidence Validator** (`evidence_validator.py`): before `verified`, a separate validator checks
+  linked evidence rows, re-hashes every raw blob (tamper detection), requires trace-bound recorded exchanges
+  with matching digests, and replays the exact request to confirm status/body (or proof markers). Verdicts are
+  persisted as `evidence_validation` traces; any failure keeps the finding unverified.
+- **Outcome metrics** (`metrics.py`): each finalized assessment records time to first discovery, time to first
+  verified finding, independent reproduction rate, duplicate investigation rate, requests/tokens per verified
+  finding, wall clock, peak RSS/CPU and recovery count (`result["metrics"]` + `metrics` trace).
 
 ### Native sandbox & egress governance (no Docker)
 - `sandbox.py` auto-selects `bwrap → firejail → unshare -r -m -n -p → rlimit` and cannot be disabled
   (`AGENTIC_KALI_SANDBOX_BACKEND=off` is ignored). Every tool invocation and shell runs through it:
   read-only system dirs, hidden `/home` + `/root`, tmpfs `/tmp`, per-run writable scratch, `--cap-drop ALL`,
   network namespace isolated by default, rlimits, process-group kill on timeout, bounded output + sha256.
+- **Hardening layers**: seccomp-bpf filter (dangerous syscall deny-list + inet socket block when
+  `network=False`) on the `rlimit` pre-exec path and through an in-workspace exec helper for `bwrap`/`unshare`;
+  Landlock filesystem confinement for `rlimit`; best-effort delegated cgroup v2 limits. Each result reports
+  its actual isolation level (`strong` / `medium` / `degraded`, plus a `degraded` flag for `rlimit`) and the
+  bootstrap records an `isolation` trace. `sandbox.self_test()` verifies workspace writes, host-file isolation
+  and outbound network blocking at startup (`cyber-agent.py sandbox --probe` prints the full report).
+- **Egress proxy for sandboxed tools**: the planner starts a recording proxy per assessment and injects
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (+ CA bundle when HTTPS interception is active) into sandboxed
+  HTTP-capable tools. Raw-socket utilities (nmap, masscan, hping3, zmap, ...) cannot use an HTTP proxy and
+  are handled as a separate approval-required class (`raw-socket:approval+scope`), never silently proxied.
 - `egress_guard.py` derives a deny-by-default allowlist from the confirmed scope, hard-denies
   metadata/link-local/multicast addresses, resolves + pins DNS (rebinding protection), and logs every denial
   (`egress_denials`, visible in **Autonomy** and CLI).
 - `NoiseGovernor` enforces per-host token bucket, concurrency slots, jitter, 429/503 backoff and request dedupe.
 - `traffic.py` records every HTTP exchange through content-addressed masked blobs (Authorization, Cookie,
   Set-Cookie, API keys and tokens are masked at write time), and ships a stdlib asyncio recording proxy
-  (`cyber-agent.py proxy`) with the same allowlist and pacing.
+  (`cyber-agent.py proxy`) with the same allowlist and pacing. With `mitm=True` and the `openssl` CLI it
+  creates a local CA (`proxy_ca/`, 0700 dir, 0600 key), mints per-host leaf certificates and records
+  allowlisted HTTPS CONNECT exchanges too; without openssl it falls back to allowlist-checked tunnel logging.
+- **Authenticated sessions** (`auth_sessions.py`): import a Netscape `cookies.txt` or JSON cookie export
+  (target-filtered, expired cookies dropped) or launch headless Chromium through the recording proxy and
+  capture cookies over CDP using a stdlib WebSocket client. Stored sessions are applied to `HttpSession` and
+  planner probes, and re-injected during evidence replay even though recorded Cookie headers are masked.
 - Replay (`replay_exchange`) and retest (`retest_finding`) re-issue the exact proof through the same
   scope/egress client, diff the response, and update the finding's retest state.
 
@@ -442,6 +481,10 @@ JSON API (`/api/tools/resolve`, `/api/tools/package-search`, `/api/tools/capabil
   only after explicit approval (`--approved` or GUI confirmation): HTTPS trusted hosts only, redirect-host
   check, size cap, re-hash on disk **before** extraction, safe archive extraction (rejects traversal,
   absolute paths, symlinks, device nodes), verify/remove and per-task sandbox PATH mapping.
+- **Optional GPG verification**: manifest entries may set `signature_url`, `gpg_key_url` and
+  `gpg_key_fingerprint`; when present, the detached signature is verified with `gpg` in an isolated temporary
+  keyring (0700) before extraction, the fingerprint pin is enforced, and the verification result is stored in
+  `.installed.json` and re-checked by `verify`. Incomplete or failing signature configuration is rejected.
 - **Honest note:** repo manifest entries ship **unpinned** (`sha256=""`) because checksums were not
   independently verified in this environment; unpinned entries are refused. Supply a verified pin via
   `data/tool_manifest_override.json` (or `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`) to enable installation.
@@ -449,8 +492,11 @@ JSON API (`/api/tools/resolve`, `/api/tools/package-search`, `/api/tools/capabil
 ### Extensibility
 - **Skills** — markdown/JSON skill files with triggers, targets, tools and prompt fragments; relevance-scored
   and framed as untrusted data (`UNTRUSTED_SKILL_DATA`).
-- **Shared memory** — per-target/per-project notes with provenance, relevance retrieval, untrusted framing
-  (`UNTRUSTED_MEMORY_DATA`) and compaction; never auto-trusted as fact.
+- **Shared memory** — per-target/per-project notes with provenance (`source`, `client`), confidence scores,
+  optional TTL/expiry (expired notes excluded from retrieval and purged on compaction), duplicate-content
+  detection (same scope + normalized hash updates the existing row), freshness/confidence-weighted relevance
+  retrieval, strict target/assessment scope isolation, untrusted framing (`UNTRUSTED_MEMORY_DATA`) and
+  compaction; never auto-trusted as fact.
 - **MCP** — stdio and HTTP JSON-RPC clients with exact-argv approval gate, per-server tool allowlist,
   secret redaction and trace records (`mcp servers|tools|call`).
 - **Worker plugins** — Python entry points (`agentic_kali.workers`), disabled by default, explicit env
@@ -560,14 +606,15 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 238 tests, ~66 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions)
+python3 -m pytest tests -q                 # full offline suite: 282 tests, ~70 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks
 ```
 
 CI: `.github/workflows/ci.yml` runs byte-compile/JS/manifest lint, the pytest matrix (Python 3.11–3.13),
 and offline integration checks (planner lifecycle + crash resume, WebUI autonomy surfaces, adversarial
-sandbox/egress/tool-manager tests). Measured micro-benchmarks (median): cache 2000 ops 0.0076 s,
+sandbox/egress/scope/classifier/tool-tamper tests, LLM chief-planner validation/fallback, progress tracker,
+evidence intelligence, memory, GPG verification, metrics). Measured micro-benchmarks (median): cache 2000 ops 0.0076 s,
 1000-task DAG 0.0147 s, 500 graph nodes+edges 0.0248 s, 500 todolist set+update 0.0157 s,
 500 traces + FTS5 search 0.0509 s, 100 masked traffic exchanges + evidence 0.0587 s.
 
@@ -603,4 +650,6 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
 - Every tool execution is routed through the native sandbox (no disable switch); scope confirmation,
   PrivilegeGuard, approval queue, budgets and secret masking are deterministic and cannot be overridden by
   the model or a CLI flag. See `docs/SECURITY_MODEL.md` and `docs/PARITY.md` for current limitations
-  (e.g. third-party TLS MITM, unpinned portable manifest entries, auth-session import).
+  (e.g. HTTPS interception requires `openssl`, cgroup v2 limits require a delegated writable cgroup,
+  portable manifest entries ship unpinned until a verified pin is supplied, GPG verification requires
+  manifest signature fields + `gpg`, browser cookie capture requires Chromium).

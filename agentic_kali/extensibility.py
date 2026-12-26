@@ -311,14 +311,17 @@ def load_planner_skills(settings=None, objective: str = "", targets: list[str] |
 # Memory (shared notes, retrieved by relevance, never auto-trusted)
 # ===========================================================================
 def remember(store, text: str, *, scope: str = "project", key: str = "",
-             tags: str = "", source: str = "") -> str:
-    """Persist a memory note with provenance metadata in ``tags``."""
+             tags: str = "", source: str = "", confidence: float = 0.5,
+             ttl_s: float = 0.0, target: str = "", client: str = "") -> str:
+    """Persist a memory note with provenance, confidence and optional expiry."""
     content = redact(str(text or ""))[:20000]
     if not content.strip():
         raise ValueError("memory text is empty")
     mem_key = (key or hashlib.sha1(content.encode("utf-8")).hexdigest()[:12]).strip()[:120]
     meta_tags = ",".join(x for x in [tags.strip(), f"source:{source}" if source else ""] if x)
-    return store.put_memory(scope or "project", mem_key, content, tags=meta_tags[:500])
+    return store.put_memory(scope or "project", mem_key, content, tags=meta_tags[:500],
+                            source=source, confidence=confidence, ttl_s=ttl_s,
+                            target=target, client=client)
 
 
 def relevant_memory(store, objective: str, targets: list[str] | None = None,
@@ -356,18 +359,48 @@ def relevant_memory(store, objective: str, targets: list[str] | None = None,
             except Exception:
                 pass
 
+    # Strict target/client isolation: only notes scoped to one of this task's
+    # targets, the shared "project" scope, or an explicitly requested scope
+    # may be retrieved.  Notes from other targets/assessments are never mixed in.
+    allowed_scopes = set(targets) | {"project"}
+    if scope:
+        allowed_scopes.add(str(scope))
+    now_ts = time.time()
     scored: list[tuple[float, float, str, dict]] = []
     token_set = set(tokens)
     for mid, row in candidates.items():
+        rscope = str(row.get("scope") or "")
+        if rscope not in allowed_scopes:
+            continue
+        exp = float(row.get("expires_at") or 0)
+        if exp and exp <= now_ts:
+            continue
         hay = " ".join([str(row.get("content") or ""), str(row.get("mem_key") or ""),
                         str(row.get("tags") or ""), str(row.get("scope") or "")]).lower()
         overlap = sum(1 for t in token_set if t in hay)
-        scope_bonus = 2.0 if str(row.get("scope") or "") in targets else 0.0
-        score = float(overlap) * 1.5 + scope_bonus
+        scope_bonus = 2.0 if rscope in targets else 0.0
+        try:
+            conf = max(0.0, min(1.0, float(row.get("confidence") if row.get("confidence") is not None else 0.5)))
+        except (TypeError, ValueError):
+            conf = 0.5
+        # Freshness decay (30-day half-life) + confidence weighting.
+        age_days = max(0.0, (now_ts - float(row.get("updated") or now_ts)) / 86400.0)
+        freshness = 0.5 ** (age_days / 30.0)
+        score = float(overlap) * 1.5 + scope_bonus + conf * 1.0 + freshness * 0.5
         scored.append((score, float(row.get("updated") or 0), mid, row))
     scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
     out: list[dict] = []
-    for score, _updated, _mid, row in scored[: max(1, int(limit or 5))]:
+    chosen = scored[: max(1, int(limit or 5))]
+    try:
+        with store._lock:
+            for _score, _u, _mid, row in chosen:
+                store.conn.execute(
+                    "UPDATE memory SET use_count=use_count+1, last_used=? WHERE id=?",
+                    (now_ts, row.get("id")))
+            store.conn.commit()
+    except Exception:
+        pass
+    for score, _updated, _mid, row in chosen:
         content = str(row.get("content") or "")
         out.append({
             "id": row.get("id"),
@@ -376,6 +409,11 @@ def relevant_memory(store, objective: str, targets: list[str] | None = None,
             "tags": row.get("tags") or "",
             "content": wrap_untrusted("memory", content, 1500),
             "score": round(score, 2),
+            "confidence": row.get("confidence"),
+            "source": row.get("source") or "",
+            "target": row.get("target") or "",
+            "expires_at": row.get("expires_at") or 0,
+            "use_count": row.get("use_count") or 0,
             "created": row.get("created"),
             "updated": row.get("updated"),
             "untrusted": True,
@@ -385,9 +423,13 @@ def relevant_memory(store, objective: str, targets: list[str] | None = None,
 
 
 def compact_memory(store, *, keep_per_scope: int = 200) -> dict:
-    """Bound memory table growth by deleting the oldest notes per scope."""
+    """Bound memory table growth by purging expired notes and oldest per scope."""
     keep = max(1, int(keep_per_scope))
     removed = 0
+    try:
+        removed += int(store.purge_expired_memory() or 0)
+    except Exception:
+        pass
     scopes = [r[0] for r in store.conn.execute(
         "SELECT DISTINCT scope FROM memory WHERE scope IS NOT NULL").fetchall()]
     with store._lock:

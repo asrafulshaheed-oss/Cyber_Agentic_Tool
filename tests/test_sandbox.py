@@ -94,8 +94,9 @@ def test_network_isolation_and_opt_in(tmp_path, runs):
     t.start()
     probe = (
         "import socket,sys\n"
-        f"s=socket.socket(); s.settimeout(1.5)\n"
-        f"try:\n s.connect(('127.0.0.1',{port})); print('CONNECTED'); print(s.recv(8).decode())\n"
+        "try:\n"
+        " s=socket.socket(); s.settimeout(1.5)\n"
+        f" s.connect(('127.0.0.1',{port})); print('CONNECTED'); print(s.recv(8).decode())\n"
         "except Exception as e: print('BLOCKED', type(e).__name__)\n"
     )
 

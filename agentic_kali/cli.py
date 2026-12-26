@@ -61,6 +61,15 @@ def build_runtime(settings: Settings, scope: Scope | None = None):
                   tool_manager=tool_manager)
     sup.traffic = ctx.traffic
     try:
+        from .sandbox import ensure_self_test
+        ctx.sandbox_status = ensure_self_test()
+        if ctx.sandbox_status.get("ok") is False:
+            store.audit("sandbox", "self_test_failed",
+                        f"backend={ctx.sandbox_status.get('backend')} "
+                        f"checks={ctx.sandbox_status.get('checks')}"[:500])
+    except Exception:
+        ctx.sandbox_status = {}
+    try:
         from .privilege_gate import SudoSafetyGate
         from .tool_resolver import ToolResolver
         ctx.sudo_gate = SudoSafetyGate(runner=sup.sandbox)
@@ -619,12 +628,16 @@ def cmd_sandbox(args) -> int:
     from .sandbox import backend_report
     rep = backend_report()
     if getattr(args, "probe", False):
+        from .sandbox import self_test
         ctx = build_runtime(Settings(), Scope())
         res = asyncio.run(ctx.supervisor.run(["echo", "sandbox-ok"], timeout=10.0, network=False,
                                              tool_names=[]))
         rep["probe"] = {"exit_code": res.exit_code, "backend": res.backend,
                         "stdout": (res.stdout or "").strip()[:200], "error": res.error,
-                        "workspace": res.workspace, "sandbox_workspace": res.sandbox_workspace}
+                        "workspace": res.workspace, "sandbox_workspace": res.sandbox_workspace,
+                        "isolation": res.isolation, "degraded": res.degraded,
+                        "limits_applied": res.limits_applied}
+        rep["self_test"] = asyncio.run(self_test(ctx.supervisor.sandbox, force=True))
     _print(rep)
     return 0
 
@@ -640,12 +653,13 @@ def cmd_proxy(args) -> int:
     proxy = RecordingProxy(
         traffic, EgressGuard(), NoiseGovernor(rate_per_sec=float(args.rate or 5.0)),
         assessment_id=args.assessment or "", task_id=args.task or "",
-        host=args.host, port=int(args.port), source="proxy")
+        host=args.host, port=int(args.port), source="proxy", mitm=True)
 
     async def _serve():
         await proxy.start()
         print(f"Recording proxy listening on {proxy.url} "
-              f"(assessment={args.assessment or '-'}); Ctrl+C to stop", flush=True)
+              f"(assessment={args.assessment or '-'}, https_mitm={proxy.mitm}, "
+              f"ca={proxy.ca_cert_path or '-'}); Ctrl+C to stop", flush=True)
         try:
             while True:
                 await asyncio.sleep(3600)
