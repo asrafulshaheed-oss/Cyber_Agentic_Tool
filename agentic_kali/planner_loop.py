@@ -128,13 +128,16 @@ class AutonomousLoop:
     """Closed-loop planner + bounded parallel workers with durable resume."""
 
     def __init__(self, ctx: Context, *, max_parallel: int = 4, on_event=None,
-                 max_wakeups: int = 16, max_no_progress: int = 2, summary_fn=None):
+                 max_wakeups: int = 16, max_no_progress: int = 2, summary_fn=None,
+                 worker_timeout: float = 0.0):
         self.ctx = ctx
         self.max_parallel = max(1, int(max_parallel or 4))
         self.on_event = on_event or (lambda *a: None)
         self.max_wakeups = max(1, int(max_wakeups))
         self.max_no_progress = max(1, int(max_no_progress))
         self._summary_fn = summary_fn
+        # Per-worker wall-clock cap (0 = rely on the task wall-clock budget).
+        self.worker_timeout = max(0.0, float(worker_timeout or 0.0))
         self.stop_reason = ""
         try:
             self.ctx.on_event = self.on_event
@@ -219,6 +222,19 @@ class AutonomousLoop:
                 rate_per_sec=float(rate_per_sec or 0.0),
                 host_concurrency=int(host_concurrency or 0))
             payload["budget_requested"] = True
+        # Global governance knobs: rate + per-host concurrency are ceilings
+        # shared by ALL concurrent workers (never per-worker unbounded).
+        try:
+            gov = getattr(self.ctx, "governor", None)
+            if gov is not None:
+                rate = float(budget.get("rate_per_sec") or rate_per_sec or 0.0)
+                hc = int(budget.get("host_concurrency") or host_concurrency or 0)
+                if rate > 0:
+                    gov.rate = max(0.05, rate)
+                if hc > 0:
+                    gov.concurrency = max(1, hc)
+        except Exception:
+            pass
 
         # Bootstrap context (environment, tool discovery, research) once.
         if not payload.get("bootstrapped"):
@@ -272,6 +288,13 @@ class AutonomousLoop:
                 if iid:
                     self._emit("planner_intent", f"queued {spec['kind']} for {spec.get('target', '')} "
                                                 f"({spec.get('objective', '')[:120]})")
+                    step_id = str((spec.get("payload") or {}).get("step_id") or "")
+                    if step_id.startswith("exploit:"):
+                        try:
+                            store.set_todo_item(ptid, step_id, spec.get("objective", step_id)[:300],
+                                                "pending", owner="planner", order=60)
+                        except Exception:
+                            pass
 
             self._resolve_approval_waiters(aid, ptid)
             active = store.list_intents(ptid, status="running")
@@ -334,15 +357,7 @@ class AutonomousLoop:
 
             self._persist_state(aid, ptid, objective, payload)
             self._update_todo_for_intent_batch(claimed, "in_progress")
-            results = await asyncio.gather(
-                *(self._run_intent_guarded(it, aid, ptid, objective) for it in claimed),
-                return_exceptions=True)
-            for it, res in zip(claimed, results):
-                if isinstance(res, BaseException):
-                    res = {"ok": False, "error": f"{type(res).__name__}: {res}"}
-                self._write_back(aid, ptid, objective, it, res)
-                if res.get("concluded"):
-                    concluded_reason = str(res.get("reason") or "concluded")
+            concluded_reason = await self._run_batch(claimed, aid, ptid, objective)
             if concluded_reason:
                 self.stop_reason = concluded_reason
                 break
@@ -372,6 +387,86 @@ class AutonomousLoop:
                        "intents": store.intent_counts(ptid)},
             "attempts": 0, "goal": objective[:400]})
         return await self._finalize(aid, ptid, objective, targets, terminal_status)
+
+    async def _run_batch(self, claimed: list[dict], aid: str, ptid: str,
+                         objective: str) -> str:
+        """Run claimed intents concurrently with per-completion write-back.
+
+        * Every completion writes its trace/evidence/graph edges to SQLite
+          IMMEDIATELY, so sibling workers still running can consume the new
+          knowledge (shared exploration graph) without waiting for the batch.
+        * A failing/timed-out worker only ends its own branch (status
+          ``exhausted`` + reason); siblings keep running.
+        * The aggregate task budget (tool calls, requests, tokens, wall-clock
+          deadline) is a ceiling across ALL concurrent workers combined:
+          units are atomically reserved before dispatch, and remaining
+          siblings are cancelled + marked exhausted if the ceiling is reached.
+        """
+        store = self.ctx.store
+        concluded_reason = ""
+        tasks: dict[asyncio.Task, dict] = {}
+        for it in claimed:
+            ex, why = store.budget_exhausted(ptid)
+            if ex:
+                self._write_back(aid, ptid, objective, it,
+                                 {"ok": False, "exhausted": True,
+                                  "error": f"budget exhausted before dispatch: {why}",
+                                  "requests": 0})
+                continue
+            t = asyncio.create_task(self._run_intent_guarded(it, aid, ptid, objective))
+            tasks[t] = it
+        pending = set(tasks)
+        while pending:
+            deadline = float((store.get_budget(ptid) or {}).get("deadline") or 0.0)
+            timeout = max(0.0, deadline - time.time()) if deadline else None
+            done, pending = await asyncio.wait(pending, timeout=timeout,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                for t in list(pending):
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for t in pending:
+                    self._write_back(aid, ptid, objective, tasks[t],
+                                     {"ok": False, "exhausted": True,
+                                      "error": "wall-clock budget exhausted while worker running",
+                                      "requests": 0})
+                break
+            for t in done:
+                it = tasks[t]
+                try:
+                    res = t.result()
+                except asyncio.CancelledError:
+                    res = {"ok": False, "exhausted": True, "error": "worker cancelled", "requests": 0}
+                except Exception as e:
+                    res = {"ok": False, "exhausted": True,
+                           "error": f"{type(e).__name__}: {e}", "requests": 0}
+                if not isinstance(res, dict):
+                    res = {"ok": False, "exhausted": True,
+                           "error": "worker returned an invalid result", "requests": 0}
+                # Immediate shared write-back (trace, evidence, graph, todo).
+                self._write_back(aid, ptid, objective, it, res)
+                if res.get("concluded"):
+                    concluded_reason = str(res.get("reason") or "concluded")
+            if pending:
+                # Units for already-dispatched workers were atomically reserved
+                # before they started, so let them finish.  Only a wall-clock
+                # deadline or an unreservable token ceiling cancels siblings.
+                b = store.get_budget(ptid) or {}
+                deadline = float(b.get("deadline") or 0.0)
+                tok_cap = int(b.get("max_tokens") or 0)
+                tok_used = int(b.get("tokens_used") or 0)
+                if (deadline and time.time() >= deadline) or (tok_cap and tok_used >= tok_cap):
+                    why = "wall-clock deadline exceeded" if deadline and time.time() >= deadline else "token budget exhausted"
+                    for t in list(pending):
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for t in pending:
+                        self._write_back(aid, ptid, objective, tasks[t],
+                                         {"ok": False, "exhausted": True,
+                                          "error": f"global budget exhausted while siblings running: {why}",
+                                          "requests": 0})
+                    break
+        return concluded_reason
 
     # ------------------------------------------------------------------
     # snapshot / planner
@@ -493,6 +588,58 @@ class AutonomousLoop:
                             "priority": 4,
                             "payload": {"finding_id": fid, "step_id": estep, "asset": asset}})
 
+        # Parallel hypothesis fan-out: every discovered endpoint parameter with
+        # no finding yet is decomposed into independent technique workers
+        # (e.g. XSS / SQLi / open-redirect / traversal) dispatched concurrently.
+        # Each technique is its own typed intent so one dead-end never blocks
+        # or cancels its siblings.
+        if len(out) < self.max_parallel:
+            covered_params: set[tuple[str, str]] = set()
+            for f in findings:
+                detail = f.get("detail") or {}
+                furl = str(detail.get("url") or f.get("asset") or "")
+                fparam = detail.get("param")
+                if furl and fparam:
+                    base_u = furl.split("?", 1)[0]
+                    covered_params.add((base_u, str(fparam)))
+                    covered_params.add((furl.split("?", 1)[0].rstrip("/"), str(fparam)))
+            seen_params: set[tuple[str, str]] = set()
+            graph_nodes = (snap.graph.get("nodes") or [])
+            param_nodes = [n for n in graph_nodes if n.get("kind") == "param"]
+            budget_left = self.max_parallel - len(out)
+            for pn in param_nodes:
+                key = str(pn.get("node_key") or "")
+                if "#" not in key:
+                    continue
+                url, param = key.rsplit("#", 1)
+                if not url.startswith(("http://", "https://")) or not param:
+                    continue
+                pkey = (url.split("?", 1)[0].rstrip("/"), param)
+                if pkey in covered_params or pkey in seen_params:
+                    continue
+                seen_params.add(pkey)
+                method = str((pn.get("data") or {}).get("method") or "GET")
+                for tech in TECHNIQUES:
+                    step = f"exploit:{url}#{param}:{tech}"
+                    if step in active_steps:
+                        continue
+                    if self._intent_attempted(aid, "exploit_attempt", url,
+                                              technique=tech, require_ok=False):
+                        continue
+                    out.append({
+                        "kind": "exploit_attempt", "target": url,
+                        "objective": f"Test {tech} hypothesis on parameter '{param}' at {url}",
+                        "priority": 5,
+                        "payload": {"target": url, "url": url, "param": param,
+                                    "method": method, "technique": tech, "techniques": [tech],
+                                    "tool": "manual", "step_id": step},
+                    })
+                    budget_left -= 1
+                    if budget_left <= 0:
+                        break
+                if budget_left <= 0:
+                    break
+
         # No actionable intent and nothing running: prove or exhaust (explicit).
         if not out and not active:
             has_findings = bool(findings)
@@ -557,14 +704,16 @@ class AutonomousLoop:
             # otherwise return [] and let the loop count another stalled wake.
         return out
 
-    def _intent_attempted(self, aid: str, kind: str, target: str = "", finding_id: str = "") -> bool:
-        """Trace-index consultation: has this typed intent already succeeded?
+    def _intent_attempted(self, aid: str, kind: str, target: str = "", finding_id: str = "",
+                          technique: str = "", require_ok: bool = True) -> bool:
+        """Trace-index consultation: has this typed intent already run?
 
         Uses FTS ``search_traces`` first, then a bounded scan of recent intent
         traces because ``finding_id`` lives in ``meta_json`` (not FTS-indexed).
+        ``technique`` narrows to one hypothesis/technique worker.
         """
         store = self.ctx.store
-        query = " ".join(x for x in (kind, finding_id or target) if x)
+        query = " ".join(x for x in (kind, finding_id or target, technique) if x)
         try:
             hits = store.search_traces(query, aid=aid, limit=40)
         except Exception:
@@ -573,7 +722,11 @@ class AutonomousLoop:
             if tr.get("kind") != "intent":
                 continue
             m = tr.get("meta") or {}
-            if m.get("intent_kind") != kind or not m.get("ok"):
+            if m.get("intent_kind") != kind:
+                continue
+            if require_ok and not m.get("ok"):
+                continue
+            if technique and str(m.get("technique") or "") != technique:
                 continue
             if finding_id:
                 if str(m.get("finding_id") or "") != finding_id:
@@ -589,7 +742,11 @@ class AutonomousLoop:
             if tr.get("kind") != "intent":
                 continue
             m = tr.get("meta") or {}
-            if m.get("intent_kind") != kind or not m.get("ok"):
+            if m.get("intent_kind") != kind:
+                continue
+            if require_ok and not m.get("ok"):
+                continue
+            if technique and str(m.get("technique") or "") != technique:
                 continue
             if finding_id:
                 if str(m.get("finding_id") or "") != finding_id:
@@ -691,8 +848,16 @@ class AutonomousLoop:
 
     def _update_todo_for_intent(self, intent: dict, status: str, evidence_id: str = "") -> None:
         step = (intent.get("payload") or {}).get("step_id") or ""
-        if step:
-            self.ctx.store.update_todo_status(intent.get("task_id", ""), step, status, evidence_id)
+        if not step:
+            return
+        ptid = intent.get("task_id", "")
+        if not self.ctx.store.update_todo_status(ptid, step, status, evidence_id):
+            # Keep the durable todolist complete even for intents that were
+            # queued directly (e.g. plugins/approvals/tests).
+            self.ctx.store.set_todo_item(
+                ptid, step, str(intent.get("objective") or step)[:300], status,
+                owner="planner", intent_id=str(intent.get("id") or ""),
+                evidence_id=evidence_id or "")
 
     def _update_todo_for_intent_batch(self, intents: list[dict], status: str) -> None:
         for it in intents:
@@ -717,7 +882,7 @@ class AutonomousLoop:
     # ------------------------------------------------------------------
     def _approval_required(self, intent: dict) -> bool:
         payload = intent.get("payload") or {}
-        if payload.get("requires_approval"):
+        if payload.get("requires_approval") or payload.get("needs_root") or payload.get("use_sudo"):
             return True
         argv = [str(x) for x in (payload.get("argv") or [])]
         if not argv:
@@ -819,28 +984,56 @@ class AutonomousLoop:
         except Exception:
             pass
         self._emit("intent_start", f"{kind} {target} {('[' + fid + ']') if fid else ''}".strip())
+        # Global ceiling check + atomic reservation BEFORE any work starts:
+        # concurrent workers share one task budget and cannot overrun it.
         try:
-            res = await self._execute_intent(intent, aid, ptid, objective)
+            ex, why = store.budget_exhausted(ptid)
+            if not ex:
+                ok_res, why = store.try_reserve_budget(ptid, tool_calls=1, requests=1)
+                ex = not ok_res
+            if ex:
+                res = {"ok": False, "exhausted": True, "requests": 0,
+                       "error": f"budget exhausted: {why}", "duration_s": 0.0,
+                       "intent_id": iid, "intent_kind": kind}
+                self._emit("intent_exhausted", f"{kind} {target}: budget exhausted ({why})")
+                return res
+        except Exception:
+            pass
+        try:
+            if self.worker_timeout > 0:
+                try:
+                    res = await asyncio.wait_for(
+                        self._execute_intent(intent, aid, ptid, objective),
+                        timeout=self.worker_timeout)
+                except asyncio.TimeoutError:
+                    res = {"ok": False, "exhausted": True, "requests": 0,
+                           "error": f"worker timeout after {self.worker_timeout}s"}
+            else:
+                res = await self._execute_intent(intent, aid, ptid, objective)
             if not isinstance(res, dict):
                 res = {"value": res}
             err = ""
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            res = {"ok": False, "exhausted": True, "error": f"{type(e).__name__}: {e}"}
             err = res["error"]
-        # Budgets: tool calls + requests + token delta.
+        # Budgets: requests (1 already reserved) + token delta. Tool calls were
+        # reserved atomically before dispatch.
         try:
-            tool_calls = 1
             reqs = int(res.get("requests") or 0)
             if res.get("route") == "recon":
                 reqs = int((res.get("statistics") or {}).get("http_requests") or 0)
-            store.increment_budget(ptid, tool_calls=tool_calls, requests=reqs)
+            extra_reqs = max(0, reqs - 1)
+            if extra_reqs:
+                store.increment_budget(ptid, requests=extra_reqs)
             usage_after = int((store.usage_summary() or {}).get("total_tokens") or 0)
             if usage_after > usage_before:
                 store.increment_budget(ptid, tokens=usage_after - usage_before)
         except Exception:
             pass
+        if res.get("error"):
+            res.setdefault("exhausted", True)
         res["duration_s"] = round(time.time() - t0, 3)
         res["intent_id"] = iid
         res["intent_kind"] = kind
@@ -852,7 +1045,12 @@ class AutonomousLoop:
         ok = bool(res.get("ok", "error" not in res or not res.get("error")))
         if res.get("error"):
             ok = False
-        status = "completed" if ok else "failed"
+        # A dead-end/failed/timed-out/budget-exhausted worker ends ONLY its own
+        # branch and is recorded as `exhausted` with its reason; siblings are
+        # untouched.
+        status = "completed" if ok else "exhausted"
+        if not ok and not res.get("error"):
+            res["error"] = "worker exhausted without reaching its sub-goal"
         summary = {k: v for k, v in res.items() if k not in ("findings", "pages", "stdout", "stderr")}
         try:
             summary["summary"] = json.dumps(res, default=str)[:1200]
@@ -873,6 +1071,22 @@ class AutonomousLoop:
             self._graph_write_back(aid, intent, res)
         except Exception:
             pass
+        # Rung 5: a missing/unavailable tool is fed back to the planner as a
+        # typed seek_alternative intent carrying the capability to substitute.
+        if (intent["kind"] in ("exploit_attempt", "probe") and res.get("resolution")
+                and not res.get("substituted")):
+            r = res.get("resolution") or {}
+            if r.get("rung") == 5 or res.get("alternatives"):
+                p = intent.get("payload") or {}
+                cap = str(r.get("capability") or p.get("capability") or "")
+                missing = str(p.get("tool") or r.get("name") or "")
+                tgt = str(intent.get("target") or "")
+                store.add_intent(
+                    ptid, aid, "seek_alternative", tgt,
+                    f"Tool {missing or cap} unavailable — substitute alternative technique for {tgt}",
+                    payload={"step_id": f"seek:{tgt}", "target": tgt, "capability": cap,
+                             "missing_tool": missing, "param": p.get("param")},
+                    priority=6, parent_id=iid)
         # escalate_chain requeues follow-up probes for candidate params.
         if intent["kind"] == "escalate_chain" and ok:
             for cand in (res.get("candidates") or [])[:2]:
@@ -887,7 +1101,8 @@ class AutonomousLoop:
                              "step_id": f"probe:{cand.get('url')}#{cand.get('param') or ''}",
                              "parent_intent": iid, "tool": "http"},
                     priority=6, parent_id=iid)
-        # seek_alternative can requeue one probe on a previously unprobed asset.
+        # seek_alternative can requeue one probe on a previously unprobed asset
+        # or substitute an alternative technique when a tool was unavailable.
         if intent["kind"] == "seek_alternative" and ok and res.get("next_target"):
             store.add_intent(
                 ptid, aid, "probe", str(res["next_target"]),
@@ -896,6 +1111,35 @@ class AutonomousLoop:
                          "step_id": f"seek:{intent.get('target')}", "parent_intent": iid,
                          "tool": "http"},
                 priority=6, parent_id=iid)
+        if intent["kind"] == "seek_alternative" and ok and res.get("alternative"):
+            alt = res.get("alternative") or {}
+            tech = str(alt.get("alternative_technique") or "")
+            target = str(intent.get("target") or "")
+            payload = intent.get("payload") or {}
+            chosen = ""
+            for t in TECHNIQUES:
+                if t in tech.lower():
+                    chosen = t
+                    break
+            if target.startswith(("http://", "https://")) and chosen:
+                param = str(payload.get("param") or "")
+                if param:
+                    store.add_intent(
+                        ptid, aid, "exploit_attempt", target,
+                        f"Substitute technique '{chosen}' ({alt.get('alternative_tool', 'internal')}) for {target}",
+                        payload={"target": target, "url": target, "param": param,
+                                 "technique": chosen, "techniques": [chosen],
+                                 "tool": "manual", "substituted_for": payload.get("missing_tool", ""),
+                                 "step_id": f"exploit:{target}#{param}:{chosen}"},
+                        priority=6, parent_id=iid)
+            elif target.startswith(("http://", "https://")):
+                store.add_intent(
+                    ptid, aid, "probe", target,
+                    f"Substitute manual probe for missing tool {payload.get('missing_tool', '')}".strip(),
+                    payload={"url": target, "technique": "http_probe", "tool": "http",
+                             "substituted_for": payload.get("missing_tool", ""),
+                             "step_id": f"seek:{target}"},
+                    priority=6, parent_id=iid)
         self._emit("intent_done", f"{intent['kind']} {intent.get('target', '')} -> {status}")
 
     def _record_intent_trace(self, aid: str, ptid: str, intent: dict, status: str,
@@ -1088,7 +1332,80 @@ class AutonomousLoop:
                 except Exception:
                     pass
             out.append(fid)
+            # Publish to the shared exploration/asset graph immediately so
+            # sibling workers running concurrently can consume the discovery
+            # without waiting for this worker's batch to finish.
+            try:
+                self._publish_finding_graph(aid, fid, store.get_finding(fid) or f, target_hint=default_target)
+            except Exception:
+                pass
         return out
+
+    def _publish_finding_graph(self, aid: str, fid: str, f: dict, *, target_hint: str = "") -> None:
+        store = self.ctx.store
+        if not fid or not f:
+            return
+        detail = f.get("detail") or {}
+        asset = str(f.get("asset") or target_hint or "")
+        url = str(detail.get("url") or asset)
+        root_target = target_hint or asset or url
+        if not root_target:
+            return
+        root = store.ensure_node(aid, "target", root_target, target=root_target,
+                                 data={"url": root_target})
+        root_asset = store.upsert_asset(root_target, "target", root_target, {"url": root_target})
+        ep_key = asset or url
+        ep = store.ensure_node(aid, "endpoint", ep_key, target=root_target, data={"url": ep_key})
+        store.add_graph_edge(aid, root, ep, "discovers")
+        a_ep = store.upsert_asset(root_target, "endpoint", ep_key, {"url": ep_key})
+        store.add_asset_edge(root_target, root_asset, a_ep, "discovers")
+        parent = ep
+        param = detail.get("param")
+        if param:
+            pkey = f"{ep_key}#{param}"
+            pnode = store.ensure_node(aid, "param", pkey, target=root_target,
+                                      data={"param": param, "method": detail.get("method", "GET")})
+            store.add_graph_edge(aid, ep, pnode, "has_parameter")
+            parent = pnode
+        fnode = store.ensure_node(aid, "finding", fid, target=str(f.get("asset") or root_target),
+                                  data={"title": f.get("title"), "severity": f.get("severity"),
+                                        "status": f.get("status")})
+        ev_id = str(f.get("evidence_reference") or "")
+        store.add_graph_edge(aid, parent, fnode, "has_finding", evidence_id=ev_id)
+        a_f = store.upsert_asset(root_target, "finding", fid,
+                                 {"title": f.get("title"), "severity": f.get("severity")})
+        store.add_asset_edge(root_target, a_ep, a_f, "has_finding", evidence_id=ev_id)
+
+    def _scratch_dir(self) -> str:
+        try:
+            d = self.ctx.settings.data_dir / "runs"
+            d.mkdir(parents=True, exist_ok=True)
+            return str(d)
+        except Exception:
+            return ""
+
+    def _resolver(self):
+        r = getattr(self.ctx, "tool_resolver", None)
+        if r is not None:
+            return r
+        from .privilege_gate import SudoSafetyGate
+        from .tool_resolver import ToolResolver
+        sup = getattr(self.ctx, "supervisor", None)
+        sandbox = getattr(sup, "sandbox", None)
+        gate = getattr(self.ctx, "sudo_gate", None)
+        if gate is None:
+            gate = SudoSafetyGate(runner=sandbox, log=lambda ev, msg: self._emit(ev, msg))
+            try:
+                self.ctx.sudo_gate = gate
+            except Exception:
+                pass
+        r = ToolResolver(tool_manager=getattr(self.ctx, "tool_manager", None),
+                         sudo_gate=gate, runner=sandbox, store=self.ctx.store)
+        try:
+            self.ctx.tool_resolver = r
+        except Exception:
+            pass
+        return r
 
     async def _intent_probe(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
         payload = intent.get("payload") or {}
@@ -1146,17 +1463,80 @@ class AutonomousLoop:
         techniques = payload.get("techniques") or (
             ["xss", "sqli"] if not payload.get("technique") else [str(payload["technique"])])
         techniques = [t for t in techniques if t in TECHNIQUES]
+        # External-tool worker path (e.g. sqlmap / dalfox) goes through the
+        # deterministic resolution ladder.  When the tool is unavailable the
+        # worker substitutes the capability map's alternative technique instead
+        # of stalling, and reports the rung in its result/trace.
+        tool = str(payload.get("tool") or "manual").strip()
+        resolution: dict | None = None
+        if tool and tool not in ("manual", "internal", "http", "python"):
+            resolver = self._resolver()
+            cap = str(payload.get("capability") or "")
+            if not cap:
+                try:
+                    from .tool_resolver import capability_for_tool
+                    cap = capability_for_tool(tool, resolver.capabilities)
+                except Exception:
+                    cap = ""
+            if not cap:
+                cap = {"xss": "xss", "sqli": "sqli"}.get(techniques[0] if techniques else "", "web_fuzz")
+            scope_check = lambda h: self.ctx.scope_manager.is_allowed(h)[0]  # noqa: E731
+            resolution = await resolver.resolve(
+                tool, capability=cap, argv=payload.get("argv"),
+                approved_install=bool(payload.get("approved_install")),
+                approved_sudo=bool(payload.get("_approval_granted") or payload.get("approved_sudo")),
+                scratch_dir=self._scratch_dir(), scope_check=scope_check,
+                timeout=float(payload.get("timeout") or 60.0),
+                needs_root=bool(payload.get("needs_root")),
+                aid=aid, task_id=ptid)
+            if resolution.get("status") == "resolved" and resolution.get("sudo"):
+                sudo = resolution.get("sudo") or {}
+                return {"ok": bool(resolution.get("ok")), "url": url,
+                        "exit_code": sudo.get("exit_code"), "requests": 0,
+                        "resolution": {k: v for k, v in resolution.items() if k != "attempts"},
+                        "error": "" if resolution.get("ok") else str(sudo.get("error") or "sudo tool failed")}
+            if resolution.get("status") == "resolved" and resolution.get("executable"):
+                if payload.get("argv"):
+                    new_payload = dict(payload)
+                    argv = [str(a) for a in payload["argv"]]
+                    argv[0] = resolution["executable"]
+                    new_payload["argv"] = argv
+                    res = await self._run_argv_intent(intent, aid, ptid, new_payload)
+                    res["resolution"] = {k: v for k, v in resolution.items() if k != "attempts"}
+                    return res
+                # No rendered argv was supplied; continue with manual technique
+                # fallback while recording that the tool resolved.
+            # Not resolved (unpinned/no-TTY/no candidates/rung 5): fall back to
+            # the internal manual technique so this worker still contributes;
+            # the planner may also schedule seek_alternative.
+            if resolution.get("status") != "resolved":
+                if not (param and techniques):
+                    return {"ok": False, "exhausted": True, "url": url, "requests": 0,
+                            "resolution": {k: v for k, v in resolution.items() if k != "attempts"},
+                            "alternatives": resolution.get("alternatives") or {},
+                            "error": f"tool {tool!r} unavailable: {resolution.get('reason', '')}"[:400]}
+                self._emit("tool_alternative",
+                           f"{tool} unavailable (rung {resolution.get('rung')}); "
+                           f"using manual {techniques[0]} probe")
         if param and techniques:
             findings = await self._probe_param(aid, ptid, url, str(param),
                                                str(payload.get("method") or "GET"), techniques)
             ids = self._persist_findings(aid, findings, default_target=url)
-            return {"ok": True, "url": url, "param": param, "techniques": techniques,
-                    "finding_ids": ids, "requests": max(2, len(findings) + 2)}
+            out = {"ok": True, "url": url, "param": param, "techniques": techniques,
+                   "finding_ids": ids, "requests": max(2, len(findings) + 2)}
+            if resolution is not None:
+                out["resolution"] = {k: v for k, v in resolution.items() if k != "attempts"}
+                out["alternative"] = resolution.get("alternatives") or {}
+                out["substituted"] = True
+            return out
         ex = await self._http_probe_exchange(aid, ptid, url, method=str(payload.get("method") or "GET"),
                                              data=payload.get("data"), headers=payload.get("headers"))
-        return {"ok": not ex.get("error"), "url": url, "exchange_id": ex.get("exchange_id"),
-                "trace_id": ex.get("trace_id"), "status": ex.get("status"),
-                "error": ex.get("error", ""), "requests": 1}
+        out = {"ok": not ex.get("error"), "url": url, "exchange_id": ex.get("exchange_id"),
+               "trace_id": ex.get("trace_id"), "status": ex.get("status"),
+               "error": ex.get("error", ""), "requests": 1}
+        if resolution is not None:
+            out["resolution"] = {k: v for k, v in resolution.items() if k != "attempts"}
+        return out
 
     async def _intent_verify(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
         fid = str((intent.get("payload") or {}).get("finding_id") or "")
@@ -1305,6 +1685,19 @@ class AutonomousLoop:
         payload = intent.get("payload") or {}
         target = str(payload.get("target") or intent.get("target") or "")
         store = self.ctx.store
+        # Rung 5 substitution: a tool/capability could not be resolved, so
+        # consult the deterministic capability map for an alternative.
+        missing_tool = str(payload.get("missing_tool") or "")
+        capability = str(payload.get("capability") or "")
+        if missing_tool or capability:
+            from .tool_resolver import alternatives_for, capability_for_tool
+            cap = capability or capability_for_tool(missing_tool)
+            alt = alternatives_for(cap)
+            return {"ok": True, "target": target, "missing_tool": missing_tool,
+                    "capability": cap, "alternative": alt,
+                    "note": (f"substitute {alt.get('alternative_technique') or 'internal technique'} "
+                             f"for unavailable tool {missing_tool or cap}"),
+                    "requests": 0}
         hits = []
         try:
             hits = store.search_traces(target, aid=aid, limit=20)
@@ -1354,6 +1747,32 @@ class AutonomousLoop:
         decision = self.ctx.policy.check_argv(argv, approved=approved or bool(payload.get("_approval_granted")))
         if not decision.allowed:
             raise PermissionError(f"policy denied {argv[0]}: {decision.reason}")
+        if payload.get("use_sudo") or payload.get("needs_root"):
+            # Native-TTY sudo path: risk classifier holds the veto, the OS
+            # prompts the user, this process never touches the password.
+            gate = getattr(self.ctx, "sudo_gate", None)
+            if gate is None:
+                from .privilege_gate import SudoSafetyGate
+                sandbox = getattr(getattr(self.ctx, "supervisor", None), "sandbox", None)
+                gate = SudoSafetyGate(runner=sandbox, log=lambda ev, msg: self._emit(ev, msg))
+                try:
+                    self.ctx.sudo_gate = gate
+                except Exception:
+                    pass
+            scope_check = lambda h: self.ctx.scope_manager.is_allowed(h)[0]  # noqa: E731
+            gres = await gate.execute(argv, scratch_dir=self._scratch_dir(),
+                                      scope_check=scope_check,
+                                      approved=bool(approved or payload.get("_approval_granted")),
+                                      reason=str(intent.get("objective") or ""),
+                                      timeout=float(payload.get("timeout") or 120.0),
+                                      network=bool(payload.get("network", True)))
+            out = {"ok": bool(gres.get("ok")), "argv": gres.get("argv") or argv,
+                   "exit_code": int(gres.get("exit_code", -1) if gres.get("exit_code") is not None else -1),
+                   "timed_out": bool(gres.get("timed_out")), "stdout": "", "stderr": "",
+                   "trace_id": "", "requests": 0, "sudo": gres,
+                   "risk": gres.get("risk"), "resolution_rung": 3,
+                   "error": "" if gres.get("ok") else str(gres.get("error") or gres.get("status") or "sudo failed")}
+            return out
         trace = {"aid": aid, "task_id": ptid, "worker": "planner", "kind": "tool",
                  "tool": argv[0], "target": target, "intent_id": intent["id"],
                  "parent_trace_id": str(payload.get("parent_trace_id") or "")}

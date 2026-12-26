@@ -589,6 +589,80 @@ class SandboxRunner:
         return await self.run(["bash", "-lc", command], timeout=timeout, network=network,
                               workspace=workspace, env=env, cwd_label=cwd_label)
 
+    async def run_interactive(self, argv: list[str], *, timeout: float | None = None,
+                              network: bool = True, workspace: str | Path | None = None,
+                              env: dict | None = None,
+                              cwd_label: str = "interactive") -> SandboxResult:
+        """Run an argv with the operator's TTY inherited (for native sudo prompts).
+
+        Unprivileged user-namespace backends (bwrap/unshare) cannot execute a
+        setuid ``sudo`` binary, so this path uses the rlimit containment tier:
+        scrubbed environment, private scratch cwd/HOME/TMPDIR, rlimits,
+        process-group timeout kill — but stdio is inherited directly and is
+        never captured, buffered, read, or logged.  The child stays in the
+        caller's session (only a new process group is created) so
+        ``sudo`` can open the controlling terminal and prompt the user itself.
+        """
+        if not argv:
+            raise ValueError("empty argv")
+        argv = [str(a) for a in argv]
+        tmo = max(0.05, float(timeout if timeout is not None else self.default_timeout))
+        ws = Path(workspace) if workspace else self.create_workspace(cwd_label)
+        ws = ws.resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        env_final = self.build_env(home=str(ws), tmpdir=str(ws), extra=env)
+        rlimits_fn, limits_applied = self._preexec(self.limits, tmo)
+
+        def _preexec_interactive():
+            # New process group (same session => controlling terminal retained).
+            try:
+                os.setpgrp()
+            except OSError:
+                pass
+            rlimits_fn()
+
+        t0 = time.monotonic()
+        timed_out = False
+        err = ""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdin=None, stdout=None, stderr=None,
+                env=env_final, cwd=str(ws), preexec_fn=_preexec_interactive)
+        except Exception as e:
+            return SandboxResult(argv=list(argv), exit_code=-1, stdout="", stderr="",
+                                 duration_s=0.0, backend="failed", workspace=str(ws),
+                                 sandbox_workspace="", limits_applied=[], network=network,
+                                 error=f"{type(e).__name__}: {e}")
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=tmo)
+        except asyncio.TimeoutError:
+            timed_out = True
+            err = "timed out"
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            raise
+        rc = proc.returncode if proc.returncode is not None else -1
+        return SandboxResult(
+            argv=list(argv), exit_code=rc, stdout="", stderr="",
+            duration_s=round(time.monotonic() - t0, 3), timed_out=timed_out,
+            truncated=False, backend="rlimit-interactive", workspace=str(ws),
+            sandbox_workspace=str(ws), limits_applied=limits_applied + ["tty:inherited"],
+            network=network, error=err)
+
 
 async def run_sandboxed(argv: list[str], *, network_policy: str = "none",
                         timeout: float = 60.0, workspace=None, runs_root=None,

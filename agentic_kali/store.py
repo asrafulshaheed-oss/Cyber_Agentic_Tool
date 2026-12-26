@@ -953,6 +953,34 @@ class Store:
             self.conn.commit()
         return self.get_budget(task_id)
 
+    def try_reserve_budget(self, task_id: str, *, tool_calls: int = 0,
+                           requests: int = 0) -> tuple[bool, str]:
+        """Atomically reserve budget units before dispatching a parallel worker.
+
+        This is the ceiling across ALL concurrent workers: if reserving would
+        exceed a cap the worker must not start.  Returns (ok, reason).
+        """
+        tc, rq = int(tool_calls or 0), int(requests or 0)
+        if tc <= 0 and rq <= 0:
+            return True, ""
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM budgets WHERE task_id=?", (task_id,)).fetchone()
+            if not row:
+                return True, ""
+            b = dict(row)
+            for cap_k, used_k, add, msg in (
+                    ("max_tool_calls", "tool_calls_used", tc, "tool-call budget exhausted"),
+                    ("max_requests", "requests_used", rq, "request budget exhausted")):
+                cap = int(b.get(cap_k) or 0)
+                used = int(b.get(used_k) or 0)
+                if cap and used + add > cap:
+                    return False, msg
+            self.conn.execute(
+                "UPDATE budgets SET tool_calls_used=tool_calls_used+?, requests_used=requests_used+?, "
+                "updated=? WHERE task_id=?", (tc, rq, _now(), task_id))
+            self.conn.commit()
+        return True, ""
+
     def budget_exhausted(self, task_id: str) -> tuple[bool, str]:
         b = self.get_budget(task_id)
         if not b:

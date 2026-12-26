@@ -1,0 +1,34 @@
+NOTICE
+
+Cyber_Agentic_Tool
+Copyright (c) Cyber_Agentic_Tool contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party reference — architectural research only
+---------------------------------------------------
+
+This project was designed with architectural reference to the ARTEX project
+(https://github.com/BaaRai/ARTEX), which is licensed under the GNU Affero
+General Public License, Version 3 (AGPL-3.0). ARTEX was read only as a
+source of architectural ideas (closed-loop planner, evidence binding,
+approval/budget governance, sandboxing concepts, traffic capture and retest
+workflows). No ARTEX source code, prompts, assets, database schemas or
+generated files were copied, ported or closely paraphrased into
+Cyber_Agentic_Tool. Every ARTEX-inspired capability in this repository is an
+independent, clean-room implementation in Python using the standard library
+and SQLite, with a deliberately different (native Linux, no-Docker) design.
+
+Because no AGPL-3.0 code is incorporated or derived from ARTEX, the
+Cyber_Agentic_Tool source distribution remains under Apache-2.0. The
+reference projects' own licenses continue to govern their respective
+repositories.
+
+Other references
+----------------
+
+- Crush-Colab / OpenCode documentation and README were used as design
+  references for chat UX and the OpenCode websearch/webfetch integration;
+  no source code was copied.
+- All third-party tools downloaded through the portable tool manager remain
+  under their own upstream licenses; provenance and license fields are
+  recorded in tools/manifest.json and the local manifest override.

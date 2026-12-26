@@ -60,6 +60,14 @@ def build_runtime(settings: Settings, scope: Scope | None = None):
                   supervisor=sup, router=router, research=research, env_info=info,
                   tool_manager=tool_manager)
     sup.traffic = ctx.traffic
+    try:
+        from .privilege_gate import SudoSafetyGate
+        from .tool_resolver import ToolResolver
+        ctx.sudo_gate = SudoSafetyGate(runner=sup.sandbox)
+        ctx.tool_resolver = ToolResolver(tool_manager=tool_manager, sudo_gate=ctx.sudo_gate,
+                                         runner=sup.sandbox, store=store)
+    except Exception:
+        pass
     return ctx
 
 
@@ -139,18 +147,54 @@ def cmd_tools(args) -> int:
         res = ctx.tool_manager.remove(args.name, version=getattr(args, "version", "") or None)
         _print(res)
         return 0 if res.get("status") in ("removed", "not-installed") else 1
+    elif sub == "resolve":
+        from .tool_resolver import ToolResolver
+        from .privilege_gate import SudoSafetyGate
+        sandbox = getattr(getattr(ctx, "supervisor", None), "sandbox", None)
+        gate = SudoSafetyGate(runner=sandbox,
+                              log=lambda ev, msg: print(f"[{ev}] {msg}", file=sys.stderr))
+        resolver = ToolResolver(tool_manager=getattr(ctx, "tool_manager", None),
+                                sudo_gate=gate, runner=sandbox, store=ctx.store)
+        argv = [args.name, *list(getattr(args, "arg", []) or [])] if getattr(args, "arg", None) else None
+        scope_check = lambda h: ctx.scope_manager.is_allowed(h)[0]  # noqa: E731
+        res = asyncio.run(resolver.resolve(
+            args.name, capability=getattr(args, "capability", "") or "", argv=argv,
+            approved_install=bool(getattr(args, "approved_install", False)),
+            approved_sudo=bool(getattr(args, "approved_sudo", False)),
+            needs_root=bool(getattr(args, "needs_root", False)),
+            scratch_dir=str(ctx.settings.data_dir / "runs"), scope_check=scope_check,
+            timeout=float(getattr(args, "timeout", 120) or 120)))
+        _print(res)
+        return 0 if res.get("status") in ("resolved", "candidates") else 1
+    elif sub == "package-search":
+        from .tool_resolver import ToolResolver
+        sandbox = getattr(getattr(ctx, "supervisor", None), "sandbox", None)
+        resolver = ToolResolver(tool_manager=getattr(ctx, "tool_manager", None),
+                                runner=sandbox, store=ctx.store)
+        _print(asyncio.run(resolver.search_packages(args.query)))
+    elif sub == "capabilities":
+        from .tool_resolver import load_capability_map
+        _print({"capabilities": load_capability_map()})
     elif sub == "install-plan":
         names = [args.tool] if args.tool else None
         manifests = asyncio.run(tools_registry.discover(ctx.env_info, names))
         plans = [plan_install(m, ctx.env_info).to_dict() for m in manifests]
         if args.apply:
             async def _apply():
-                # Interactive runner: inherits tty -> OS password prompt; never read here.
+                # Interactive runner: routed through the risk classifier + native
+                # sudo TTY gate; passwords are never read/captured here.
+                from .privilege_gate import SudoSafetyGate
+                sandbox = getattr(getattr(ctx, "supervisor", None), "sandbox", None)
+                gate = SudoSafetyGate(
+                    runner=sandbox,
+                    tty_check=lambda: bool(sys.stdin.isatty() and sys.stdout.isatty()),
+                    log=lambda ev, msg: print(f"[{ev}] {msg}", file=sys.stderr))
                 async def runner(argv, privileged=False):
-                    if privileged and sys.stdin.isatty():
-                        proc = await asyncio.create_subprocess_exec(*argv)
-                        return await proc.wait()
-                    return 1
+                    if not privileged:
+                        return 1
+                    res = await gate.execute(argv, approved=bool(args.approved),
+                                             timeout=300.0)
+                    return 0 if res.get("status") == "ok" else 1
                 inst = Installer(runner)
                 return [await inst.apply(type("P", (), plan) if False else _plan_obj(p), approved=args.approved)
                         for p in plans]
@@ -1418,6 +1462,20 @@ def build_parser() -> argparse.ArgumentParser:
     trm.add_argument("name")
     trm.add_argument("--version", default="")
     trm.set_defaults(fn=cmd_tools)
+    tres = tsub.add_parser("resolve", help="run the 5-rung tool-resolution ladder")
+    tres.add_argument("name")
+    tres.add_argument("--capability", default="")
+    tres.add_argument("--arg", action="append", default=[], help="argument passed to the tool (repeatable)")
+    tres.add_argument("--approved-install", action="store_true")
+    tres.add_argument("--approved-sudo", action="store_true")
+    tres.add_argument("--needs-root", action="store_true")
+    tres.add_argument("--timeout", type=float, default=120.0)
+    tres.set_defaults(fn=cmd_tools)
+    tps = tsub.add_parser("package-search", help="search the local package manager (read-only)")
+    tps.add_argument("query")
+    tps.set_defaults(fn=cmd_tools)
+    tcap = tsub.add_parser("capabilities", help="show the capability map")
+    tcap.set_defaults(fn=cmd_tools)
 
     sp = sub.add_parser("scope")
     ssub2 = sp.add_subparsers(dest="scope_cmd", required=True)

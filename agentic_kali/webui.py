@@ -1206,6 +1206,50 @@ class WebUIService:
             raise RuntimeError("tool manager unavailable")
         return tm.remove(name, version=version or None)
 
+    def _tool_resolver(self):
+        r = getattr(self.root_ctx, "tool_resolver", None)
+        if r is not None:
+            return r
+        from .privilege_gate import SudoSafetyGate
+        from .tool_resolver import ToolResolver
+        sandbox = getattr(getattr(self.root_ctx, "supervisor", None), "sandbox", None)
+        gate = getattr(self.root_ctx, "sudo_gate", None)
+        if gate is None:
+            gate = SudoSafetyGate(runner=sandbox)
+            try:
+                self.root_ctx.sudo_gate = gate
+            except Exception:
+                pass
+        r = ToolResolver(tool_manager=getattr(self.root_ctx, "tool_manager", None),
+                         sudo_gate=gate, runner=sandbox, store=self.store)
+        try:
+            self.root_ctx.tool_resolver = r
+        except Exception:
+            pass
+        return r
+
+    def tool_capabilities(self) -> dict:
+        from .tool_resolver import load_capability_map
+        return {"capabilities": load_capability_map()}
+
+    def package_search(self, query: str) -> dict:
+        return self.run_async(self._tool_resolver().search_packages(query), timeout=30)
+
+    def tool_ladder(self, name: str, *, capability: str = "", approved_install: bool = False,
+                    approved_sudo: bool = False, needs_root: bool = False,
+                    argv: list | None = None) -> dict:
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("tool name is required")
+        resolver = self._tool_resolver()
+        scope_check = lambda h: self.root_ctx.scope_manager.is_allowed(h)[0]  # noqa: E731
+        scratch = str(self.settings.data_dir / "runs")
+        return self.run_async(resolver.resolve(
+            name, capability=capability or "", argv=argv or None,
+            approved_install=bool(approved_install), approved_sudo=bool(approved_sudo),
+            needs_root=bool(needs_root), scratch_dir=scratch, scope_check=scope_check,
+            timeout=120.0), timeout=180)
+
     def extensions(self) -> dict:
         from . import extensibility as ex
         try:
@@ -1492,6 +1536,10 @@ class _Handler(BaseHTTPRequestHandler):
                     q.get("status") or "", q.get("task") or "", int(q.get("limit") or 200))})
             elif path == "/api/tools/portable":
                 self._json(200, svc.portable_tools(q.get("query") or ""))
+            elif path == "/api/tools/capabilities":
+                self._json(200, svc.tool_capabilities())
+            elif path == "/api/tools/package-search":
+                self._json(200, svc.package_search(q.get("q") or q.get("query") or ""))
             elif path == "/api/extensions":
                 self._json(200, svc.extensions())
             elif path.startswith("/api/findings/") and path.endswith("/evidence"):
@@ -1610,6 +1658,13 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/tools/remove":
                 self._json(200, svc.remove_tool(str(body.get("name") or ""),
                                                 str(body.get("version") or "")))
+            elif path == "/api/tools/resolve":
+                argv = [str(x) for x in (body.get("argv") or [])] or None
+                self._json(200, svc.tool_ladder(
+                    str(body.get("name") or ""), capability=str(body.get("capability") or ""),
+                    approved_install=bool(body.get("approved_install", False)),
+                    approved_sudo=bool(body.get("approved_sudo", False)),
+                    needs_root=bool(body.get("needs_root", False)), argv=argv))
             elif path == "/api/memory":
                 self._json(200, svc.add_memory(
                     str(body.get("text") or ""), str(body.get("scope") or "project"),

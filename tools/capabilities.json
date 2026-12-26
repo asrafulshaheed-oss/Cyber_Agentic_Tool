@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "note": "Capability map used by the deterministic tool-resolution ladder and planner substitution. Prefer already-installed Kali tools; portable = verified manifest entry; package = distro package fallback; alternative_tool/alternative_technique are used when no tool can be resolved (rung 5).",
+  "capabilities": {
+    "port_scan": {
+      "primary": "nmap",
+      "portable_fallback": "masscan",
+      "package_fallback": "nmap",
+      "alternative_tool": "python_socket_connect_scan",
+      "alternative_technique": "connect_scan_selected_ports",
+      "techniques": ["tcp_connect_scan", "syn_scan"]
+    },
+    "service_fingerprint": {
+      "primary": "nmap",
+      "portable_fallback": "nmap",
+      "package_fallback": "nmap",
+      "alternative_tool": "curl",
+      "alternative_technique": "banner_grab_http_headers",
+      "techniques": ["service_version_detection", "banner_grab"]
+    },
+    "web_fuzz": {
+      "primary": "ffuf",
+      "portable_fallback": "ffuf",
+      "package_fallback": "ffuf",
+      "alternative_tool": "python_http_probe",
+      "alternative_technique": "bounded_manual_http_probe",
+      "techniques": ["parameter_fuzz", "path_fuzz"]
+    },
+    "dir_brute": {
+      "primary": "feroxbuster",
+      "portable_fallback": "feroxbuster",
+      "package_fallback": "gobuster",
+      "alternative_tool": "python_http_probe",
+      "alternative_technique": "bounded_wordlist_http_probe",
+      "techniques": ["content_discovery"]
+    },
+    "subdomain_enum": {
+      "primary": "subfinder",
+      "portable_fallback": "subfinder",
+      "package_fallback": "amass",
+      "alternative_tool": "dig",
+      "alternative_technique": "dns_bruteforce_from_wordlist",
+      "techniques": ["passive_enum", "dns_enum"]
+    },
+    "vuln_scan": {
+      "primary": "nuclei",
+      "portable_fallback": "nuclei",
+      "package_fallback": "nuclei",
+      "alternative_tool": "python_websec_engine",
+      "alternative_technique": "manual_passive_active_checks",
+      "techniques": ["template_scan", "manual_checks"]
+    },
+    "sqli": {
+      "primary": "sqlmap",
+      "portable_fallback": "sqlmap",
+      "package_fallback": "sqlmap",
+      "alternative_tool": "python_websec_probe_sqli",
+      "alternative_technique": "manual_error_boolean_sqli_probe",
+      "techniques": ["sqlmap", "manual_error_based", "manual_boolean_based"]
+    },
+    "xss": {
+      "primary": "dalfox",
+      "portable_fallback": "dalfox",
+      "package_fallback": "dalfox",
+      "alternative_tool": "python_websec_probe_xss",
+      "alternative_technique": "manual_reflected_xss_probe",
+      "techniques": ["dalfox", "manual_reflected"]
+    },
+    "ssrf": {
+      "primary": "ffuf",
+      "portable_fallback": "ffuf",
+      "package_fallback": "ffuf",
+      "alternative_tool": "python_http_probe",
+      "alternative_technique": "manual_ssrf_payload_probe",
+      "techniques": ["ssrf_param_fuzz", "manual_ssrf_probe"]
+    },
+    "auth_bypass": {
+      "primary": "hydra",
+      "portable_fallback": "hydra",
+      "package_fallback": "hydra",
+      "alternative_tool": "python_websec_probe_login_bypass",
+      "alternative_technique": "manual_login_bypass_probe",
+      "techniques": ["credential_audit", "manual_login_bypass"]
+    },
+    "password_audit": {
+      "primary": "hydra",
+      "portable_fallback": "hydra",
+      "package_fallback": "hydra",
+      "alternative_tool": "john",
+      "alternative_technique": "offline_hash_audit_bounded",
+      "techniques": ["online_password_audit", "offline_hash_audit"]
+    },
+    "tls_audit": {
+      "primary": "testssl.sh",
+      "portable_fallback": "tlsx",
+      "package_fallback": "sslscan",
+      "alternative_tool": "openssl",
+      "alternative_technique": "openssl_s_client_certificate_audit",
+      "techniques": ["testssl", "openssl_s_client"]
+    },
+    "screenshot": {
+      "primary": "gowitness",
+      "portable_fallback": "gowitness",
+      "package_fallback": "gowitness",
+      "alternative_tool": "python_http_probe",
+      "alternative_technique": "fetch_title_and_headers_only",
+      "techniques": ["headless_screenshot", "title_headers_fallback"]
+    },
+    "content_discovery": {
+      "primary": "gobuster",
+      "portable_fallback": "gobuster",
+      "package_fallback": "gobuster",
+      "alternative_tool": "python_websec_crawler",
+      "alternative_technique": "bounded_crawl_and_link_extraction",
+      "techniques": ["wordlist_discovery", "crawl_discovery"]
+    },
+    "parameter_discovery": {
+      "primary": "ffuf",
+      "portable_fallback": "ffuf",
+      "package_fallback": "ffuf",
+      "alternative_tool": "python_websec_crawler",
+      "alternative_technique": "html_form_and_js_parameter_extraction",
+      "techniques": ["param_fuzz", "crawl_param_extraction"]
+    },
+    "host_audit": {
+      "primary": "python_host_audit_engine",
+      "portable_fallback": "",
+      "package_fallback": "lynis",
+      "alternative_tool": "python_host_audit_engine",
+      "alternative_technique": "deterministic_local_linux_hardening_checks",
+      "techniques": ["deterministic_checks"]
+    },
+    "source_audit": {
+      "primary": "semgrep",
+      "portable_fallback": "semgrep",
+      "package_fallback": "semgrep",
+      "alternative_tool": "python_code_audit_engine",
+      "alternative_technique": "regex_secret_and_injection_sink_audit",
+      "techniques": ["semgrep", "regex_audit"]
+    }
+  }
+}

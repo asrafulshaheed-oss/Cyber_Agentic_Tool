@@ -1950,6 +1950,7 @@ async function loadToolsPage() {
   }
   await loadTools();
   await loadPortableTools();
+  await loadCapabilityMap();
   await loadWorkspace(S.wsPath || '');
 }
 
@@ -2260,6 +2261,63 @@ async function portableAction(kind, name) {
     toast(`Portable tool ${kind}: ${res.status || (res.ok ? 'ok' : 'done')}`);
     await loadPortableTools();
   } catch (e) { toast(e.message, true); showPortableResult({error: e.message}); }
+}
+
+/* ------------------------------ capability map & resolution ladder ------------------------------ */
+async function loadCapabilityMap() {
+  const body = $('#capability-body');
+  if (!body) return;
+  try {
+    const data = await api('/api/tools/capabilities');
+    const caps = data.capabilities || {};
+    const rows = Object.entries(caps);
+    body.innerHTML = rows.length ? rows.map(([name, c]) => `<tr>
+      <td><b>${esc(name)}</b></td><td><code>${esc(c.primary || '—')}</code></td>
+      <td><code>${esc(c.portable_fallback || '—')}</code></td><td><code>${esc(c.package_fallback || '—')}</code></td>
+      <td><code>${esc(c.alternative_tool || '—')}</code></td><td>${esc(c.alternative_technique || '—')}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted small">Capability map unavailable.</td></tr>';
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="6" class="muted small">Could not load capability map: ${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function runPackageSearch() {
+  const q = ($('#package-search-q') && $('#package-search-q').value || '').trim();
+  if (!q) { toast('Enter a package query', true); return; }
+  const pre = $('#package-search-result');
+  if (pre) { pre.hidden = false; pre.textContent = 'Searching…'; }
+  try {
+    const res = await api('/api/tools/package-search?q=' + encodeURIComponent(q));
+    if (pre) pre.textContent = JSON.stringify(res, null, 2);
+  } catch (e) {
+    if (pre) pre.textContent = JSON.stringify({error: e.message}, null, 2);
+    toast(e.message, true);
+  }
+}
+
+async function runToolLadder() {
+  const name = ($('#ladder-name') && $('#ladder-name').value || '').trim();
+  if (!name) { toast('Enter a tool name', true); return; }
+  const capability = ($('#ladder-capability') && $('#ladder-capability').value || '').trim();
+  const argvRaw = ($('#ladder-argv') && $('#ladder-argv').value || '').trim();
+  const argv = argvRaw ? [name, ...argvRaw.split(/\s+/)] : null;
+  const approvedInstall = !!($('#ladder-allow-install') && $('#ladder-allow-install').checked);
+  const approvedSudo = !!($('#ladder-allow-sudo') && $('#ladder-allow-sudo').checked);
+  const needsRoot = !!($('#ladder-needs-root') && $('#ladder-needs-root').checked);
+  if (approvedInstall && !confirm(`Allow Cyber Agent to install "${name}" if the ladder reaches T1 (pinned portable) or T3 (package repository)?`)) return;
+  if (approvedSudo && !confirm(`Approve CAUTION privileged actions for "${name}"? DESTRUCTIVE commands are always refused and sudo prompts natively on the terminal.`)) return;
+  const pre = $('#ladder-result');
+  if (pre) { pre.hidden = false; pre.textContent = 'Resolving through the ladder…'; }
+  try {
+    const res = await api('/api/tools/resolve', {method: 'POST', body: {
+      name, capability, argv, approved_install: approvedInstall,
+      approved_sudo: approvedSudo, needs_root: needsRoot}});
+    if (pre) pre.textContent = JSON.stringify(res, null, 2);
+    toast(`Tool ladder: rung ${res.rung} → ${res.status}`);
+  } catch (e) {
+    if (pre) pre.textContent = JSON.stringify({error: e.message}, null, 2);
+    toast(e.message, true);
+  }
 }
 
 /* ------------------------------ navigation ------------------------------ */
@@ -2673,6 +2731,14 @@ function bindGlobalUI() {
   if (psearch) psearch.addEventListener('click', loadPortableTools);
   const pq = $('#portable-search');
   if (pq) pq.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadPortableTools(); } });
+  const blr = $('#btn-ladder-resolve');
+  if (blr) blr.addEventListener('click', runToolLadder);
+  const lrn = $('#ladder-name');
+  if (lrn) lrn.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); runToolLadder(); } });
+  const bps = $('#btn-package-search');
+  if (bps) bps.addEventListener('click', runPackageSearch);
+  const psq = $('#package-search-q');
+  if (psq) psq.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); runPackageSearch(); } });
   const memAdd = $('#btn-mem-add');
   if (memAdd) memAdd.addEventListener('click', async () => {
     const text = ($('#mem-text') && $('#mem-text').value || '').trim();

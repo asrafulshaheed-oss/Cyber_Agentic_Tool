@@ -20,8 +20,10 @@ jobs:
         run: python -m compileall -q agentic_kali tests cyber-agent.py main.py
       - name: Check browser JS syntax
         run: node --check agentic_kali/web_static/app.js
-      - name: Validate portable tool manifest JSON
-        run: python -c "import json; d=json.load(open('tools/manifest.json')); assert d['schema']==1 and d['tools']"
+      - name: Validate portable tool manifest + capability map JSON
+        run: |
+          python -c "import json; d=json.load(open('tools/manifest.json')); assert d['schema']==1 and d['tools']"
+          python -c "import json; d=json.load(open('tools/capabilities.json')); assert len(d['capabilities'])>=15"
 
   unit-tests:
     name: Unit tests (Python ${{ matrix.python-version }})
@@ -73,7 +75,10 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_webui.py::test_gui_autonomy_traces_traffic_evidence_tools_and_extensions
-      - name: Adversarial sandbox and egress checks (fail closed)
+      - name: Adversarial sandbox, egress, tool-ladder and parallel-worker checks
         env:
           AGENTIC_KALI_OFFLINE: "1"
-        run: python -m pytest -q tests/test_sandbox.py tests/test_egress_guard.py tests/test_tool_manager.py
+        run: >-
+          python -m pytest -q
+          tests/test_sandbox.py tests/test_egress_guard.py tests/test_tool_manager.py
+          tests/test_tool_resolver.py tests/test_parallel_planner.py

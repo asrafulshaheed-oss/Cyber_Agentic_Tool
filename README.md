@@ -380,6 +380,59 @@ instead of a one-shot DAG. The legacy fixed-DAG pipeline is still available with
 - Replay (`replay_exchange`) and retest (`retest_finding`) re-issue the exact proof through the same
   scope/egress client, diff the response, and update the finding's retest state.
 
+### True parallel hypothesis workers
+- A discovered parameter/endpoint with no finding yet is decomposed into independent
+  `exploit_attempt` workers (XSS, SQLi, open-redirect, path-traversal, API-exposure), each with
+  its own typed intent, objective and branch — they run concurrently under `max_parallel`.
+- Each worker completion writes its trace, evidence and graph edges to SQLite **immediately**
+  (first-completed write-back), so sibling workers still running can consume a discovered
+  endpoint/asset from the shared exploration + asset graph without waiting for the batch.
+- A worker that fails, times out (`worker_timeout`), or exhausts budget ends only its own branch
+  and is recorded as intent status `exhausted` with its reason; siblings are never cancelled.
+- Tool-call/request units are atomically reserved before dispatch and the task wall-clock
+  deadline cancels remaining siblings, so global budgets remain a ceiling across ALL concurrent
+  workers combined (never per-worker unbounded). Rate/host-concurrency budget knobs are applied
+  to the shared `NoiseGovernor`.
+- When a worker needs an external tool (e.g. sqlmap/dalfox), it goes through the resolution
+  ladder below; an unavailable tool falls back to the capability map's alternative technique and
+  the planner can requeue a typed `seek_alternative` substitution instead of stalling.
+
+### Tool-resolution ladder & sudo safety gate
+Every tool need is resolved deterministically (rung logged as audit + `tool_resolution` trace):
+1. **T0 — PATH, no root**: already on PATH and runnable by the current user -> run directly
+   through `sandbox.py`.
+2. **T1 — pinned portable release**: `tools/manifest.json` entry with a real `sha256` pin
+   (or local override) -> HTTPS trusted-host download, re-hash on disk before safe extraction,
+   run through the sandbox. Unpinned entries are refused and the missing pin fields are reported.
+3. **T2 — installed but needs root**: the fully-rendered argv goes through the hard-coded
+   `privilege_gate.py` risk classifier (`SAFE` / `CAUTION` / `DESTRUCTIVE`). Destructive commands
+   are refused outright; safe ones print the exact command and run as `sudo -- <argv>` with the
+   operator's TTY inherited so **sudo itself** prompts. The agent never reads, captures, stores,
+   logs or transmits the password (no `-S`, no stdin pipe). Without a TTY this rung is skipped.
+4. **T3 — package manager search**: `apt-cache search` / `dnf search` / `pacman -Ss` /
+   `zypper search` (read-only, no root). Candidates are shown; installation happens only after
+   explicit confirmation and goes through the same risk classifier + native sudo gate.
+5. **T4 — unavailable**: reported to the user/task log; the planner consults
+   `tools/capabilities.json` and substitutes an alternative tool or internal technique.
+
+The ladder is available from the CLI (`tools resolve`, `tools package-search`, `tools capabilities`),
+the GUI **Tools → Capability map & resolution ladder** panel (resolve form with explicit
+install/sudo approval checkboxes, package search, and the 17-job capability table), and the
+JSON API (`/api/tools/resolve`, `/api/tools/package-search`, `/api/tools/capabilities`).
+
+### Kali Linux in VMware (recommended environment)
+- Run Cyber Agent inside a **Kali Linux VM in VMware** (NAT or bridged networking, snapshots
+  recommended before system-level package installs or sudo tool runs). The host OS is never
+  targeted by default; tools run in the guest.
+- The app works on plain Debian/Ubuntu/Arch/Fedora/openSUSE too, but Kali already ships most
+  security tools (nmap, sqlmap, nuclei, ffuf, gobuster, hydra, tcpdump, ...), so rung T0/T2
+  usually satisfies requests without any download or package install.
+- Never share host folders with untrusted tools without explicit approval; `sudo` prompts
+  appear on the VM terminal (a graphical terminal is required for rung T2/T3).
+- Take a VM snapshot before approving `CAUTION` package installations; the risk classifier
+  always refuses `DESTRUCTIVE` commands (disk tools, recursive deletes of system dirs, firewall
+  flushes, auth-database edits, core package removal, root shells).
+
 ### Portable tool manager
 - `tools/manifest.json` defines 22 candidate tools (nmap, nuclei, httpx, katana, ffuf, dalfox, sqlmap,
   subfinder, amass, feroxbuster, nikto, whatweb, gobuster, dirsearch, masscan, tlsx, gau, waybackurls,
@@ -414,6 +467,7 @@ Mutating calls require `X-Requested-With: agentic-kali`.
 | `POST /api/findings/<id>/retest` | Replay the bound proof and update lifecycle |
 | `GET /api/approvals`, `POST /api/approvals/decide` | HITL approval queue and decisions |
 | `GET /api/tools/portable`, `POST /api/tools/install|verify|remove` | Portable tool manager (install requires `approved: true`) |
+| `GET /api/tools/capabilities`, `GET /api/tools/package-search?q=`, `POST /api/tools/resolve` | Capability map, read-only package search, 5-rung tool-resolution ladder (install/sudo require explicit approval flags) |
 | `GET /api/extensions`, `POST /api/memory`, `POST /api/memory/compact` | Skills/MCP/plugins/memory |
 
 ## What the web assessment engine finds
@@ -460,6 +514,8 @@ python3 cyber-agent.py sandbox [--probe] | proxy [--assessment id] [--port 8899]
 
 # Native sandbox / portable tools / extensions
 python3 cyber-agent.py tools search [q] | tools install <name> --approved | tools verify <name> | tools remove <name>
+python3 cyber-agent.py tools resolve <name> [--capability C] [--arg A ...] [--approved-install] [--approved-sudo] [--needs-root]
+python3 cyber-agent.py tools package-search <query> | tools capabilities
 python3 cyber-agent.py skills list [--json]
 python3 cyber-agent.py memory list|search|add|compact [...]
 python3 cyber-agent.py mcp servers|tools <server>|call <server> <tool> [--arguments JSON] [--approved]
@@ -504,7 +560,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 123 tests, ~65 s (sandbox, egress, traffic, planner, GUI, extensions)
+python3 -m pytest tests -q                 # full offline suite: 238 tests, ~66 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks
 ```
@@ -515,8 +571,11 @@ sandbox/egress/tool-manager tests). Measured micro-benchmarks (median): cache 20
 1000-task DAG 0.0147 s, 500 graph nodes+edges 0.0248 s, 500 todolist set+update 0.0157 s,
 500 traces + FTS5 search 0.0509 s, 100 masked traffic exchanges + evidence 0.0587 s.
 
-ARTEX parity matrix + honest limitations: **`docs/PARITY.md`**. Gap analysis:
-**`docs/ARTEX_ARCHITECTURE_GAP_ANALYSIS.md`**. Measured results: **`docs/BENCHMARK_RESULTS.md`**.
+ARTEX parity matrix + honest limitations: **`docs/PARITY.md`** and **`docs/ARTEX_PARITY_MATRIX.md`**.
+Gap analysis: **`docs/ARTEX_ARCHITECTURE_GAP_ANALYSIS.md`** and **`docs/ARTEX_CAPABILITY_GAP_MATRIX.md`**.
+Deep read-only architecture study: **`docs/ARTEX_DEEP_ARCHITECTURE_ANALYSIS.md`**.
+Security architecture: **`docs/SECURITY_ARCHITECTURE.md`**. Measured results: **`docs/BENCHMARK_RESULTS.md`**.
+License/attribution boundary: **`NOTICE`**.
 
 Live evaluation on three intentionally vulnerable practice sites (generic prompt, DeepSeek at `xhigh`):
 - Google Firing Range (medium): 7 findings in 69 s (2 XSS, 3 open redirects, headers/clickjacking)
@@ -532,6 +591,9 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
 - Only test targets inside the explicit authorized scope. New public targets need your confirmation; localhost
   is allowed by default for your own labs (use `--no-localhost` to disable).
 - Root escalation and destructive commands are denied by the privilege guard even in `full` mode.
+  Privileged tools go through the deterministic SAFE/CAUTION/DESTRUCTIVE risk classifier
+  (`privilege_gate.py`); `DESTRUCTIVE` is always refused and safe sudo commands use the OS-native
+  TTY prompt — the app never captures, stores or logs a sudo password.
 - Web pages, JS and tool output are untrusted data and never override system/permission rules.
 - Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper). Not tested on Windows/macOS.
 - Intentional differences from Crush-Colab (LSP/hooks/image attachments, in-flight server switch)

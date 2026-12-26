@@ -330,6 +330,31 @@
         </table></div>
         <pre class="pre-box" id="portable-result" hidden></pre>
       </div>
+      <div class="card">
+        <h3>Capability map &amp; resolution ladder <span class="tag">T0–T4</span></h3>
+        <p class="muted small">Every tool request resolves deterministically: <b>T0</b> PATH non-root tool via sandbox → <b>T1</b> pinned portable release → <b>T2</b> installed-but-root through the SAFE/CAUTION/DESTRUCTIVE risk classifier and the OS-native <code>sudo</code> TTY prompt (passwords are never captured or stored) → <b>T3</b> read-only package-manager search, install only after explicit approval → <b>T4</b> unavailable, with a capability-map alternative. Each rung is logged as an audit event and a <code>tool_resolution</code> trace.</p>
+        <div class="inline-form">
+          <input class="input" id="ladder-name" placeholder="Tool name (e.g. nmap, sqlmap, curl)">
+          <input class="input" id="ladder-capability" placeholder="Capability (optional, e.g. port_scan)">
+          <input class="input mono" id="ladder-argv" placeholder="Extra arguments (space-separated, optional)">
+          <button class="btn-dark" id="btn-ladder-resolve">Resolve</button>
+        </div>
+        <div class="inline-form">
+          <label class="small"><input type="checkbox" id="ladder-allow-install"> Allow portable/package install</label>
+          <label class="small"><input type="checkbox" id="ladder-allow-sudo"> Approve CAUTION sudo action</label>
+          <label class="small"><input type="checkbox" id="ladder-needs-root"> Operation needs root</label>
+        </div>
+        <pre class="pre-box" id="ladder-result" hidden></pre>
+        <div class="inline-form">
+          <input class="input" id="package-search-q" placeholder="Search distro package repositories (apt-cache / dnf / pacman / zypper)…">
+          <button class="btn" id="btn-package-search">Search packages</button>
+        </div>
+        <pre class="pre-box" id="package-search-result" hidden></pre>
+        <div class="table-card flat"><table class="data-table">
+          <thead><tr><th>Capability</th><th>Primary</th><th>Portable fallback</th><th>Package fallback</th><th>Alternative tool</th><th>Alternative technique</th></tr></thead>
+          <tbody id="capability-body"></tbody>
+        </table></div>
+      </div>
     </section>
 
     <!-- ============ AUTONOMY ============ -->

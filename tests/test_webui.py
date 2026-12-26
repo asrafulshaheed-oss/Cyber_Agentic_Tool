@@ -527,6 +527,20 @@ def test_gui_autonomy_traces_traffic_evidence_tools_and_extensions(gui_server):
     code, res = _req(base, "POST", "/api/tools/install", {"name": "nuclei", "approved": True})
     assert code == 200 and res.get("status") != "installed"
 
+    # capability map + read-only package search + resolution ladder endpoints
+    code, caps = _req(base, "GET", "/api/tools/capabilities")
+    assert code == 200 and len(caps["capabilities"]) >= 15
+    assert caps["capabilities"]["port_scan"]["primary"] == "nmap"
+    code, ps = _req(base, "GET", "/api/tools/package-search?q=nmap")
+    assert code == 200 and ps["query"] == "nmap" and isinstance(ps.get("candidates"), list)
+    code, lad = _req(base, "POST", "/api/tools/resolve", {"name": "sh"})
+    assert code == 200 and lad["status"] == "resolved" and lad["rung"] == 1
+    assert lad["sandbox"] is True and lad["attempts"][0]["rung"] == 1
+    code, err = _req(base, "POST", "/api/tools/resolve", {"name": "sh"}, header=False)
+    assert code == 403
+    code, err = _req(base, "POST", "/api/tools/resolve", {"name": ""})
+    assert code == 400
+
     # extensions: skills + memory + plugins state; memory add/compact
     code, ext = _req(base, "GET", "/api/extensions")
     assert code == 200 and any(s["name"] == "Header Review" for s in ext["skills"])
