@@ -3,6 +3,12 @@
 **An autonomous, multi-agent cybersecurity assistant with an ARTEX-style browser GUI.**
 Runs on **any Linux distribution** — Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, … (Kali tools are auto-detected when present, and every distro gets package-manager-aware install plans). Clean-room Python, stdlib-first — no Docker, no GPU required.
 
+- **Closed-loop autonomous planner** — durable todolist, typed intents, exploration + asset graphs, budgets, approvals, crash resume (`planner_loop.py`).
+- **Native sandbox (no Docker)** — `bwrap` → `firejail` → `unshare` → `rlimit`, read-only root, hidden home, per-run scratch, cap-drop, no network by default, no off switch.
+- **Evidence-driven findings** — masked content-addressed traffic capture, evidence bound to findings, replay, retest, fail-closed lifecycle (a finding cannot be `verified` without replayable proof).
+- **Governed autonomy** — scope-derived egress allowlist, DNS pinning, noise governor, HITL approval queue, per-task budgets; deterministic guards cannot be overridden by the model.
+- **Portable tool manager + extensibility** — manifest-driven verified downloads, per-task sandbox PATH, skills, shared memory, approval-gated MCP client, worker plugins.
+
 > *The LLM reasons. The system provides tools, knowledge, execution, verification, memory and safety.*
 > The model is never the authority on permission: a deterministic scope + privilege guard decides what may run.
 
@@ -47,11 +53,14 @@ What happens next (visible live in the chat and the **Tasks** page):
 5. The model explains every confirmed finding in plain language; a full evidence-backed report is saved.
 
 Then explore:
-- **Findings** — severity cards, filters, expandable evidence + "Why it matters" + "How to fix it".
+- **Findings** — severity cards, filters, expandable evidence + "Why it matters" + "How to fix it", and **Evidence replay** (`/findings/<id>/evidence`) showing the captured request/response and bound evidence rows.
 - **Tasks** — per-assessment agent timeline, scan metrics, LLM timings/tokens, full report.
+- **Autonomy** — closed-loop planner state: exploration graph, todolist, typed intents, budgets, human approval queue (Approve/Deny), finding lifecycle, retest, egress denials.
+- **Traces & Traffic** — searchable cross-worker execution traces and a masked HTTP exchange viewer.
+- **Extensions** — skills, MCP servers, worker plugins, shared memory notes.
 - **Sessions** — resume any conversation (transcript, confirmed scope, permission, last assessment).
 - **LLM & Models** — LLM profiles (cloud API providers + local servers, add/edit/test/fetch models, failover pool), quick-connect servers, effort, permission, OpenCode search providers.
-- **Tools & Workspace** — OpenCode websearch/webfetch, installed Kali tools, workspace editor, gated shell.
+- **Tools & Workspace** — OpenCode websearch/webfetch, installed Kali tools, **portable tool manager** (manifest + sha256 verification, explicit approval), workspace editor, gated shell.
 - **Stats & Logs** — persisted token usage, latency, cache hit ratio, audit log.
 
 | Findings | Tasks (incl. sub-agent swarm) |
@@ -335,6 +344,78 @@ Typical numbers (see `docs/EVALUATION_REPORT.md`, `benchmark_logs/swarm_benchmar
 - Live Juice Shop with the specialist swarm: **54 s wall**, 10 sub-agents (10 completed, 0 failed), 4 high findings
   including the SQLi login bypass → admin token → user-data exposure chain and confidential `/ftp/` listing.
 
+## Autonomous closed-loop planner, native sandbox & evidence pipeline
+
+The default assessment engine is now a persistent, event-driven planner (`agentic_kali/planner_loop.py`)
+instead of a one-shot DAG. The legacy fixed-DAG pipeline is still available with `--legacy-planner`
+(or `AGENTIC_KALI_PLANNER=legacy`).
+
+### Planner loop & durable state
+- Each wake-up reads the current **goal, exploration graph, persistent assets, todolist, recent traces,
+  findings, budgets, approvals, relevant skills and memory**, then emits typed intents only:
+  `recon, probe, exploit_attempt, verify, retest, escalate_chain, seek_alternative, conclude`.
+- **Trace-index dedupe** (`traces` + FTS5) prevents workers from repeating the same target/technique.
+- **Finding lifecycle is fail-closed**: `suspected → confirmed → verified → reported → retested →
+  fixed | still_present | regressed`. A transition requires a bound evidence row; `verified` requires
+  replayable evidence (raw bytes or a trace-bound capture).
+- **Budgets** (tokens, turns, tool calls, requests, wall clock, rate, host concurrency) and an
+  **exhaustion detector** (N wake-ups without new graph edges/evidence) prevent runaway loops.
+- **Crash resume**: `planner resume <assessment>` requeues interrupted intents from durable SQLite state
+  without repeating completed work.
+- SQLite schema v3 adds: `graph_nodes/edges`, `assets/asset_edges`, `todolist`, `intents`, `traces`
+  (+FTS5), `blobs`, `exchanges`, `evidence_links`, `approvals`, `budgets`, `auth_sessions`, `memory`.
+
+### Native sandbox & egress governance (no Docker)
+- `sandbox.py` auto-selects `bwrap → firejail → unshare -r -m -n -p → rlimit` and cannot be disabled
+  (`AGENTIC_KALI_SANDBOX_BACKEND=off` is ignored). Every tool invocation and shell runs through it:
+  read-only system dirs, hidden `/home` + `/root`, tmpfs `/tmp`, per-run writable scratch, `--cap-drop ALL`,
+  network namespace isolated by default, rlimits, process-group kill on timeout, bounded output + sha256.
+- `egress_guard.py` derives a deny-by-default allowlist from the confirmed scope, hard-denies
+  metadata/link-local/multicast addresses, resolves + pins DNS (rebinding protection), and logs every denial
+  (`egress_denials`, visible in **Autonomy** and CLI).
+- `NoiseGovernor` enforces per-host token bucket, concurrency slots, jitter, 429/503 backoff and request dedupe.
+- `traffic.py` records every HTTP exchange through content-addressed masked blobs (Authorization, Cookie,
+  Set-Cookie, API keys and tokens are masked at write time), and ships a stdlib asyncio recording proxy
+  (`cyber-agent.py proxy`) with the same allowlist and pacing.
+- Replay (`replay_exchange`) and retest (`retest_finding`) re-issue the exact proof through the same
+  scope/egress client, diff the response, and update the finding's retest state.
+
+### Portable tool manager
+- `tools/manifest.json` defines 22 candidate tools (nmap, nuclei, httpx, katana, ffuf, dalfox, sqlmap,
+  subfinder, amass, feroxbuster, nikto, whatweb, gobuster, dirsearch, masscan, tlsx, gau, waybackurls,
+  assetfinder, gowitness, wpscan, pipx) with version, source, sha256, size, extract mode, bin path,
+  verify command, license and trust tier.
+- System/Kali tools are always preferred. Missing tools can be installed from a **pinned** manifest entry
+  only after explicit approval (`--approved` or GUI confirmation): HTTPS trusted hosts only, redirect-host
+  check, size cap, re-hash on disk **before** extraction, safe archive extraction (rejects traversal,
+  absolute paths, symlinks, device nodes), verify/remove and per-task sandbox PATH mapping.
+- **Honest note:** repo manifest entries ship **unpinned** (`sha256=""`) because checksums were not
+  independently verified in this environment; unpinned entries are refused. Supply a verified pin via
+  `data/tool_manifest_override.json` (or `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`) to enable installation.
+
+### Extensibility
+- **Skills** — markdown/JSON skill files with triggers, targets, tools and prompt fragments; relevance-scored
+  and framed as untrusted data (`UNTRUSTED_SKILL_DATA`).
+- **Shared memory** — per-target/per-project notes with provenance, relevance retrieval, untrusted framing
+  (`UNTRUSTED_MEMORY_DATA`) and compaction; never auto-trusted as fact.
+- **MCP** — stdio and HTTP JSON-RPC clients with exact-argv approval gate, per-server tool allowlist,
+  secret redaction and trace records (`mcp servers|tools|call`).
+- **Worker plugins** — Python entry points (`agentic_kali.workers`), disabled by default, explicit env
+  opt-in/allowlist; results still pass through the normal guards and budgets.
+
+### WebUI autonomy API (usable from scripts)
+Mutating calls require `X-Requested-With: agentic-kali`.
+| Method & path | Purpose |
+|---|---|
+| `GET /api/planner`, `GET /api/planner/<assessment>` | Planner list / full state (graph, todolist, intents, budget, approvals, findings, egress denials) |
+| `GET /api/traces?assessment=&query=&kind=` | Search durable execution traces |
+| `GET /api/traffic?assessment=`, `GET /api/traffic/<exchange>` | List / view masked captured exchanges |
+| `GET /api/findings/<id>/evidence`, `GET /findings/<id>/evidence` | Evidence replay JSON / human-readable HTML page |
+| `POST /api/findings/<id>/retest` | Replay the bound proof and update lifecycle |
+| `GET /api/approvals`, `POST /api/approvals/decide` | HITL approval queue and decisions |
+| `GET /api/tools/portable`, `POST /api/tools/install|verify|remove` | Portable tool manager (install requires `approved: true`) |
+| `GET /api/extensions`, `POST /api/memory`, `POST /api/memory/compact` | Skills/MCP/plugins/memory |
+
 ## What the web assessment engine finds
 
 `websec_http.py` + `websec_passive.py` + `websec_active.py` + `websec_engine.py`
@@ -364,9 +445,25 @@ python3 cyber-agent.py model add|list|rm|path  manage OpenAI-compatible servers 
 python3 cyber-agent.py tools list|check      installed/missing security tools (nmap, nuclei, sqlmap, …)
 python3 cyber-agent.py tools install-plan [tool] [--apply --approved]
 python3 cyber-agent.py assess --objective … --target … [--effort …]   full assessment without chat
-python3 cyber-agent.py tasks [--assessment id] / report <id> [--format md|json|html]
+python3 cyber-agent.py tasks [--assessment id] / report <id> [--format md|json|html] [--include-suspected|--all]
 python3 cyber-agent.py research search <q> | research fetch <url>
 python3 cyber-agent.py dirs | logs | config | benchmarks | dashboard | stop
+
+# Autonomy / governance / evidence (closed-loop planner, durable state)
+python3 cyber-agent.py planner list | planner status <assessment> | planner resume <assessment> [--max-wakeups N ...]
+python3 cyber-agent.py traces [--assessment id] [-q query] [--kind tool] [--json]
+python3 cyber-agent.py traffic list [assessment] | traffic show <exchange-id> [--full]
+python3 cyber-agent.py evidence [assessment] [--finding fid] [--verify] [--json]
+python3 cyber-agent.py retest <finding-id> [--json]
+python3 cyber-agent.py approvals list|show|approve|deny [id]
+python3 cyber-agent.py sandbox [--probe] | proxy [--assessment id] [--port 8899]
+
+# Native sandbox / portable tools / extensions
+python3 cyber-agent.py tools search [q] | tools install <name> --approved | tools verify <name> | tools remove <name>
+python3 cyber-agent.py skills list [--json]
+python3 cyber-agent.py memory list|search|add|compact [...]
+python3 cyber-agent.py mcp servers|tools <server>|call <server> <tool> [--arguments JSON] [--approved]
+python3 cyber-agent.py plugins list [--json]
 ```
 
 Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALLEL`, `AGENTIC_KALI_SCAN_RATE`,
@@ -387,10 +484,18 @@ models_gateway.py             mock/local/cloud/Colab providers (openai / respons
 research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
 security.py                   ScopeManager, PolicyEngine, PrivilegeGuard, secret redaction, untrusted frames
 search_tools.py               workspace read/write/edit/glob/grep (confined) + GUI editor + gated shell
-store.py                      SQLite WAL: assessments, tasks, findings (deduped), evidence, tools, research,
-                              sessions, messages, session_meta, usage, audit
-reporting.py                  markdown / HTML / JSON evidence-backed reports
+store.py                      SQLite WAL schema v3: assessments, tasks, findings (lifecycle), evidence + links,
+                              graph_nodes/edges, assets, todolist, intents, traces (+FTS5), blobs, exchanges,
+                              approvals, budgets, auth_sessions, memory, tools, research, sessions, usage, audit
+reporting.py                  markdown / HTML / JSON evidence-backed reports (verified-by-default, opt-in suspected/all)
 tools_registry.py / execution.py / installer.py / envdetect.py   tool discovery, argv execution, install plans
+planner_loop.py               closed-loop AutonomousLoop: wake-ups, typed intents, durable todolist/graph/traces,
+                              budgets, approvals, exhaustion detection, resume after crash
+sandbox.py                    native sandbox: bwrap → firejail → unshare → rlimit (no off switch)
+egress_guard.py               scope-derived egress allowlist, DNS pinning, metadata denies, NoiseGovernor
+traffic.py                    masked content-addressed blob store, recording HTTP proxy, replay, retest
+tool_manager.py               manifest-driven portable tool manager (trusted HTTPS, pinned sha256, safe extract)
+extensibility.py              skills, shared memory, MCP stdio/HTTP client (approval-gated), worker plugins
 tui.py                        legacy terminal UI module (replaced by the browser GUI; kept for tests/fallback)
 ```
 
@@ -399,10 +504,19 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # 78 tests, offline, no network/keys needed (~21 s)
+python3 -m pytest tests -q                 # full offline suite: 123 tests, ~65 s (sandbox, egress, traffic, planner, GUI, extensions)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
-python3 cyber-agent.py benchmarks                 # cache + 1000-task DAG micro-benchmarks
+python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks
 ```
+
+CI: `.github/workflows/ci.yml` runs byte-compile/JS/manifest lint, the pytest matrix (Python 3.11–3.13),
+and offline integration checks (planner lifecycle + crash resume, WebUI autonomy surfaces, adversarial
+sandbox/egress/tool-manager tests). Measured micro-benchmarks (median): cache 2000 ops 0.0076 s,
+1000-task DAG 0.0147 s, 500 graph nodes+edges 0.0248 s, 500 todolist set+update 0.0157 s,
+500 traces + FTS5 search 0.0509 s, 100 masked traffic exchanges + evidence 0.0587 s.
+
+ARTEX parity matrix + honest limitations: **`docs/PARITY.md`**. Gap analysis:
+**`docs/ARTEX_ARCHITECTURE_GAP_ANALYSIS.md`**. Measured results: **`docs/BENCHMARK_RESULTS.md`**.
 
 Live evaluation on three intentionally vulnerable practice sites (generic prompt, DeepSeek at `xhigh`):
 - Google Firing Range (medium): 7 findings in 69 s (2 XSS, 3 open redirects, headers/clickjacking)
@@ -420,7 +534,11 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
 - Root escalation and destructive commands are denied by the privilege guard even in `full` mode.
 - Web pages, JS and tool output are untrusted data and never override system/permission rules.
 - Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper). Not tested on Windows/macOS.
-- Intentional differences from Crush-Colab (LSP/MCP/hooks/plugins/image attachments, in-flight server switch)
+- Intentional differences from Crush-Colab (LSP/hooks/image attachments, in-flight server switch)
   are listed honestly in `docs/FEATURE_PARITY.md`.
 - ARTEX (AGPL-3.0) screenshots/README and Crush-Colab README were **design references only**; no code was copied.
   Reference projects in `../Imp_Folder/` are not imported or required at runtime.
+- Every tool execution is routed through the native sandbox (no disable switch); scope confirmation,
+  PrivilegeGuard, approval queue, budgets and secret masking are deterministic and cannot be overridden by
+  the model or a CLI flag. See `docs/SECURITY_MODEL.md` and `docs/PARITY.md` for current limitations
+  (e.g. third-party TLS MITM, unpinned portable manifest entries, auth-session import).

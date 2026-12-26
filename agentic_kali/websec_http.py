@@ -141,7 +141,10 @@ class HttpSession:
 
     def __init__(self, scope_manager, seed_url: str, *, timeout: float = 12.0,
                  rate: float = 8.0, concurrency: int = 6, max_body: int = 600_000,
-                 user_agent: str = "AgenticKali-WebSec/1.0 (authorized assessment)"):
+                 user_agent: str = "AgenticKali-WebSec/1.0 (authorized assessment)",
+                 capture=None, assessment_id: str = "", task_id: str = "",
+                 egress=None, governor=None, source: str = "http",
+                 capture_kind: str = "http"):
         self.scope = scope_manager
         self.seed_url = seed_url
         self.seed_host = (urllib.parse.urlparse(seed_url).hostname or "").lower()
@@ -153,6 +156,53 @@ class HttpSession:
         self._opener = urllib.request.build_opener(_NoRedirect())
         self.requests = 0
         self.errors = 0
+        # Optional traffic capture / egress control (Phase 4). When egress is
+        # present every hop is checked (fail closed) before any packet leaves.
+        self.capture = capture
+        self.assessment_id = assessment_id or ""
+        self.task_id = task_id or ""
+        self.egress = egress
+        self.governor = governor
+        self.source = source
+        self.capture_kind = capture_kind
+        self.capture_errors = 0
+        self.egress_denials = 0
+        self.exchanges: list[str] = []
+
+    def _merged_headers(self, method: str, data: bytes | None, headers: dict | None) -> dict[str, str]:
+        h = {"User-Agent": self.user_agent, "Accept": "*/*",
+             "Accept-Language": "en-US,en;q=0.8", "Connection": "close"}
+        h.update(headers or {})
+        if data is not None and "Content-Type" not in h and "content-type" not in h:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        return h
+
+    def _record_egress_denial(self, host: str, port: int, reason: str) -> None:
+        self.egress_denials += 1
+        if self.capture is None:
+            return
+        try:
+            self.capture.store.record_egress_denial(self.assessment_id, host, port, reason)
+            self.capture.store.audit("egress", "denied",
+                                     f"{host}:{port or 0} {reason}"[:500])
+        except Exception:
+            pass
+
+    def _capture(self, *, url: str, method: str, req_headers: dict, req_body: bytes | None,
+                 resp: "HttpResp") -> None:
+        if self.capture is None:
+            return
+        try:
+            eid = self.capture.record(
+                assessment_id=self.assessment_id, task_id=self.task_id, method=method, url=url,
+                req_headers=req_headers, req_body=req_body or b"", status=resp.status,
+                resp_headers=resp.headers, resp_body=resp.body.encode("utf-8", errors="replace"),
+                duration_ms=resp.elapsed_ms, error=resp.error, source=self.source,
+                kind=self.capture_kind)
+            if eid and eid not in self.exchanges:
+                self.exchanges.append(eid)
+        except Exception:
+            self.capture_errors += 1
 
     def allowed(self, url: str) -> bool:
         if not url or not same_site(url, self.seed_host):
@@ -165,12 +215,8 @@ class HttpSession:
     def _do(self, url: str, method: str, data: bytes | None, headers: dict,
             timeout: float, max_body: int) -> HttpResp:
         t0 = time.monotonic()
-        h = {"User-Agent": self.user_agent, "Accept": "*/*",
-             "Accept-Language": "en-US,en;q=0.8", "Connection": "close"}
-        h.update(headers or {})
+        h = dict(headers or {})
         body = data
-        if body is not None and "Content-Type" not in h and "content-type" not in h:
-            h["Content-Type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(url, data=body if method != "GET" else None,
                                      method=method, headers=h)
         status, hdrs, raw, err = 0, {}, b"", ""
@@ -220,13 +266,32 @@ class HttpSession:
         for hop in range(6):
             if not self.allowed(cur):
                 return HttpResp(url=cur, error="blocked: out of scope or off-site")
+            if self.egress is not None:
+                d = self.egress.check_url(cur, resolve=True)
+                if not d.allowed:
+                    self._record_egress_denial(d.host, d.port, d.reason)
+                    return HttpResp(url=cur, error=f"blocked by egress: {d.reason}")
+            hdrs = self._merged_headers(cur_method, cur_data, headers)
             await self.limiter.acquire()
-            async with self._sem:
-                self.requests += 1
-                resp = await asyncio.to_thread(self._do, cur, cur_method, cur_data,
-                                               headers or {}, tmo, cap)
+            host_key = (urllib.parse.urlparse(cur).hostname or "").lower()
+            if self.governor is not None:
+                await self.governor.wait_turn(host_key)
+                async with self.governor.host_slot(host_key):
+                    async with self._sem:
+                        self.requests += 1
+                        resp = await asyncio.to_thread(self._do, cur, cur_method, cur_data,
+                                                       hdrs, tmo, cap)
+            else:
+                async with self._sem:
+                    self.requests += 1
+                    resp = await asyncio.to_thread(self._do, cur, cur_method, cur_data,
+                                                   hdrs, tmo, cap)
+            if self.governor is not None and resp.status:
+                self.governor.on_response(host_key, resp.status)
             if resp.error:
                 self.errors += 1
+            self._capture(url=cur, method=cur_method, req_headers=hdrs,
+                          req_body=cur_data, resp=resp)
             if not follow or resp.status not in (301, 302, 303, 307, 308) or not resp.location:
                 return resp
             nxt = normalize_url(resp.location, cur)

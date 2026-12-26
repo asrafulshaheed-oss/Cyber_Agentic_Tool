@@ -425,29 +425,26 @@ class TUI:
             return ("Refused: root escalation / destructive system commands are blocked by the "
                     "privilege guard (even in full mode).")
         self._append(f"● bash {command[:120]}")
-        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "TERM"}
-        env = {k: v for k, v in os.environ.items() if k in allowed}
+        sbx = getattr(getattr(self.ctx, "supervisor", None), "sandbox", None)
+        if sbx is None:
+            return "Sandbox unavailable: execution refused."
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "bash", "-lc", command, cwd=str(self.ctx.settings.root),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-            out, _ = await asyncio.wait_for(proc.communicate(),
-                                            timeout=float(getattr(self.ctx.settings, "tool_timeout", 120)))
-            code = proc.returncode if proc.returncode is not None else -1
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            self._append("⎿ timeout")
-            return "Command timed out."
+            res = await sbx.run_shell(
+                command, timeout=float(getattr(self.ctx.settings, "tool_timeout", 120)),
+                cwd_label="tui-shell")
         except Exception as e:
             return f"Shell error: {e}"
-        total = len(out)
-        text = out[:50000].decode(errors="replace")
+        if res.timed_out:
+            self._append("⎿ timeout")
+            return "Command timed out."
+        if res.backend == "failed":
+            return f"Shell error: {res.error}"
+        code = res.exit_code
+        total = res.stdout_bytes + res.stderr_bytes
+        text = ((res.stdout or "") + (res.stderr or ""))[:50000]
         self._append(f"⎿ exit {code} · {total} bytes")
         try:
-            self.ctx.store.audit("tui", "bash", command[:500])
+            self.ctx.store.audit("tui", "bash", f"[{res.backend}] {command[:490]}"[:500])
         except Exception:
             pass
         return text[-6000:].rstrip() or f"(no output, exit {code})"

@@ -418,3 +418,133 @@ def test_gui_slash_connect_models_effort_and_disconnect(gui_server):
         assert not any(p["name"] == "mycolab" for p in st["models"]["providers"])
     finally:
         srv.shutdown()
+
+
+def test_gui_autonomy_traces_traffic_evidence_tools_and_extensions(gui_server):
+    """New autonomy surfaces: planner state, graph/todolist/intents/budget, traces,
+    traffic viewer, evidence replay (JSON+HTML), approvals, portable tool manager,
+    skills/memory extensions, and mutation guards."""
+    from agentic_kali.store import Store
+    from agentic_kali.traffic import TrafficStore
+
+    base, aid, tmp_path, _ = gui_server
+    db = tmp_path / "webui.db"
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    (skills / "headers.md").write_text(
+        "---\nname: Header Review\ndescription: missing CSP and security header checks\n"
+        "tools: [curl]\ntriggers: [headers, csp]\n---\nCheck security headers.\n", encoding="utf-8")
+
+    st = Store(db)
+    fid = st.finding_records(aid)[0]["id"]
+    ptid = "P-" + aid
+    st.put_task(aid, {"task_id": ptid, "agent_type": "planner", "objective": "plan",
+                      "status": "running", "payload": {"planner": True, "wakeups": 2,
+                                                       "no_progress": 0,
+                                                       "stop_reason": ""}, "attempts": 0})
+    n1 = st.ensure_node(aid, "target", "http://example.test/", target="http://example.test/")
+    n2 = st.ensure_node(aid, "endpoint", "/search", target="http://example.test/")
+    st.add_graph_edge(aid, n1, n2, "has_endpoint")
+    st.set_todo_item(ptid, "seek:http://example.test/", "Search for findings", status="done", order=1)
+    st.set_todo_item(ptid, "verify:" + fid, "Verify finding", status="pending", order=2)
+    st.create_budget(ptid, aid, max_turns=10, max_tool_calls=50, max_requests=100, max_tokens=5000)
+    st.add_intent(ptid, aid, "recon", "http://example.test/", "recon target")
+    ap_id = st.create_approval(ptid, aid, ["nmap", "-sV", "127.0.0.1"], reason="needs approval",
+                               tool="nmap")
+    st.put_memory("project", "csp-note", "missing CSP header observed")
+
+    traffic = TrafficStore(st, tmp_path / "blobs")
+    ex_id = traffic.record(assessment_id=aid, method="GET",
+                           url="http://example.test/search?q=%3Csvg%2Fonload%3Dalert(1)%3E",
+                           req_headers={"Authorization": "Bearer supersecret-token",
+                                        "Cookie": "sid=secretcookie"},
+                           req_body="q=<svg/onload=alert(1)>", status=200,
+                           resp_headers={"Content-Type": "text/html", "Set-Cookie": "sid=abc"},
+                           resp_body="<html>reflected: <svg/onload=alert(1)></html>")
+    ev_id = traffic.evidence_from_exchange(ex_id, finding_id=fid)
+    st.bind_finding_evidence(fid, ev_id, role="proof")
+    st.close()
+
+    # planner list + per-assessment state
+    code, plist = _req(base, "GET", "/api/planner")
+    assert code == 200 and any(a["id"] == aid for a in plist["planner"])
+    code, ps = _req(base, "GET", "/api/planner/" + aid)
+    assert code == 200
+    assert ps["budget"]["max_turns"] == 10 and ps["budget"]["turns_used"] == 0
+    assert len(ps["graph"]["nodes"]) == 2 and len(ps["graph"]["edges"]) == 1
+    assert {t["step_id"] for t in ps["todo"]} >= {"seek:http://example.test/", "verify:" + fid}
+    assert ps["intents"] and ps["intents"][0]["kind"] == "recon"
+    assert any(ap["id"] == ap_id for ap in ps["approvals"])
+    assert ps["traffic_count"] >= 1
+    code, ps2 = _req(base, "GET", "/api/assessments/" + aid + "/planner")
+    assert code == 200 and ps2["assessment"]["id"] == aid
+    code, err = _req(base, "GET", "/api/planner/does-not-exist")
+    assert code == 404
+
+    # traces (list + search) and traffic (list + detail with masked secrets)
+    code, tr = _req(base, "GET", "/api/traces?assessment=" + aid)
+    assert code == 200 and tr["traces"]
+    code, trq = _req(base, "GET", "/api/traces?query=example.test&limit=10")
+    assert code == 200 and any("example.test" in (t.get("target") or "") for t in trq["traces"])
+    code, tf = _req(base, "GET", "/api/traffic?assessment=" + aid)
+    assert code == 200 and any(x["id"] == ex_id for x in tf["exchanges"])
+    code, det = _req(base, "GET", "/api/traffic/" + ex_id)
+    assert code == 200 and det["status"] == 200
+    assert "reflected" in det["resp_body"]
+    blob = json.dumps(det)
+    assert "supersecret-token" not in blob and "secretcookie" not in blob
+    code, err = _req(base, "GET", "/api/traffic/X-nope")
+    assert code == 404
+
+    # evidence replay JSON + HTML page (human verifiable, secrets masked)
+    code, ev = _req(base, "GET", f"/api/findings/{fid}/evidence")
+    assert code == 200
+    assert ev["evidence"] and any(e["id"] == ev_id for e in ev["evidence"])
+    assert ev["exchanges"] and ev["exchanges"][0]["id"] == ex_id
+    assert "reflected" in ev["exchanges"][0]["resp_body"]
+    code, html = _req(base, "GET", f"/findings/{fid}/evidence")
+    assert code == 200 and "Reflected XSS in q" in html and ex_id in html
+    assert "reflected" in html and "supersecret-token" not in html
+    code, err = _req(base, "GET", "/api/findings/EV-nope/evidence")
+    assert code == 404
+
+    # approvals: decide once, then reject re-decision
+    code, dec = _req(base, "POST", "/api/approvals/decide", {"id": ap_id, "decision": "approved"})
+    assert code == 200 and dec["status"] == "approved" and dec["decided_by"] == "gui"
+    code, err = _req(base, "POST", "/api/approvals/decide", {"id": ap_id, "decision": "denied"})
+    assert code == 400
+    code, err = _req(base, "POST", "/api/approvals/decide", {"id": ap_id, "decision": "maybe"})
+    assert code == 400
+
+    # portable tool manager: list/search; install requires explicit approval + pin
+    code, pt = _req(base, "GET", "/api/tools/portable")
+    assert code == 200 and pt["tools"] and pt["manifest_sha256"]
+    assert any(t["name"] == "nuclei" for t in pt["tools"])
+    code, ptq = _req(base, "GET", "/api/tools/portable?query=nuclei")
+    assert code == 200 and all("nuclei" in (t["name"] + t["description"]).lower() for t in ptq["tools"])
+    code, err = _req(base, "POST", "/api/tools/install", {"name": "nuclei"})
+    assert code == 403
+    code, res = _req(base, "POST", "/api/tools/install", {"name": "nuclei", "approved": True})
+    assert code == 200 and res.get("status") != "installed"
+
+    # extensions: skills + memory + plugins state; memory add/compact
+    code, ext = _req(base, "GET", "/api/extensions")
+    assert code == 200 and any(s["name"] == "Header Review" for s in ext["skills"])
+    assert any(m.get("mem_key") == "csp-note" for m in ext["memory"])
+    assert ext["plugins_enabled"] is False
+    code, added = _req(base, "POST", "/api/memory", {"text": "new note from GUI",
+                                                     "scope": "project", "key": "gui-note"})
+    assert code == 200 and added["ok"]
+    code, err = _req(base, "POST", "/api/memory", {"text": "   "})
+    assert code == 400
+    code, ext2 = _req(base, "GET", "/api/extensions")
+    assert any(m.get("mem_key") == "gui-note" for m in ext2["memory"])
+    code, comp = _req(base, "POST", "/api/memory/compact", {"keep_per_scope": 100})
+    assert code == 200 and "removed" in comp
+
+    # new mutation routes still enforce the CSRF header
+    code, err = _req(base, "POST", "/api/approvals/decide", {"id": ap_id, "decision": "denied"},
+                     header=False)
+    assert code == 403
+    code, err = _req(base, "POST", "/api/memory", {"text": "csrf"}, header=False)
+    assert code == 403

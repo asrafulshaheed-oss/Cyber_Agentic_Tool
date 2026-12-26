@@ -1,0 +1,1486 @@
+"""Closed-loop, event-driven autonomous planner (replaces the one-shot DAG).
+
+Each wake-up reads durable state (goal, assessment graph, todolist, recent
+traces, findings + lifecycle, budgets, approvals), optionally enriched with
+relevant skills and target memory, and emits typed intents:
+
+    recon, probe, exploit_attempt, verify, retest, escalate_chain,
+    seek_alternative, conclude
+
+Workers execute intents concurrently. Every completion writes back a trace,
+graph edges, evidence links, todolist updates and budgets. Findings follow the
+fail-closed lifecycle:
+
+    suspected -> confirmed -> verified -> retested -> fixed | still_present | regressed
+
+A finding only becomes ``verified`` through replay of trace/raw-byte-bound
+evidence; retests replay the same proof and diff the response. When a finding
+is confirmed the planner schedules ``verify``; when verified it schedules
+``retest`` (and one ``escalate_chain`` over the asset graph).
+
+Resume: all state lives in SQLite. ``resume(assessment_id)`` requeues any
+intent left ``running`` by a killed process and wakes the planner again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+
+from .agents import HANDLERS, Context, _capture_evidence_for_finding, _validate_host_arg
+from .dag import Task, TaskGraph, TaskStatus
+from .security import wrap_untrusted
+
+INTENT_KINDS = ("recon", "probe", "exploit_attempt", "verify", "retest",
+                "escalate_chain", "seek_alternative", "conclude")
+ACTIVE_INTENT_STATUSES = ("queued", "running", "awaiting_approval")
+VERIFIED_LIFECYCLE = ("verified", "reported", "retested", "fixed", "still_present", "regressed")
+TERMINAL_LIFECYCLE = ("fixed", "still_present", "regressed")
+TECHNIQUES = ("xss", "sqli", "open_redirect", "path_traversal", "api_exposure")
+# Tool classes that need an explicit HITL approval before a probe may run even
+# in autonomous ("auto") mode. Passive recon / normal HTTP checks stay on the
+# existing scope + policy + sandbox path.
+ACTIVE_TOOLS = {"sqlmap", "hydra", "medusa", "john", "hashcat", "dalfox", "wpscan",
+                "nikto", "ffuf", "gobuster", "nuclei", "masscan"}
+_DANGEROUS_FLAGS = ("--os-shell", "--os-pwn", "--file-read", "--file-write", "--sql-shell",
+                    "--script", "--script=vuln", "--script=exploit", "--risk", "--level")
+
+
+def planner_task_id(aid: str) -> str:
+    return "P-" + str(aid or "")
+
+
+def graph_from_store(store, aid: str) -> TaskGraph:
+    """Rebuild a TaskGraph view from durable task rows (for legacy consumers)."""
+    g = TaskGraph()
+    for row in store.list_tasks(aid, limit=2000):
+        try:
+            payload = json.loads(row.get("payload_json") or "{}")
+        except Exception:
+            payload = {}
+        result = None
+        raw = row.get("result_json")
+        if raw:
+            try:
+                result = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                result = None
+        try:
+            st = TaskStatus(row.get("status") or "pending")
+        except Exception:
+            st = TaskStatus.PENDING
+        t = Task(objective=row.get("objective") or "", agent_type=row.get("agent_type") or "",
+                 task_id=row["id"], scope_id=aid, status=st,
+                 payload=payload if isinstance(payload, dict) else {}, result=result,
+                 error=row.get("error") or "", attempts=int(row.get("attempts") or 0))
+        g.tasks[t.task_id] = t
+    return g
+
+
+def _safe_json(raw, default):
+    try:
+        v = json.loads(raw) if isinstance(raw, str) else raw
+        return v if v is not None else default
+    except Exception:
+        return default
+
+
+@dataclass
+class WakeSnapshot:
+    """Evidence-only view of durable state at one planner wake-up."""
+    assessment_id: str
+    task_id: str
+    objective: str
+    targets: list[str]
+    graph: dict
+    todolist: list[dict]
+    intents: list[dict]
+    traces: list[dict]
+    findings: list[dict]
+    budget: dict
+    approvals: list[dict]
+    memory: list[dict] = field(default_factory=list)
+    skills: list[dict] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "assessment_id": self.assessment_id, "task_id": self.task_id,
+            "objective": self.objective, "targets": list(self.targets),
+            "graph_stats": {"nodes": len(self.graph.get("nodes") or []),
+                            "edges": len(self.graph.get("edges") or [])},
+            "todolist": self.todolist, "intents": [
+                {"id": i.get("id"), "kind": i.get("kind"), "status": i.get("status"),
+                 "target": i.get("target")} for i in self.intents],
+            "recent_traces": len(self.traces), "findings": [
+                {"id": f.get("id"), "title": f.get("title"), "status": f.get("status"),
+                 "retest_state": f.get("retest_state")} for f in self.findings],
+            "budget": self.budget, "approvals_pending": sum(
+                1 for a in self.approvals if a.get("status") == "pending"),
+            "memory_notes": len(self.memory), "skills": [s.get("name") for s in self.skills],
+        }
+
+
+class AutonomousLoop:
+    """Closed-loop planner + bounded parallel workers with durable resume."""
+
+    def __init__(self, ctx: Context, *, max_parallel: int = 4, on_event=None,
+                 max_wakeups: int = 16, max_no_progress: int = 2, summary_fn=None):
+        self.ctx = ctx
+        self.max_parallel = max(1, int(max_parallel or 4))
+        self.on_event = on_event or (lambda *a: None)
+        self.max_wakeups = max(1, int(max_wakeups))
+        self.max_no_progress = max(1, int(max_no_progress))
+        self._summary_fn = summary_fn
+        self.stop_reason = ""
+        try:
+            self.ctx.on_event = self.on_event
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # public entry points
+    # ------------------------------------------------------------------
+    async def run(self, objective: str, targets: list[str], *, max_turns: int = 0,
+                  max_tool_calls: int = 0, max_tokens: int = 0, max_requests: int = 0,
+                  max_wall_s: float = 0.0, no_bootstrap: bool = False,
+                  rate_per_sec: float = 0.0, host_concurrency: int = 0) -> dict:
+        targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        if not targets:
+            raise ValueError("at least one target is required")
+        aid = self.ctx.store.create_assessment(objective, {"targets": targets})
+        return await self._drive(aid, objective, targets, max_turns=max_turns,
+                                 max_tool_calls=max_tool_calls, max_tokens=max_tokens,
+                                 max_requests=max_requests, max_wall_s=max_wall_s,
+                                 no_bootstrap=no_bootstrap, rate_per_sec=rate_per_sec,
+                                 host_concurrency=host_concurrency, fresh=True)
+
+    async def resume(self, aid: str, *, no_bootstrap: bool = True, **budget) -> dict:
+        """Continue a persisted assessment after restart / approval decision."""
+        a = self.ctx.store.get_assessment(aid)
+        if not a:
+            raise KeyError(f"assessment not found: {aid}")
+        ptid = planner_task_id(aid)
+        row = self.ctx.store.get_task(ptid)
+        if not row:
+            raise KeyError(f"no planner state for assessment {aid}")
+        payload = _safe_json(row.get("payload_json"), {})
+        objective = payload.get("objective") or a.get("objective") or "assessment"
+        targets = payload.get("targets") or (a.get("scope") or {}).get("targets") or []
+        # Crash recovery: any intent left running is requeued (idempotent workers).
+        for it in self.ctx.store.list_intents(ptid, status="running"):
+            self.ctx.store.set_intent_status(it["id"], "queued", error="requeued after restart")
+        self.ctx.store.set_assessment_status(aid, "running")
+        return await self._drive(aid, objective, list(targets), no_bootstrap=no_bootstrap,
+                                 fresh=False, **budget)
+
+    @staticmethod
+    def task_id_for(aid: str) -> str:
+        return planner_task_id(aid)
+
+    # ------------------------------------------------------------------
+    # driver
+    # ------------------------------------------------------------------
+    async def _drive(self, aid: str, objective: str, targets: list[str], *,
+                     max_turns: int = 0, max_tool_calls: int = 0, max_tokens: int = 0,
+                     max_requests: int = 0, max_wall_s: float = 0.0, no_bootstrap: bool = False,
+                     rate_per_sec: float = 0.0, host_concurrency: int = 0, fresh: bool = False) -> dict:
+        store = self.ctx.store
+        ptid = planner_task_id(aid)
+        row = store.get_task(ptid)
+        payload: dict = {}
+        if row:
+            payload = _safe_json(row.get("payload_json"), {})
+            objective = payload.get("objective") or objective
+            targets = payload.get("targets") or targets
+        else:
+            payload = {"planner": True, "objective": objective, "targets": list(targets),
+                       "wakeups": 0, "no_progress": 0, "last_sig": ""}
+            store.put_task(aid, {"task_id": ptid, "agent_type": "planner",
+                                 "objective": objective[:400], "status": "running",
+                                 "payload": payload, "attempts": 0, "goal": objective[:400]})
+        # Budgets: created once, never reset by resume.
+        budget = store.get_budget(ptid)
+        if budget is None:
+            s = getattr(self.ctx, "settings", None)
+            default_req = int(getattr(s, "request_budget", 450) or 450)
+            # Default turn cap covers every wake-up plus the final conclude wake.
+            default_turns = int(max_turns or max(12, self.max_wakeups + 2))
+            budget = store.create_budget(
+                ptid, aid,
+                max_turns=default_turns,
+                max_tool_calls=int(max_tool_calls or 24),
+                max_tokens=int(max_tokens or 0),
+                max_requests=int(max_requests or default_req),
+                max_wall_s=float(max_wall_s or 0.0),
+                rate_per_sec=float(rate_per_sec or 0.0),
+                host_concurrency=int(host_concurrency or 0))
+            payload["budget_requested"] = True
+
+        # Bootstrap context (environment, tool discovery, research) once.
+        if not payload.get("bootstrapped"):
+            if not no_bootstrap:
+                await self._bootstrap(aid, objective, targets)
+            payload["bootstrapped"] = True
+            store.put_task(aid, {"task_id": ptid, "agent_type": "planner",
+                                 "objective": objective[:400], "status": "running",
+                                 "payload": payload, "attempts": 0, "goal": objective[:400]})
+        self._ensure_todo(aid, ptid, objective, targets)
+
+        wakeups = int(payload.get("wakeups") or 0)
+        no_progress = int(payload.get("no_progress") or 0)
+        last_sig = str(payload.get("last_sig") or "")
+        self.stop_reason = ""
+        concluded_reason = ""
+        while True:
+            exhausted, why = store.budget_exhausted(ptid)
+            if exhausted:
+                self.stop_reason = f"budget: {why}"
+                break
+            if wakeups >= self.max_wakeups:
+                self.stop_reason = "max_wakeups"
+                break
+            wakeups += 1
+            store.increment_budget(ptid, turns=1)
+            self._resolve_approval_waiters(aid, ptid)
+
+            snap = self._snapshot(aid, ptid, objective, targets)
+            sig = self._progress_signature(snap)
+            if sig == last_sig:
+                no_progress += 1
+            else:
+                no_progress = 0
+                last_sig = sig
+            self._sync_todo(snap)
+            payload.update({"wakeups": wakeups, "no_progress": no_progress, "last_sig": last_sig})
+            self._persist_state(aid, ptid, objective, payload)
+            self._emit("planner_wake", f"wake {wakeups}: {len(snap.findings)} finding(s), "
+                                       f"{len(snap.graph.get('nodes') or [])} node(s), "
+                                       f"budget {self._budget_line(snap.budget)}")
+
+            specs = self._plan(snap, no_progress)
+            for spec in specs:
+                if spec.get("kind") not in INTENT_KINDS:
+                    continue
+                iid = store.add_intent(
+                    ptid, aid, spec["kind"], spec.get("target", ""), spec.get("objective", ""),
+                    payload=spec.get("payload") or {}, priority=int(spec.get("priority", 5)),
+                    parent_id=spec.get("parent_id", ""))
+                if iid:
+                    self._emit("planner_intent", f"queued {spec['kind']} for {spec.get('target', '')} "
+                                                f"({spec.get('objective', '')[:120]})")
+
+            self._resolve_approval_waiters(aid, ptid)
+            active = store.list_intents(ptid, status="running")
+            if active:
+                # A previous run left running intents only if resume missed them; reset.
+                for it in active:
+                    store.set_intent_status(it["id"], "queued", error="requeued")
+            queued = store.list_intents(ptid, status="queued", limit=1000)
+            queued.sort(key=lambda i: (int(i.get("priority") or 0), float(i.get("created") or 0)))
+            claiming = queued[: self.max_parallel]
+            if not claiming:
+                waiting = store.list_intents(ptid, status="awaiting_approval")
+                if waiting:
+                    self.stop_reason = "awaiting_approval"
+                    self._emit("planner_wait", f"{len(waiting)} intent(s) await human approval")
+                    break
+                # No work queued or waiting. If the planner emitted nothing and
+                # progress is stalled, loop wake-ups until exhaustion threshold.
+                if no_progress >= self.max_no_progress:
+                    # Planner should have emitted conclude; be defensive.
+                    store.add_intent(ptid, aid, "conclude", "", "exhausted: no progress",
+                                     payload={"reason": "exhausted: no new graph edges or evidence",
+                                              "proved": False}, priority=9)
+                    continue
+                # Breathe: persist and wake again to check for exhaustion.
+                await asyncio.sleep(0.01)
+                continue
+
+            # Claim + approval gate + execute claimed batch concurrently.
+            claimed: list[dict] = []
+            for it in claiming:
+                claimed_it = store.claim_next_intent(ptid, worker="planner")
+                if not claimed_it or claimed_it["id"] != it["id"]:
+                    # Another intent with equal priority got claimed instead; fetch it.
+                    claimed_it = claimed_it or None
+                if not claimed_it:
+                    break
+                decision, approval_id = self._approval_gate(claimed_it, aid, ptid)
+                if decision == "parked":
+                    store.set_intent_status(claimed_it["id"], "awaiting_approval",
+                                            result={"approval_id": approval_id, "parked": True},
+                                            error="awaiting human approval")
+                    self._update_todo_for_intent(claimed_it, "blocked")
+                    self._emit("approval_needed", f"{claimed_it['kind']} {claimed_it['target']} "
+                                                  f"awaits approval {approval_id}")
+                    continue
+                if decision == "denied":
+                    store.finish_intent(claimed_it["id"], "denied", result=None,
+                                        error="approval denied")
+                    self._update_todo_for_intent(claimed_it, "failed")
+                    self._record_intent_trace(aid, ptid, claimed_it, "denied",
+                                              {"intent_id": claimed_it["id"], "ok": False,
+                                               "error": "approval denied"})
+                    continue
+                claimed.append(claimed_it)
+
+            if not claimed:
+                # Everything claimed was parked/denied; loop again to inspect.
+                continue
+
+            self._persist_state(aid, ptid, objective, payload)
+            self._update_todo_for_intent_batch(claimed, "in_progress")
+            results = await asyncio.gather(
+                *(self._run_intent_guarded(it, aid, ptid, objective) for it in claimed),
+                return_exceptions=True)
+            for it, res in zip(claimed, results):
+                if isinstance(res, BaseException):
+                    res = {"ok": False, "error": f"{type(res).__name__}: {res}"}
+                self._write_back(aid, ptid, objective, it, res)
+                if res.get("concluded"):
+                    concluded_reason = str(res.get("reason") or "concluded")
+            if concluded_reason:
+                self.stop_reason = concluded_reason
+                break
+            # Persist after batch; next wake reads fresh evidence.
+            self._persist_state(aid, ptid, objective, payload)
+
+        # Mark any still-queued/running work when stopping.
+        terminal_status = "complete" if (
+            self.stop_reason.startswith(("proved", "exhausted", "max_wakeups")) or
+            "proved" in self.stop_reason or "exhausted" in self.stop_reason) else (
+            "awaiting_approval" if self.stop_reason == "awaiting_approval" else "paused")
+        store.set_assessment_status(aid, "complete" if terminal_status == "complete" else "running")
+        payload["stop_reason"] = self.stop_reason
+        self._persist_state(aid, ptid, objective, payload)
+        # Planner task final row (keeps planning state discoverable).
+        planner_row = store.get_task(ptid) or {}
+        planner_payload = _safe_json((planner_row or {}).get("payload_json"), payload)
+        planner_payload["stop_reason"] = self.stop_reason
+        store.put_task(aid, {
+            "task_id": ptid, "agent_type": "planner", "objective": objective[:400],
+            "status": "completed" if terminal_status == "complete" else "paused",
+            "payload": planner_payload,
+            "result": {"stop_reason": self.stop_reason, "state": terminal_status,
+                       "wakeups": wakeups, "no_progress": no_progress,
+                       "goal_proved": "proved" in self.stop_reason,
+                       "todo_counts": store.todo_counts(ptid),
+                       "intents": store.intent_counts(ptid)},
+            "attempts": 0, "goal": objective[:400]})
+        return await self._finalize(aid, ptid, objective, targets, terminal_status)
+
+    # ------------------------------------------------------------------
+    # snapshot / planner
+    # ------------------------------------------------------------------
+    def _snapshot(self, aid: str, ptid: str, objective: str, targets: list[str]) -> WakeSnapshot:
+        store = self.ctx.store
+        graph = store.graph(aid)
+        findings = store.finding_records(aid, include_suspected=True)
+        mem: list[dict] = []
+        skills: list[dict] = []
+        try:
+            from .extensibility import relevant_memory, load_planner_skills
+            mem = relevant_memory(store, objective, targets, limit=5)
+            skills = load_planner_skills(getattr(self.ctx, "settings", None), objective, targets, limit=5)
+        except Exception:
+            pass
+        return WakeSnapshot(
+            assessment_id=aid, task_id=ptid, objective=objective, targets=list(targets),
+            graph=graph, todolist=store.list_todo(ptid),
+            intents=store.list_intents(ptid, limit=1000),
+            traces=store.list_traces(aid, limit=25), findings=findings,
+            budget=store.get_budget(ptid) or {},
+            approvals=store.list_approvals(task_id=ptid, limit=200),
+            memory=mem, skills=skills)
+
+    @staticmethod
+    def _progress_signature(snap: WakeSnapshot) -> str:
+        """Only durable knowledge counts as progress: graph edges/nodes,
+        evidence rows and verified findings (not traces/todos/intents)."""
+        g = snap.graph
+        verified = sum(1 for f in snap.findings if f.get("status") in VERIFIED_LIFECYCLE)
+        ev = 0
+        try:
+            # bubble up evidence count via findings links is noisy; use graph + findings.
+            pass
+        except Exception:
+            pass
+        return f"{len(g.get('nodes') or [])}:{len(g.get('edges') or [])}:{len(snap.findings)}:{verified}:{ev}"
+
+    def _budget_line(self, b: dict) -> str:
+        if not b:
+            return "none"
+        return (f"turns {b.get('turns_used', 0)}/{b.get('max_turns', 0)} "
+                f"tools {b.get('tool_calls_used', 0)}/{b.get('max_tool_calls', 0)} "
+                f"requests {b.get('requests_used', 0)}/{b.get('max_requests', 0)} "
+                f"tokens {b.get('tokens_used', 0)}/{b.get('max_tokens', 0)}")
+
+    def _plan(self, snap: WakeSnapshot, no_progress: int) -> list[dict]:
+        """Deterministic evidence-driven planner. Emits typed intents only."""
+        store = self.ctx.store
+        aid, ptid = snap.assessment_id, snap.task_id
+        todo = {t["step_id"]: t for t in snap.todolist}
+        active = [i for i in snap.intents if i.get("status") in ACTIVE_INTENT_STATUSES]
+        active_steps = {str((i.get("payload") or {}).get("step_id") or "") for i in active}
+        out: list[dict] = []
+        targets = snap.targets
+        findings = snap.findings
+        recon_done: set[str] = set()
+
+        for target in targets:
+            step = f"recon:{target}"
+            if self._intent_attempted(aid, "recon", target):
+                recon_done.add(target)
+                continue
+            if step in active_steps:
+                continue
+            td = todo.get(step)
+            if td and td.get("status") in ("done", "failed"):
+                recon_done.add(target)
+                continue
+            payload = {"target": target, "url": target, "step_id": step,
+                       "tools": ["curl", "dig", "nmap", "openssl", "nuclei"],
+                       "prior_traces": len(store.search_traces(target, aid=aid, limit=5))}
+            out.append({"kind": "recon", "target": target,
+                        "objective": f"Recon and assess {target}",
+                        "priority": 1, "payload": payload})
+
+        for f in findings:
+            fid = f.get("finding_id") or f.get("id") or ""
+            if not fid:
+                continue
+            st = f.get("status") or "suspected"
+            asset = str(f.get("asset") or "")
+            if st in ("suspected", "confirmed"):
+                step = f"verify:{fid}"
+                if step not in active_steps and not self._intent_attempted(aid, "verify", asset, fid):
+                    td = todo.get(step)
+                    if not (td and td.get("status") in ("done", "failed")):
+                        detail = f.get("detail") or {}
+                        out.append({
+                            "kind": "verify", "target": asset or fid,
+                            "objective": f"Verify '{str(f.get('title') or '')[:90]}' with exact reproduction",
+                            "priority": 2,
+                            "payload": {"finding_id": fid, "step_id": step, "asset": asset,
+                                        "exact_reproduction": {
+                                            "url": detail.get("url") or asset,
+                                            "method": detail.get("method") or "GET",
+                                            "param": detail.get("param"),
+                                            "payload": detail.get("payload")},
+                                        "prior_traces": len(store.search_traces(
+                                            f"{asset} {fid}".strip(), aid=aid, limit=5))}})
+            elif st in ("verified", "reported"):
+                step = f"retest:{fid}"
+                if step not in active_steps and not self._intent_attempted(aid, "retest", asset, fid):
+                    td = todo.get(step)
+                    if not (td and td.get("status") in ("done", "failed")):
+                        out.append({
+                            "kind": "retest", "target": asset or fid,
+                            "objective": f"Retest '{str(f.get('title') or '')[:90]}' by replaying proof",
+                            "priority": 3,
+                            "payload": {"finding_id": fid, "step_id": step, "asset": asset}})
+                estep = f"escalate:{fid}"
+                if estep not in active_steps and not self._intent_attempted(aid, "escalate_chain", asset, fid):
+                    td = todo.get(estep)
+                    if not (td and td.get("status") in ("done", "failed")):
+                        out.append({
+                            "kind": "escalate_chain", "target": asset or fid,
+                            "objective": f"Look for related parameters/chains for '{str(f.get('title') or '')[:80]}'",
+                            "priority": 4,
+                            "payload": {"finding_id": fid, "step_id": estep, "asset": asset}})
+
+        # No actionable intent and nothing running: prove or exhaust (explicit).
+        if not out and not active:
+            has_findings = bool(findings)
+            verified = [f for f in findings if f.get("status") in VERIFIED_LIFECYCLE]
+            actionable_todo = [t for t in snap.todolist
+                               if t.get("status") not in ("done", "failed") and
+                               not t["step_id"].startswith("conclude")]
+            all_recon_done = all(t in recon_done for t in targets)
+            # Goal proved only when every recorded finding is verified and has
+            # completed its retest (terminal lifecycle) and no step is pending.
+            if (verified and len(verified) == len(findings) and
+                    all(f.get("status") in TERMINAL_LIFECYCLE for f in findings) and
+                    not actionable_todo):
+                return [{"kind": "conclude", "target": "", "priority": 9,
+                         "objective": "Goal proved: verified findings are evidence-bound and retested",
+                         "payload": {"step_id": "conclude", "reason": "proved: verified findings retested",
+                                     "proved": True}}]
+            # Before declaring exhaustion with no findings, try one alternative
+            # technique/endpoint, chosen by consulting the trace index.
+            if not has_findings and all_recon_done:
+                for target in targets:
+                    step = f"seek:{target}"
+                    td = todo.get(step)
+                    if td and td.get("status") in ("done", "failed", "in_progress", "blocked"):
+                        continue
+                    if step in active_steps:
+                        continue
+                    if self._intent_attempted(aid, "seek_alternative", target):
+                        continue
+                    out.append({
+                        "kind": "seek_alternative", "target": target,
+                        "objective": f"Seek alternative technique for {target} via trace index",
+                        "priority": 6,
+                        "payload": {"step_id": step, "target": target,
+                                    "prior_traces": len(store.search_traces(target, aid=aid, limit=10))}})
+                    break
+                if out:
+                    return out
+            if not has_findings and all_recon_done and no_progress >= self.max_no_progress:
+                return [{"kind": "conclude", "target": "", "priority": 9,
+                         "objective": "Goal exhausted: no new graph edges or evidence",
+                         "payload": {"step_id": "conclude",
+                                     "reason": f"exhausted: no new graph edges or evidence across "
+                                               f"{self.max_no_progress} wake-ups",
+                                     "proved": False}}]
+            if has_findings and not any(
+                    f.get("status") in ("suspected", "confirmed") for f in findings) and not actionable_todo:
+                return [{"kind": "conclude", "target": "", "priority": 9,
+                         "objective": "Goal exhausted: no actionable steps remain",
+                         "payload": {"step_id": "conclude",
+                                     "reason": f"exhausted: no actionable steps "
+                                               f"({len(verified)} verified, "
+                                               f"{len(findings) - len(verified)} unverified)",
+                                     "proved": False}}]
+            if no_progress >= self.max_no_progress:
+                return [{"kind": "conclude", "target": "", "priority": 9,
+                         "objective": "Goal exhausted: no new graph edges or evidence",
+                         "payload": {"step_id": "conclude",
+                                     "reason": f"exhausted: no new graph edges or evidence across "
+                                               f"{self.max_no_progress} wake-ups",
+                                     "proved": False}}]
+            # otherwise return [] and let the loop count another stalled wake.
+        return out
+
+    def _intent_attempted(self, aid: str, kind: str, target: str = "", finding_id: str = "") -> bool:
+        """Trace-index consultation: has this typed intent already succeeded?
+
+        Uses FTS ``search_traces`` first, then a bounded scan of recent intent
+        traces because ``finding_id`` lives in ``meta_json`` (not FTS-indexed).
+        """
+        store = self.ctx.store
+        query = " ".join(x for x in (kind, finding_id or target) if x)
+        try:
+            hits = store.search_traces(query, aid=aid, limit=40)
+        except Exception:
+            hits = []
+        for tr in hits:
+            if tr.get("kind") != "intent":
+                continue
+            m = tr.get("meta") or {}
+            if m.get("intent_kind") != kind or not m.get("ok"):
+                continue
+            if finding_id:
+                if str(m.get("finding_id") or "") != finding_id:
+                    continue
+            elif target and str(tr.get("target") or "") != target:
+                continue
+            return True
+        try:
+            recent = store.list_traces(aid, limit=400)
+        except Exception:
+            recent = []
+        for tr in recent:
+            if tr.get("kind") != "intent":
+                continue
+            m = tr.get("meta") or {}
+            if m.get("intent_kind") != kind or not m.get("ok"):
+                continue
+            if finding_id:
+                if str(m.get("finding_id") or "") != finding_id:
+                    continue
+            elif target and str(tr.get("target") or "") != target:
+                continue
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # todolist
+    # ------------------------------------------------------------------
+    def _ensure_todo(self, aid: str, ptid: str, objective: str, targets: list[str]) -> None:
+        store = self.ctx.store
+        existing = {t["step_id"] for t in store.list_todo(ptid)}
+        for i, target in enumerate(targets):
+            step = f"recon:{target}"
+            if step not in existing:
+                store.set_todo_item(ptid, step, f"Recon and assess {target}", "pending",
+                                    owner="planner", order=i + 1)
+                existing.add(step)
+            sstep = f"seek:{target}"
+            if sstep not in existing:
+                store.set_todo_item(ptid, sstep, f"Seek alternative technique for {target}", "pending",
+                                    owner="planner", order=100 + i + 1)
+                existing.add(sstep)
+        if "conclude" not in existing:
+            store.set_todo_item(ptid, "conclude", "Conclude with evidence-bound report", "pending",
+                                owner="planner", order=999)
+
+    def _sync_todo(self, snap: WakeSnapshot) -> None:
+        store = self.ctx.store
+        ptid, aid = snap.task_id, snap.assessment_id
+        todo = {t["step_id"]: t for t in snap.todolist}
+        order = 50
+        # Findings -> verify / retest steps (escalate only once verified).
+        for f in snap.findings:
+            fid = f.get("finding_id") or f.get("id") or ""
+            if not fid:
+                continue
+            title = str(f.get("title") or "finding")[:70]
+            fst = f.get("status") or "suspected"
+            items = [("verify", f"Verify: {title}"), ("retest", f"Retest: {title}")]
+            if fst in ("verified", "reported") or f"escalate:{fid}" in todo:
+                items.append(("escalate", f"Escalate: {title}"))
+            for prefix, label in items:
+                step = f"{prefix}:{fid}"
+                if step not in todo:
+                    store.set_todo_item(ptid, step, label, "pending",
+                                        owner="planner", order=order)
+                    todo[step] = {"step_id": step, "status": "pending"}
+                    order += 1
+        # Recon / seek completion from the trace index; no seek needed once a
+        # finding exists for the assessment.
+        for target in snap.targets:
+            step = f"recon:{target}"
+            td = todo.get(step)
+            if td and td.get("status") not in ("done", "failed") and self._intent_attempted(
+                    aid, "recon", target):
+                store.update_todo_status(ptid, step, "done")
+                td["status"] = "done"
+            sstep = f"seek:{target}"
+            sdt = todo.get(sstep)
+            if sdt and sdt.get("status") not in ("done", "failed"):
+                if snap.findings or self._intent_attempted(aid, "seek_alternative", target):
+                    store.update_todo_status(ptid, sstep, "done")
+                    sdt["status"] = "done"
+        # Reflect active intents and natural completion.
+        findings_by_id = {(x.get("finding_id") or x.get("id")): x for x in snap.findings}
+        for td in store.list_todo(ptid):
+            step = td["step_id"]
+            status = td["status"]
+            if status in ("done", "failed"):
+                continue
+            active = next((i for i in snap.intents
+                           if (i.get("payload") or {}).get("step_id") == step and
+                           i.get("status") in ACTIVE_INTENT_STATUSES), None)
+            if active:
+                st = {"queued": "pending", "running": "in_progress",
+                      "awaiting_approval": "blocked"}.get(active["status"], "pending")
+                if st != status:
+                    store.update_todo_status(ptid, step, st)
+                continue
+            if step.startswith(("verify:", "retest:", "escalate:")):
+                prefix, fid = step.split(":", 1)
+                f = findings_by_id.get(fid)
+                if not f:
+                    continue
+                fst = f.get("status") or "suspected"
+                if prefix == "verify" and fst not in ("suspected", "confirmed"):
+                    store.update_todo_status(ptid, step, "done")
+                elif prefix == "retest" and fst in TERMINAL_LIFECYCLE:
+                    store.update_todo_status(ptid, step, "done")
+                elif prefix == "escalate" and (
+                        fst in TERMINAL_LIFECYCLE or
+                        (fst not in ("verified", "reported") and
+                         self._intent_attempted(aid, "escalate_chain", "", fid))):
+                    store.update_todo_status(ptid, step, "done")
+
+    def _update_todo_for_intent(self, intent: dict, status: str, evidence_id: str = "") -> None:
+        step = (intent.get("payload") or {}).get("step_id") or ""
+        if step:
+            self.ctx.store.update_todo_status(intent.get("task_id", ""), step, status, evidence_id)
+
+    def _update_todo_for_intent_batch(self, intents: list[dict], status: str) -> None:
+        for it in intents:
+            self._update_todo_for_intent(it, status)
+
+    # ------------------------------------------------------------------
+    # state persistence helpers
+    # ------------------------------------------------------------------
+    def _persist_state(self, aid: str, ptid: str, objective: str, payload: dict) -> None:
+        self.ctx.store.put_task(aid, {
+            "task_id": ptid, "agent_type": "planner", "objective": objective[:400],
+            "status": "running", "payload": payload, "attempts": 0, "goal": objective[:400]})
+
+    def _emit(self, ev: str, msg: str) -> None:
+        try:
+            self.on_event(ev, msg)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # approvals
+    # ------------------------------------------------------------------
+    def _approval_required(self, intent: dict) -> bool:
+        payload = intent.get("payload") or {}
+        if payload.get("requires_approval"):
+            return True
+        argv = [str(x) for x in (payload.get("argv") or [])]
+        if not argv:
+            return False
+        prog = argv[0].rsplit("/", 1)[-1]
+        if prog in ACTIVE_TOOLS:
+            return True
+        if any(tok in _DANGEROUS_FLAGS for tok in argv[1:]):
+            return True
+        try:
+            d = self.ctx.policy.guard.classify(argv)
+            return bool(d.needs_approval or d.level in ("P3", "P4"))
+        except Exception:
+            return True
+
+    def _approval_gate(self, intent: dict, aid: str, ptid: str) -> tuple[str, str]:
+        if not self._approval_required(intent):
+            return "ok", ""
+        payload = intent.get("payload") or {}
+        argv = [str(x) for x in (payload.get("argv") or [])]
+        if payload.get("requires_approval") and not argv:
+            argv = [str(intent.get("kind") or "intent"), str(intent.get("target") or "")]
+        store = self.ctx.store
+        decision = store.match_approval(ptid, argv) if argv else None
+        if decision == "approved":
+            payload["_approval_granted"] = True
+            return "ok", ""
+        if decision == "denied":
+            return "denied", ""
+        apid = store.create_approval(ptid, aid, argv, reason=str(intent.get("objective") or "")[:500],
+                                     tool=(argv[0] if argv else intent.get("kind", "")))
+        return "parked", apid
+
+    def _resolve_approval_waiters(self, aid: str, ptid: str) -> None:
+        store = self.ctx.store
+        for it in store.list_intents(ptid, status="awaiting_approval", limit=500):
+            res = it.get("result") or {}
+            apid = res.get("approval_id") or ""
+            ap = store.get_approval(apid) if apid else None
+            if not ap:
+                # Approval row disappeared: keep parked (fail closed).
+                continue
+            if ap.get("status") == "approved":
+                store.set_intent_status(it["id"], "queued", error="")
+                self._emit("approval_granted", f"{it['kind']} {it['target']} unblocked by approval {apid}")
+            elif ap.get("status") == "denied":
+                store.finish_intent(it["id"], "denied", error="approval denied")
+                self._update_todo_for_intent(it, "failed")
+                self._record_intent_trace(aid, ptid, it, "denied",
+                                          {"intent_id": it["id"], "ok": False,
+                                           "error": "approval denied"})
+
+    # ------------------------------------------------------------------
+    # bootstrap
+    # ------------------------------------------------------------------
+    async def _bootstrap(self, aid: str, objective: str, targets: list[str]) -> None:
+        store = self.ctx.store
+        specs = [("BT-env-" + aid, "environment", "Detect environment", {}),
+                 ("BT-tools-" + aid, "tool_discovery", "Discover installed and portable tools", {}),
+                 ("BT-research-" + aid, "research", f"Research methodology: {objective}",
+                  {"query": objective})]
+
+        async def one(tid: str, agent_type: str, obj: str, payload: dict):
+            row = {"task_id": tid, "agent_type": agent_type, "objective": obj, "status": "running",
+                   "payload": dict(payload, assessment_id=aid), "attempts": 1, "goal": objective[:400]}
+            store.put_task(aid, row)
+            try:
+                t = Task(task_id=tid, agent_type=agent_type, objective=obj, scope_id=aid,
+                         payload=dict(payload, assessment_id=aid))
+                handler = HANDLERS.get(agent_type)
+                if handler is None:
+                    raise ValueError(f"no handler {agent_type}")
+                res = await handler(t, self.ctx)
+                row.update({"status": "completed", "result": res})
+            except Exception as e:
+                row.update({"status": "failed", "error": f"{type(e).__name__}: {e}"[:500]})
+            store.put_task(aid, row)
+
+        await asyncio.gather(*(one(*s) for s in specs), return_exceptions=True)
+        try:
+            store.upsert_asset(",".join(targets), "assessment", aid,
+                               {"objective": objective, "targets": targets})
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # intent execution
+    # ------------------------------------------------------------------
+    async def _run_intent_guarded(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        store = self.ctx.store
+        iid = intent["id"]
+        kind = intent["kind"]
+        target = intent.get("target") or ""
+        fid = str((intent.get("payload") or {}).get("finding_id") or "")
+        t0 = time.time()
+        usage_before = 0
+        try:
+            usage_before = int((store.usage_summary() or {}).get("total_tokens") or 0)
+        except Exception:
+            pass
+        self._emit("intent_start", f"{kind} {target} {('[' + fid + ']') if fid else ''}".strip())
+        try:
+            res = await self._execute_intent(intent, aid, ptid, objective)
+            if not isinstance(res, dict):
+                res = {"value": res}
+            err = ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            err = res["error"]
+        # Budgets: tool calls + requests + token delta.
+        try:
+            tool_calls = 1
+            reqs = int(res.get("requests") or 0)
+            if res.get("route") == "recon":
+                reqs = int((res.get("statistics") or {}).get("http_requests") or 0)
+            store.increment_budget(ptid, tool_calls=tool_calls, requests=reqs)
+            usage_after = int((store.usage_summary() or {}).get("total_tokens") or 0)
+            if usage_after > usage_before:
+                store.increment_budget(ptid, tokens=usage_after - usage_before)
+        except Exception:
+            pass
+        res["duration_s"] = round(time.time() - t0, 3)
+        res["intent_id"] = iid
+        res["intent_kind"] = kind
+        return res
+
+    def _write_back(self, aid: str, ptid: str, objective: str, intent: dict, res: dict) -> None:
+        store = self.ctx.store
+        iid = intent["id"]
+        ok = bool(res.get("ok", "error" not in res or not res.get("error")))
+        if res.get("error"):
+            ok = False
+        status = "completed" if ok else "failed"
+        summary = {k: v for k, v in res.items() if k not in ("findings", "pages", "stdout", "stderr")}
+        try:
+            summary["summary"] = json.dumps(res, default=str)[:1200]
+        except Exception:
+            summary["summary"] = ""
+        store.finish_intent(iid, status, result=summary, error=str(res.get("error") or "")[:1000],
+                            worker="planner")
+        self._update_todo_for_intent(intent, "done" if ok else "failed")
+        trace = self._record_intent_trace(aid, ptid, intent, "ok" if ok else "error", {
+            "intent_id": iid, "intent_kind": intent["kind"], "ok": ok,
+            "finding_id": (intent.get("payload") or {}).get("finding_id", ""),
+            "worker_trace": res.get("trace_id") or res.get("worker_trace") or "",
+            "error": res.get("error", ""), "technique": (intent.get("payload") or {}).get("technique", ""),
+        }, preview=str(summary.get("summary") or "")[:1500])
+        res["intent_trace_id"] = trace
+        # Graph write-back from result (worker may have added nodes already).
+        try:
+            self._graph_write_back(aid, intent, res)
+        except Exception:
+            pass
+        # escalate_chain requeues follow-up probes for candidate params.
+        if intent["kind"] == "escalate_chain" and ok:
+            for cand in (res.get("candidates") or [])[:2]:
+                if not cand.get("url"):
+                    continue
+                store.add_intent(
+                    ptid, aid, "probe", str(cand["url"]),
+                    f"Probe discovered candidate {cand.get('param') or ''} on {cand.get('url')}",
+                    payload={"url": cand["url"], "param": cand.get("param"),
+                             "method": cand.get("method") or "GET",
+                             "techniques": cand.get("techniques") or list(TECHNIQUES[:4]),
+                             "step_id": f"probe:{cand.get('url')}#{cand.get('param') or ''}",
+                             "parent_intent": iid, "tool": "http"},
+                    priority=6, parent_id=iid)
+        # seek_alternative can requeue one probe on a previously unprobed asset.
+        if intent["kind"] == "seek_alternative" and ok and res.get("next_target"):
+            store.add_intent(
+                ptid, aid, "probe", str(res["next_target"]),
+                f"Alternative probe on {res['next_target']} (chosen outside prior traces)",
+                payload={"url": res["next_target"], "technique": "http_probe",
+                         "step_id": f"seek:{intent.get('target')}", "parent_intent": iid,
+                         "tool": "http"},
+                priority=6, parent_id=iid)
+        self._emit("intent_done", f"{intent['kind']} {intent.get('target', '')} -> {status}")
+
+    def _record_intent_trace(self, aid: str, ptid: str, intent: dict, status: str,
+                             meta: dict, preview: str = "") -> str:
+        payload = intent.get("payload") or {}
+        argv = [intent.get("kind") or "", str(intent.get("target") or "")]
+        if payload.get("finding_id"):
+            argv.append(str(payload["finding_id"]))
+        try:
+            return self.ctx.store.add_trace(
+                aid, task_id=ptid, worker="planner", kind="intent", tool=str(intent.get("kind") or ""),
+                argv=argv, target=str(intent.get("target") or ""), status=status,
+                exit_code=0 if status in ("ok", "completed") else 1,
+                start_ts=time.time(), end_ts=time.time(),
+                preview=(preview or str(intent.get("objective") or ""))[:4000], meta=meta)
+        except Exception:
+            return ""
+
+    def _graph_write_back(self, aid: str, intent: dict, res: dict) -> None:
+        store = self.ctx.store
+        kind = intent["kind"]
+        target = str(intent.get("target") or "")
+        if kind == "recon":
+            self._graph_recon(aid, target, res)
+        elif kind in ("verify", "retest"):
+            fid = str((intent.get("payload") or {}).get("finding_id") or "")
+            f = store.get_finding(fid) if fid else None
+            if not f:
+                return
+            fnode = store.ensure_node(aid, "finding", fid, target=str(f.get("asset") or target),
+                                      data={"title": f.get("title"), "status": f.get("status"),
+                                            "retest_state": f.get("retest_state")})
+            for ev in store.finding_evidence(fid)[-3:]:
+                enode = store.ensure_node(aid, "evidence", ev["id"], target=str(f.get("asset") or target),
+                                          data={"kind": ev.get("kind"), "trace_id": ev.get("trace_id", "")})
+                store.add_graph_edge(aid, fnode, enode, "proven_by", evidence_id=ev["id"])
+            if kind == "verify" and res.get("verified"):
+                # verified finding is attached to the persistent asset graph
+                try:
+                    tgt = ",".join(json.loads(store.get_assessment(aid)["scope_json"]).get("targets") or [])
+                except Exception:
+                    tgt = target
+                aid_asset = tgt or target
+                root = store.upsert_asset(aid_asset, "target", aid_asset, {})
+                find_asset = store.upsert_asset(aid_asset, "finding", fid,
+                                                {"title": f.get("title"), "severity": f.get("severity")})
+                store.add_asset_edge(aid_asset, root, find_asset, "confirmed_finding")
+        elif kind in ("probe", "exploit_attempt"):
+            self._graph_recon(aid, target, {"pages": [], **res})
+
+    def _graph_recon(self, aid: str, target: str, res: dict) -> None:
+        store = self.ctx.store
+        root = store.ensure_node(aid, "target", target, target=target,
+                                 data={"url": res.get("url") or target})
+        assets_target = target
+        root_asset = store.upsert_asset(assets_target, "target", target, {"url": res.get("url") or target})
+        pages = res.get("pages") or []
+        for p in pages[:80]:
+            url = str(p.get("url") or "")
+            if not url:
+                continue
+            ep = store.ensure_node(aid, "endpoint", url, target=target,
+                                   data={"status": p.get("status"), "title": p.get("title", "")})
+            store.add_graph_edge(aid, root, ep, "discovers")
+            a_ep = store.upsert_asset(assets_target, "endpoint", url,
+                                      {"status": p.get("status"), "title": p.get("title", "")})
+            store.add_asset_edge(assets_target, root_asset, a_ep, "discovers")
+        for fid in res.get("finding_ids") or []:
+            f = store.get_finding(fid)
+            if not f:
+                continue
+            detail = f.get("detail") or {}
+            url = str(detail.get("url") or f.get("asset") or target)
+            ep_key = str(f.get("asset") or url)
+            ep = store.ensure_node(aid, "endpoint", ep_key, target=target, data={"url": ep_key})
+            store.add_graph_edge(aid, root, ep, "discovers")
+            parent = ep
+            param = detail.get("param")
+            if param:
+                pnode = store.ensure_node(aid, "param", f"{ep_key}#{param}", target=target,
+                                          data={"param": param, "method": detail.get("method", "GET")})
+                store.add_graph_edge(aid, ep, pnode, "has_parameter")
+                parent = pnode
+            fnode = store.ensure_node(aid, "finding", fid, target=str(f.get("asset") or target),
+                                      data={"title": f.get("title"), "severity": f.get("severity"),
+                                            "status": f.get("status")})
+            ev_id = str(f.get("evidence_reference") or "")
+            store.add_graph_edge(aid, parent, fnode, "has_finding", evidence_id=ev_id)
+            a_ep = store.upsert_asset(assets_target, "endpoint", ep_key, {"url": ep_key})
+            a_f = store.upsert_asset(assets_target, "finding", fid,
+                                     {"title": f.get("title"), "severity": f.get("severity")})
+            store.add_asset_edge(assets_target, a_ep, a_f, "has_finding", evidence_id=ev_id)
+
+    # ------------------------------------------------------------------
+    # workers
+    # ------------------------------------------------------------------
+    async def _execute_intent(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        plugin_name = str(payload.get("plugin") or "").strip()
+        if plugin_name:
+            # Custom workers are opt-in entry points; they run inside the same
+            # typed-intent guard/budget/write-back path and cannot self-verify.
+            from .extensibility import load_worker_plugins, run_worker_plugin
+            plugins = load_worker_plugins(getattr(self.ctx, "settings", None))
+            fn = plugins.get(plugin_name)
+            if fn is None:
+                raise PermissionError(f"worker plugin {plugin_name!r} is not enabled or installed")
+            res = await run_worker_plugin(fn, intent, self.ctx)
+            res.setdefault("ok", True)
+            res["plugin"] = plugin_name
+            return res
+        kind = intent["kind"]
+        handler = getattr(self, f"_intent_{kind}", None)
+        if handler is None:
+            raise ValueError(f"unsupported intent kind: {kind}")
+        return await handler(intent, aid, ptid, objective)
+
+    async def _intent_recon(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        store = self.ctx.store
+        payload = dict(intent.get("payload") or {})
+        target = str(payload.get("target") or intent.get("target") or "")
+        if not target:
+            raise ValueError("recon intent has no target")
+        self.ctx.policy.check_target(target)
+        is_web = target.startswith(("http://", "https://"))
+        agent_type = "web" if is_web else "server"
+        handler = HANDLERS.get(agent_type)
+        if handler is None:
+            raise ValueError(f"no handler for {agent_type}")
+        tid = "WT-" + str(intent["id"])[:24]
+        task_payload = {"assessment_id": aid, "target": target, "url": target,
+                        "intent_id": intent["id"],
+                        "tools": payload.get("tools") or ["curl", "dig", "nmap", "openssl"],
+                        "objective": objective}
+        try:
+            if self.ctx.tool_manager is not None:
+                task_payload["tool_manifest_sha256"] = self.ctx.tool_manager.manifest_hash()
+        except Exception:
+            pass
+        t = Task(task_id=tid, agent_type=agent_type, objective=f"{agent_type} assessment of {target}",
+                 scope_id=aid, payload=task_payload)
+        row = {"task_id": tid, "agent_type": agent_type, "objective": t.objective,
+               "status": "running", "payload": task_payload, "attempts": 1,
+               "goal": objective[:400], "intent_id": intent["id"], "worker": "planner"}
+        store.put_task(aid, row)
+        try:
+            res = await handler(t, self.ctx)
+            row.update({"status": "completed", "result": res})
+            store.put_task(aid, row)
+        except Exception as e:
+            row.update({"status": "failed", "error": f"{type(e).__name__}: {e}"[:500]})
+            store.put_task(aid, row)
+            raise
+        finding_ids = self._persist_findings(aid, res.get("findings") or [], default_target=target)
+        return {"ok": True, "route": "recon", "worker": agent_type, "url": res.get("url", target),
+                "pages": res.get("pages") or [], "statistics": res.get("statistics") or {},
+                "llm_summary": res.get("llm_summary", ""), "next_steps": res.get("next_steps") or [],
+                "finding_ids": finding_ids, "requests": int((res.get("statistics") or {}).get("http_requests") or 1),
+                "worker_task_id": tid}
+
+    def _persist_findings(self, aid: str, findings: list[dict], default_target: str = "") -> list[str]:
+        """Persist worker findings; bind captured evidence; lifecycle starts
+        suspected -> confirmed only when an evidence row is bound. Verification
+        is always a separate planner intent (never auto-promoted here)."""
+        store = self.ctx.store
+        out: list[str] = []
+        for raw in findings:
+            if not isinstance(raw, dict):
+                continue
+            f = dict(raw)
+            proof = str(f.pop("proof", "") or "")
+            f.setdefault("source_tool", "websec")
+            f["evidence_reference"] = str(f.get("evidence_reference") or "")
+            if aid and not f["evidence_reference"]:
+                ev = _capture_evidence_for_finding(self.ctx, aid, f, proof)
+                if ev:
+                    f["evidence_reference"] = ev
+            # Preserve lifecycle: work on blob with no status, then fail-closed transition.
+            f["status"] = "suspected"
+            f["validation_status"] = "potential"
+            f["verified"] = False
+            f.pop("evidence_links", None)
+            fid = store.add_finding(aid, f)
+            ev_id = f.get("evidence_reference") or ""
+            if ev_id and store.get_evidence(ev_id):
+                try:
+                    store.bind_finding_evidence(fid, ev_id, role="proof")
+                    store.transition_finding(fid, "confirmed", ev_id,
+                                             note="evidence bound by planner worker")
+                except Exception:
+                    pass
+            out.append(fid)
+        return out
+
+    async def _intent_probe(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        target = str(payload.get("target") or intent.get("target") or "")
+        if payload.get("argv"):
+            return await self._run_argv_intent(intent, aid, ptid, payload)
+        if not target.startswith(("http://", "https://")):
+            # Non-web probe without argv: use server engine recon worker.
+            return await self._intent_recon(intent, aid, ptid, objective)
+        self.ctx.policy.check_target(target)
+        url = str(payload.get("url") or target)
+        param = payload.get("param")
+        if param and payload.get("techniques"):
+            findings = await self._probe_param(
+                aid, ptid, url, str(param), str(payload.get("method") or "GET"),
+                list(payload.get("techniques") or []), extra_params=payload.get("params") or {})
+            ids = self._persist_findings(aid, findings, default_target=url)
+            return {"ok": True, "url": url, "param": param, "finding_ids": ids,
+                    "requests": max(1, len(findings) + 3),
+                    "note": f"{len(findings)} finding(s) from targeted parameters"}
+        ex = await self._http_probe_exchange(aid, ptid, url, method=str(payload.get("method") or "GET"),
+                                             data=payload.get("data"), headers=payload.get("headers"))
+        return {"ok": not ex.get("error"), "url": url, "exchange_id": ex.get("exchange_id"),
+                "trace_id": ex.get("trace_id"), "status": ex.get("status"),
+                "error": ex.get("error", ""), "requests": 1,
+                "notes": (ex.get("body") or "")[:400]}
+
+    async def _intent_exploit_attempt(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        if payload.get("argv"):
+            return await self._run_argv_intent(intent, aid, ptid, payload)
+        target = str(payload.get("target") or intent.get("target") or "")
+        url = str(payload.get("url") or target)
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("exploit_attempt requires an http(s) URL or argv")
+        self.ctx.policy.check_target(url)
+        fid = str(payload.get("finding_id") or "")
+        if fid:
+            f = self.ctx.store.get_finding(fid)
+            if not f:
+                raise KeyError(f"finding not found: {fid}")
+            detail = f.get("detail") or {}
+            url = str(detail.get("url") or f.get("asset") or url)
+            param = detail.get("param")
+            if param:
+                self.ctx.policy.check_target(url)
+                findings = await self._probe_param(aid, ptid, str(f.get("asset") or url),
+                                                   str(param), str(detail.get("method") or "GET"),
+                                                   [str(f.get("category") or "xss")])
+                ids = self._persist_findings(aid, findings, default_target=url)
+                return {"ok": True, "url": url, "finding_id": fid, "finding_ids": ids,
+                        "reproduced": bool(ids), "requests": 4,
+                        "note": "re-ran exact probe for the finding parameter"}
+        param = payload.get("param")
+        techniques = payload.get("techniques") or (
+            ["xss", "sqli"] if not payload.get("technique") else [str(payload["technique"])])
+        techniques = [t for t in techniques if t in TECHNIQUES]
+        if param and techniques:
+            findings = await self._probe_param(aid, ptid, url, str(param),
+                                               str(payload.get("method") or "GET"), techniques)
+            ids = self._persist_findings(aid, findings, default_target=url)
+            return {"ok": True, "url": url, "param": param, "techniques": techniques,
+                    "finding_ids": ids, "requests": max(2, len(findings) + 2)}
+        ex = await self._http_probe_exchange(aid, ptid, url, method=str(payload.get("method") or "GET"),
+                                             data=payload.get("data"), headers=payload.get("headers"))
+        return {"ok": not ex.get("error"), "url": url, "exchange_id": ex.get("exchange_id"),
+                "trace_id": ex.get("trace_id"), "status": ex.get("status"),
+                "error": ex.get("error", ""), "requests": 1}
+
+    async def _intent_verify(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        fid = str((intent.get("payload") or {}).get("finding_id") or "")
+        if not fid:
+            raise ValueError("verify intent requires finding_id")
+        store = self.ctx.store
+        f = store.get_finding(fid)
+        if not f:
+            raise KeyError(f"finding not found: {fid}")
+        if f.get("status") in VERIFIED_LIFECYCLE:
+            return {"ok": True, "finding_id": fid, "verified": True, "already": True,
+                    "status": f.get("status"), "requests": 0}
+        traffic = getattr(self.ctx, "traffic", None)
+        if traffic is None:
+            return {"ok": False, "finding_id": fid, "verified": False, "reproduced": False,
+                    "error": "traffic store unavailable: cannot verify without replayable evidence"}
+        evs = store.finding_evidence(fid)
+        replayable: list[tuple[dict, dict]] = []
+        for ev in evs:
+            sha = ev.get("sha256") or ""
+            if sha and ev.get("path") and not traffic.blobs.verify(sha):
+                continue  # tampered / missing raw bytes: fail closed
+            tid = ev.get("trace_id") or ""
+            if tid:
+                for ex in store.exchanges_for_trace(tid):
+                    replayable.append((ev, ex))
+        if not replayable:
+            return {"ok": False, "finding_id": fid, "verified": False, "reproduced": False,
+                    "error": "no replayable evidence (trace_id + recorded exchange required)"}
+        from .traffic import advance_finding, replay_exchange
+        detail = f.get("detail") or {}
+        markers = [str(x) for x in (detail.get("payload"), detail.get("param"))
+                   if x and len(str(x)) >= 3]
+        replays: list[dict] = []
+        reproduced = False
+        for _ev, ex in replayable[:3]:
+            try:
+                rp = await replay_exchange(traffic, self.ctx, ex["id"], assessment_id=aid)
+            except Exception as e:
+                replays.append({"original_exchange": ex["id"], "error": f"{type(e).__name__}: {e}"})
+                continue
+            replays.append(rp)
+            if not rp.get("error") and rp.get("same_status"):
+                if rp.get("same_body"):
+                    reproduced = True
+                elif markers:
+                    try:
+                        full = traffic.exchange_full(rp["exchange_id"])
+                        if any(m in (full.get("resp_body") or "") for m in markers):
+                            reproduced = True
+                    except Exception:
+                        pass
+            if reproduced:
+                break
+        if not reproduced:
+            return {"ok": False, "finding_id": fid, "verified": False,
+                    "status": f.get("status"), "reproduced": False,
+                    "replays": replays[:3], "requests": len(replays),
+                    "error": "reproduction did not match the recorded proof"}
+        new_eids = [traffic.evidence_from_exchange(rp["exchange_id"], finding_id=fid)
+                    for rp in replays if rp.get("exchange_id")]
+        eid = new_eids[0] if new_eids else ""
+        if not eid:
+            return {"ok": False, "finding_id": fid, "verified": False,
+                    "error": "could not bind replay evidence"}
+        # Promote validation flag in the finding blob, then fail-closed transition.
+        blob = {k: v for k, v in f.items()
+                if k not in ("id", "assessment_id", "finding_id", "status", "retest_state",
+                             "verified", "evidence_links", "validation_status")}
+        blob["finding_id"] = fid
+        blob["validation_status"] = "validated"
+        blob["status"] = f.get("status") or "confirmed"
+        blob["evidence_reference"] = blob.get("evidence_reference") or eid
+        try:
+            store.add_finding(aid, blob)
+            advance_finding(store, fid, "verified", eid,
+                            note="verified by exact recorded-request replay")
+        except Exception as e:
+            return {"ok": False, "finding_id": fid, "verified": False,
+                    "error": f"lifecycle transition failed: {type(e).__name__}: {e}"}
+        final = store.get_finding(fid) or {}
+        return {"ok": bool(final.get("status") == "verified"), "finding_id": fid, "verified": True,
+                "status": final.get("status"), "reproduced": True,
+                "evidence_ids": new_eids[:3], "requests": len(replays),
+                "replays": [{k: v for k, v in rp.items() if k != "request_body"} for rp in replays[:3]]}
+
+    async def _intent_retest(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        fid = str((intent.get("payload") or {}).get("finding_id") or "")
+        if not fid:
+            raise ValueError("retest intent requires finding_id")
+        traffic = getattr(self.ctx, "traffic", None)
+        if traffic is None:
+            raise RuntimeError("traffic store unavailable")
+        from .traffic import retest_finding
+        res = await retest_finding(traffic, self.ctx, fid)
+        out = {k: v for k, v in res.items() if k != "replays"}
+        out.update({"ok": True, "requests": max(1, len(res.get("replays") or [])),
+                    "replays": [{k: v for k, v in rp.items() if k != "request_body"}
+                                for rp in (res.get("replays") or [])[:3]]})
+        return out
+
+    async def _intent_escalate_chain(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        fid = str(payload.get("finding_id") or "")
+        f = self.ctx.store.get_finding(fid) if fid else None
+        if not f:
+            return {"ok": True, "candidates": [], "requests": 0}
+        store = self.ctx.store
+        graph = store.graph(aid)
+        asset = str(f.get("asset") or "")
+        detail = f.get("detail") or {}
+        current_param = detail.get("param")
+        base = asset.rstrip("/")
+        known_params = set()
+        for other in store.finding_records(aid, include_suspected=True):
+            if other.get("asset") == asset:
+                p = (other.get("detail") or {}).get("param")
+                if p:
+                    known_params.add(str(p))
+        candidates: list[dict] = []
+        # Find endpoint + parameter nodes in the exploration graph discovered by recon.
+        nodes = graph.get("nodes") or []
+        ep_nodes = [n for n in nodes if n.get("kind") == "endpoint" and
+                    base and str(n.get("node_key") or "").startswith(base)]
+        param_nodes = [n for n in nodes if n.get("kind") == "param"]
+        param_by_ep: dict[str, list[str]] = {}
+        for pn in param_nodes:
+            key = str(pn.get("node_key") or "")
+            if "#" in key:
+                ep, p = key.rsplit("#", 1)
+                param_by_ep.setdefault(ep, []).append(p)
+        for ep in ep_nodes:
+            ep_url = str(ep.get("node_key") or "")
+            for p in sorted(set(param_by_ep.get(ep_url, []))):
+                if p == current_param or p in known_params:
+                    continue
+                candidates.append({"url": ep_url, "param": p, "method": "GET",
+                                   "techniques": ["xss", "sqli", "open_redirect", "path_traversal"]})
+                if len(candidates) >= 2:
+                    break
+            if len(candidates) >= 2:
+                break
+        return {"ok": True, "finding_id": fid, "candidates": candidates, "requests": 0}
+
+    async def _intent_seek_alternative(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        target = str(payload.get("target") or intent.get("target") or "")
+        store = self.ctx.store
+        hits = []
+        try:
+            hits = store.search_traces(target, aid=aid, limit=20)
+        except Exception:
+            pass
+        traced_targets = {str(t.get("target") or "") for t in hits}
+        graph = store.graph(aid)
+        next_target = ""
+        for n in graph.get("nodes") or []:
+            if n.get("kind") != "endpoint":
+                continue
+            url = str(n.get("node_key") or "")
+            if not url.startswith(("http://", "https://")):
+                continue
+            try:
+                ok = self.ctx.scope_manager.is_allowed(url)[0]
+            except Exception:
+                ok = False
+            if not ok:
+                continue
+            if url in traced_targets:
+                continue
+            if not (url.startswith(target.rstrip("/")) or target in url or url in target):
+                continue
+            next_target = url
+            break
+        # Record consulted trace index in the intent's result/meta.
+        return {"ok": True, "target": target, "trace_hits": len(hits),
+                "search_query": target, "next_target": next_target,
+                "note": ("no untraced in-scope endpoint left; technique exhausted"
+                         if not next_target else f"alternate endpoint selected: {next_target}"),
+                "requests": 0}
+
+    async def _intent_conclude(self, intent: dict, aid: str, ptid: str, objective: str) -> dict:
+        payload = intent.get("payload") or {}
+        return {"ok": True, "concluded": True, "proved": bool(payload.get("proved")),
+                "reason": str(payload.get("reason") or "concluded"), "requests": 0}
+
+    async def _run_argv_intent(self, intent: dict, aid: str, ptid: str, payload: dict) -> dict:
+        argv = [str(a) for a in (payload.get("argv") or [])]
+        if not argv:
+            raise ValueError("argv probe requires a non-empty argv")
+        target = str(payload.get("target") or intent.get("target") or "")
+        if target:
+            self.ctx.policy.check_target(target)
+        approved = self._approval_was_granted(intent, aid, ptid, argv)
+        decision = self.ctx.policy.check_argv(argv, approved=approved or bool(payload.get("_approval_granted")))
+        if not decision.allowed:
+            raise PermissionError(f"policy denied {argv[0]}: {decision.reason}")
+        trace = {"aid": aid, "task_id": ptid, "worker": "planner", "kind": "tool",
+                 "tool": argv[0], "target": target, "intent_id": intent["id"],
+                 "parent_trace_id": str(payload.get("parent_trace_id") or "")}
+        res = await self.ctx.supervisor.run(
+            argv, timeout=float(payload.get("timeout") or 60.0),
+            network=bool(payload.get("network", True)),
+            tool_names=payload.get("tools"), trace=trace,
+            env=payload.get("env") if isinstance(payload.get("env"), dict) else None)
+        return {"ok": res.exit_code == 0 and not res.timed_out, "argv": argv,
+                "exit_code": res.exit_code, "timed_out": res.timed_out,
+                "stdout": (res.stdout or "")[:4000], "stderr": (res.stderr or "")[:2000],
+                "trace_id": getattr(res, "trace_id", ""), "requests": 0,
+                "error": ("" if res.exit_code == 0 else (res.stderr or f"exit {res.exit_code}")[:400])}
+
+    def _approval_was_granted(self, intent: dict, aid: str, ptid: str, argv: list[str]) -> bool:
+        try:
+            ap = self.ctx.store.match_approval(ptid, argv)
+            return ap == "approved"
+        except Exception:
+            return False
+
+    async def _http_probe_exchange(self, aid: str, ptid: str, url: str, *, method: str = "GET",
+                                   data=None, headers: dict | None = None,
+                                   timeout: float = 15.0) -> dict:
+        from .websec_http import HttpSession, normalize_url
+        norm = normalize_url(url)
+        if not norm:
+            raise ValueError(f"invalid http(s) URL: {url!r}")
+        self.ctx.policy.check_target(norm)
+        sess = HttpSession(
+            self.ctx.scope_manager, norm,
+            timeout=min(float(timeout), float(getattr(self.ctx.settings, "web_timeout", 12) or 12)),
+            rate=float(getattr(self.ctx.settings, "scan_rate", 8.0) or 8.0),
+            capture=getattr(self.ctx, "traffic", None), assessment_id=aid, task_id=ptid,
+            egress=getattr(self.ctx, "egress", None), governor=getattr(self.ctx, "governor", None),
+            source="planner")
+        resp = await sess.request(norm, method=method.upper(), data=data, headers=headers or {},
+                                  follow=False, timeout=min(float(timeout), 15.0))
+        eid = sess.exchanges[-1] if sess.exchanges else ""
+        tid = ""
+        if eid and getattr(self.ctx, "traffic", None) is not None:
+            ex = self.ctx.traffic.store.get_exchange(eid) or {}
+            tid = ex.get("trace_id") or ""
+        return {"exchange_id": eid, "trace_id": tid, "status": resp.status,
+                "error": resp.error or "", "body": (resp.body or "")[:4000],
+                "headers": resp.headers}
+
+    async def _probe_param(self, aid: str, ptid: str, url: str, param: str, method: str,
+                           techniques: list[str], extra_params: dict | None = None) -> list[dict]:
+        """Run targeted proof-of-concept probes for one parameter via the normal
+        scope + egress + capture HTTP session. Returns finding dicts (with proof)."""
+        from .websec_active import (Point, _send, probe_open_redirect, probe_path_traversal,
+                                    probe_sqli, probe_xss)
+        from .websec_http import HttpSession, normalize_url
+        base = normalize_url(url)
+        if not base:
+            raise ValueError(f"invalid URL for probe: {url!r}")
+        self.ctx.policy.check_target(base)
+        sess = HttpSession(
+            self.ctx.scope_manager, base,
+            timeout=min(float(getattr(self.ctx.settings, "web_timeout", 12) or 12), 15.0),
+            rate=float(getattr(self.ctx.settings, "scan_rate", 8.0) or 8.0),
+            capture=getattr(self.ctx, "traffic", None), assessment_id=aid, task_id=ptid,
+            egress=getattr(self.ctx, "egress", None), governor=getattr(self.ctx, "governor", None),
+            source="planner-probe")
+        params = {str(k): str(v) for k, v in (extra_params or {}).items()}
+        expected = (url.split("?", 1)[1] if "?" in url else "")
+        if not params and expected:
+            for pair in expected.split("&"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    params[urllib.parse.unquote(k)] = urllib.parse.unquote(v)
+        params.setdefault(param, "1")
+        point = Point(url=url.split("?", 1)[0], method=(method or "GET").upper(), params=params,
+                      source="planner")
+        baseline = await _send(sess, point, {param: "1"})
+        if baseline.status == 0:
+            return []
+        findings: list[dict] = []
+        tech = [t for t in techniques if t in ("xss", "sqli", "open_redirect", "path_traversal")]
+        if "xss" in tech:
+            findings.extend(await probe_xss(sess, point, param))
+        if "open_redirect" in tech:
+            findings.extend(await probe_open_redirect(sess, point, param))
+        if "path_traversal" in tech:
+            findings.extend(await probe_path_traversal(sess, point, param))
+        if "sqli" in tech:
+            findings.extend(await probe_sqli(sess, point, param, baseline))
+        return findings
+
+    # ------------------------------------------------------------------
+    # finalization
+    # ------------------------------------------------------------------
+    async def _finalize(self, aid: str, ptid: str, objective: str, targets: list[str],
+                        terminal_status: str) -> dict:
+        store = self.ctx.store
+        tasks = store.list_tasks(aid, limit=2000)
+        tg = graph_from_store(store, aid)
+        summary, next_steps = "", []
+        if terminal_status == "complete":
+            if self._summary_fn is not None:
+                try:
+                    summary, next_steps = await self._summary_fn(aid, objective, targets, tg)
+                except Exception:
+                    summary, next_steps = "", []
+            if not summary:
+                findings = store.finding_records(aid, include_suspected=True)
+                verified = [f for f in findings if f.get("status") in VERIFIED_LIFECYCLE]
+                parts = ", ".join(f"{f.get('severity')} {f.get('title')}" for f in verified[:5])
+                summary = (f"Autonomous assessment of {', '.join(targets)} completed with "
+                           f"{len(verified)} verified finding(s) and {len(findings)} total observation(s)."
+                           + (f" Top: {parts}." if parts else ""))
+            if summary or next_steps:
+                store.add_evidence(aid, "summary", "executive",
+                                   json.dumps({"summary": summary, "next_steps": next_steps},
+                                              ensure_ascii=False))
+        from .reporting import build_report
+        all_findings = store.finding_records(aid, include_suspected=True)
+        evidence = store.list_evidence(aid, limit=100000)
+        report = build_report({"id": aid, "objective": objective, "status": terminal_status},
+                              all_findings, evidence, tasks, include_suspected=False)
+        return {
+            "assessment_id": aid, "graph": tg, "tasks": tasks,
+            "findings": all_findings, "report": report,
+            "model_summary": summary, "next_steps": next_steps,
+            "planner_task_id": ptid, "stop_reason": self.stop_reason or terminal_status,
+            "intents": store.list_intents(ptid, limit=1000),
+            "budget": store.get_budget(ptid) or {},
+            "todo": store.list_todo(ptid),
+        }

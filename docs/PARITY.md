@@ -1,0 +1,110 @@
+# PARITY — ARTEX capability → Cyber_Agentic_Tool equivalent
+
+Status legend: ✅ implemented + tested · ◐ partial / different design with documented reason · — intentionally not copied
+
+Reference: ARTEX is read-only (AGPL-3.0); everything here is a clean-room Python stdlib-first
+implementation on top of Cyber_Agentic_Tool's existing SQLite/native-Linux architecture.
+No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
+
+## 1. Agent loop & orchestration
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Event-driven planner loop with wake-ups, pause/cancel/steer | `planner_loop.py` `AutonomousLoop`: repeated wake-ups, snapshot of graph/todolist/traces/findings/budgets/memory/skills, typed intents only, bounded parallel workers, durable checkpoint per wake-up, `resume(assessment_id)` after process kill | ✅ |
+| Typed intents (recon/probe/exploit_attempt/verify/retest/escalate_chain/seek_alternative/conclude) | Enforced by `planner_loop._VALID_INTENTS`; unknown kinds rejected; intents stored in `intents` table with active-dedupe unique index | ✅ |
+| Planner consults prior attempts before dispatching | Trace index (`Store.search_traces`, FTS5 + LIKE fallback) queried per (target, technique); duplicate suppression | ✅ |
+| Budgets (tokens/turns/tool calls/requests/wall clock/rate/host concurrency) | `budgets` table + `budget_exhausted()`; enforced in loop and HTTP noise governor | ✅ |
+| Exhaustion detection / no infinite loops | N consecutive no-progress wake-ups → `exhausted` with reason; max wake-ups/turns/tool/request/token/wall caps | ✅ |
+| Dynamic specialist workers | Existing agents (`recon`, `web`, `server`, `host`, `code`, validation, reporting, XSS/SQLi/auth/redirect/traversal/API/CSRF swarm) reused as intent workers; dynamic worker plugins via entry points | ✅ |
+| Worker leases / crash recovery | Durable `running` intents are requeued on `resume()`; idempotent SQLite writes; resume test kills a subprocess mid-task | ✅ |
+| Cluster-only multi-node scheduling | Not copied — single-host local design | — |
+
+## 2. Durable state, knowledge graph, shared memory
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| PostgreSQL schema/migrations | Versioned SQLite schema (v3) with migrations, WAL, busy timeout, FTS5 with LIKE fallback | ✅ (SQLite instead of PostgreSQL) |
+| Asset graph | Persistent `assets` + `asset_edges` tables keyed by target; `upsert_asset/list_assets/asset_edges`; planner snapshot includes prior assets | ✅ |
+| Exploration graph | Per-assessment `graph_nodes` + `graph_edges` with evidence_id; written back by workers; planner reads before planning | ✅ |
+| Durable todolist | `todolist(task_id, step_id, title, status, owner, evidence_id, ord)` maintained by planner, surfaced in CLI/GUI | ✅ |
+| Shared trace store searchable across workers | `traces` + `traces_fts`; raw stdout/stderr as content-addressed masked blobs (`blobs`), `search_traces` | ✅ |
+| Shared memory with provenance, untrusted framing, compaction | `memory` table; `extensibility.remember/relevant_memory/compact_memory`; every retrieved note wrapped in `UNTRUSTED_MEMORY_DATA` warning | ✅ |
+| Heavyweight graph DB | Not added — SQLite indexes proved sufficient in measured benchmarks | — |
+
+## 3. Native execution sandbox (no Docker)
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Container sandbox, uid drop, cap drop, read-only root, pids/mem/cpu limits | `sandbox.py`: auto-select `bwrap` → `firejail` → `unshare -r -m -n -p` → rlimit fallback. Read-only root, hidden home/root, tmpfs /tmp, per-run scratch, `--cap-drop ALL`, no-network default, rlimits (CPU/AS/NOFILE/FSIZE/NPROC), process-group kill, output cap + streaming sha256 | ✅ (native namespaces instead of Docker) |
+| Seccomp-bpf default profile | Used with `firejail --seccomp` when that backend is selected; the bwrap/unshare/rlimit paths rely on namespace isolation + cap drop (bwrap seccomp fd injection not implemented) | ◐ |
+| cgroup v2 CPU/mem/pids limits | Not delegated automatically; rlimits + wall-clock timeout + process-group kill bound runaway tools. Rootless cgroup delegation is not available on every target distro | ◐ |
+| Sandbox cannot be disabled for convenience | `AGENTIC_KALI_SANDBOX_BACKEND=off` and invalid values are ignored; `Supervisor` and every shell path route through `SandboxRunner` | ✅ |
+| Firejail/Landlock-specific profiles | Firejail backend supported when installed; Landlock not used | ◐ |
+
+## 4. Egress control, noise governance, traffic capture & evidence
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Deny-by-default egress allowlist from scope | `egress_guard.py` `EgressGuard` derived from `ScopeManager`; metadata/link-local/multicast hard-denied; DNS resolve + pin + rebinding check, fail closed | ✅ |
+| Per-task network namespace + nftables rules | Sandboxed tools get their own netns by default (`network=False`); network tools explicitly opt in. Per-task nftables rules inside a netns require root — not used; HTTP-layer allowlist + netns isolation instead | ◐ |
+| Denials surfaced as signal | `egress_denials` table + audit log + GUI Autonomy panel | ✅ |
+| Noise governor (token bucket, jitter, 429/503 backoff, dedupe, host concurrency) | `NoiseGovernor` in `egress_guard.py`, wired into `HttpSession` and recording proxy | ✅ |
+| Recording HTTP(S) proxy + local CA MITM | `traffic.py` stdlib asyncio CONNECT/HTTP recording proxy with allowlist, pacing and raw masked logging; Cyber's own HTTP traffic captured directly in `HttpSession`. A generated local CA for decrypting third-party TLS clients is not implemented — CONNECT tunnels are policy-checked and logged, not decrypted | ◐ |
+| Content-addressed masked evidence blobs | `BlobStore` sha256 paths 0600, masking at write time (`Authorization`, `Cookie`, `Set-Cookie`, keys/tokens), `verify_evidence` re-hash | ✅ |
+| Evidence bound to findings; fail-closed lifecycle | `evidence_links`, `evidence` rows with `trace_id`/`sha256`/`path`; `transition_finding` refuses `verified` without replayable evidence | ✅ |
+| Replay with edits | `traffic.replay_exchange` re-issues captured request through scope+egress client with header/body overrides, re-records exchange | ✅ |
+| Retest & finding lifecycle | `retest_finding` replays exact proof, diffs status/body, updates `still_present` / `fixed`; CLI `retest`, GUI Retest button, planner verify/retest intents | ✅ |
+| Authenticated sessions / browser takeover | `auth_sessions` table + `put/list/delete_auth_session` exist; cookie/header import into `HttpSession` and Chromium CDP takeover are not wired | ◐ |
+
+## 5. Native + portable tool ecosystem
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Built-in tool catalog / discovery | `tools_registry.py` discovers 15+ Kali tools (`which` + `--version` probe); system tools always preferred | ✅ |
+| Portable tool manifest (name/version/url/sha256/size/extract/bin/verify/license/trust) | `tools/manifest.json` with 22 candidate tools; versioned, hashable (`manifest_hash()` recorded in task payloads) | ✅ |
+| Verified download & extraction | `tool_manager.py`: HTTPS trusted hosts only, redirect host check, size cap, re-hash on disk before extraction, safe zip/tar extraction (traversal/symlink/device reject), explicit approval gate, install/verify/remove, rollback on failure | ✅ |
+| Hardcoded release checksums | Manifest ships entries **unpinned** (`sha256=""`) because checksums were not independently verified in this environment; unpinned entries are refused. Pin a direct release URL + sha256 via `data/tool_manifest_override.json` (or `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`) to enable install — never fetches "latest" silently | ◐ |
+| GPG signature verification | Not implemented; sha256 pin + HTTPS host allowlist only | ◐ |
+| Per-task PATH assembled from declared tools, sandbox-mapped | `ToolManager.sandbox_env/path_env` maps managed bins into bwrap/unshare view; `Supervisor` applies it per run | ✅ |
+| CLI + GUI tool manager | `tools search/install/verify/list/remove`, GUI Tools → Portable tool manager | ✅ |
+
+## 6. Extensibility
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Skills (markdown/JSON with tools + prompt fragment) | `extensibility.py`: `parse_skill_text`, `load_skills`, relevance scoring by triggers/targets, prompt framed as `UNTRUSTED_SKILL_DATA`; CLI `skills list`, GUI Extensions | ✅ |
+| Per-target/project memory | `memory` table + relevance retrieval + compaction; CLI `memory list/search/add/compact`, GUI Extensions | ✅ |
+| MCP client | `MCPStdioClient` + `MCPHttpClient` + `MCPManager`; exact-argv approval gate, tool allowlist, redaction, trace records; CLI `mcp servers/tools/call` | ✅ |
+| External worker plugins | Python entry points group `agentic_kali.workers`, disabled by default, explicit env allowlist; results still go through normal guard/budget path; CLI `plugins list` | ✅ |
+| Hooks | Not implemented | — |
+
+## 7. Governance, UI, observability
+
+| ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
+|---|---|---|
+| Approval queue with UI | `approvals` table, `create/match/decide_approval`, planner parks/requeues, CLI `approvals list/show/approve/deny`, GUI Autonomy → Approve/Deny | ✅ |
+| Scope gate / target confirmation / PrivilegeGuard | Preserved and strengthened; no bypass flag added; new autonomy routes go through the same `PolicyEngine`, scope and approval model | ✅ |
+| Secret masking | Masking at write time in traffic blobs, evidence, reports, audit; MCP result redaction | ✅ |
+| UI: graph, todolist, traces, traffic, approvals, tools, retest, budgets | Browser GUI views **Autonomy** (graph/todolist/intents/budget/approvals/lifecycle/egress denials), **Traces & Traffic** (search + exchange viewer), **Extensions**, **Tools → Portable tool manager**, **Findings → Evidence replay** (`/findings/<id>/evidence`), plus existing Chat/Tasks/Findings/Sessions/Models/Stats | ✅ |
+| Web UI browser automation / CDP | Not implemented — no browser automation dependency; auth sessions partial as noted | — |
+
+## 8. Testing, CI, performance
+
+| Requirement | Status |
+|---|---|
+| Unit tests for planner loop, graph write-back, sandbox, proxy recording, manifest verification, budgets, approval rules | ✅ (`tests/test_planner_loop.py`, `test_sandbox.py`, `test_egress_guard.py`, `test_traffic.py`, `test_tool_manager.py`, `test_extensibility.py`, `test_webui.py`) |
+| Local mock vulnerable app integration (recon → find → prove with recorded traffic → verified → retest → report, no Docker) | ✅ `test_planner_integration_vuln_lab_proved_lifecycle_and_report` |
+| Kill process mid-task + resume | ✅ `test_planner_resume_after_process_kill` |
+| Offline operation | ✅ full suite runs with `AGENTIC_KALI_OFFLINE=1` |
+| Adversarial sandbox escape / egress bypass / unconfirmed target | ✅ covered in `test_sandbox.py`, `test_egress_guard.py`, `test_tool_manager.py`, existing scope tests |
+| CI workflow (lint, unit tests, offline integration) | ✅ `.github/workflows/ci.yml` |
+| Measured performance docs | ✅ `docs/BENCHMARK_RESULTS.md`, `docs/PERFORMANCE_ARCHITECTURE.md`, `docs/ALGORITHM_COMPLEXITY.md` |
+
+## Known limitations (honest list)
+
+1. **TLS interception of third-party clients**: own HTTP/HTTPS client traffic is captured directly; external tools routed through the proxy have CONNECT tunnels policy-checked/logged but not decrypted (no generated CA).
+2. **Portable manifest pins**: no checksum was fabricated; operator must supply verified pins via override before install is enabled.
+3. **cgroup v2 / bwrap seccomp**: rlimits + namespaces + cap drop + timeout/process-group kill are always enforced; cgroup delegation and bwrap seccomp-fd injection are not automatic.
+4. **Authenticated sessions / browser takeover**: schema + store methods exist; cookie/header import into the HTTP client and CDP browser automation are not wired.
+5. **GPG signature verification**: sha256 + HTTPS host allowlist only.
+6. **Multi-node / distributed workers**: intentionally single-host (local-first constraint).

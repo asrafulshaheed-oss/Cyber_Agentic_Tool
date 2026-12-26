@@ -37,12 +37,17 @@ from .store import Store
 
 
 def build_runtime(settings: Settings, scope: Scope | None = None):
+    from .tool_manager import ToolManager
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(settings.db_path)
     sm = ScopeManager(scope or Scope())
     policy = PolicyEngine(sm, PrivilegeGuard())
+    tool_manager = ToolManager()
     sup = Supervisor(max_output_bytes=settings.max_output_bytes,
-                     audit=lambda a, d: store.audit(a, a, d))
+                     audit=lambda a, d: store.audit(a, a, d),
+                     runs_root=settings.data_dir / "runs",
+                     tools_root=tool_manager.root,
+                     tool_manager=tool_manager)
     router = build_router(settings)
     try:
         router.on_usage = store.add_usage  # durable token/latency metrics for `stats`
@@ -52,7 +57,9 @@ def build_runtime(settings: Settings, scope: Scope | None = None):
                                max_parallel=settings.max_parallel)
     info = envdetect.detect()
     ctx = Context(settings=settings, store=store, scope_manager=sm, policy=policy,
-                  supervisor=sup, router=router, research=research, env_info=info)
+                  supervisor=sup, router=router, research=research, env_info=info,
+                  tool_manager=tool_manager)
+    sup.traffic = ctx.traffic
     return ctx
 
 
@@ -96,15 +103,45 @@ def cmd_models(args) -> int:
 
 def cmd_tools(args) -> int:
     ctx = build_runtime(Settings())
-    if args.tools_cmd == "list":
+    sub = args.tools_cmd
+    if sub == "list":
         _print(asyncio.run(_tools(ctx)))
-    elif args.tools_cmd == "check":
+    elif sub == "check":
         data = asyncio.run(_tools(ctx))
         _print({"installed": [d["name"] for d in data if d["installed"]],
                 "missing": [d["name"] for d in data if not d["installed"]]})
-    elif args.tools_cmd == "install-plan":
+    elif sub == "search":
+        rows = ctx.tool_manager.search(getattr(args, "query", "") or "")
+        if getattr(args, "json", False):
+            _print(rows)
+        else:
+            if not rows:
+                print("No portable manifest entries matched.")
+            for r in rows:
+                state = ("portable" if r.get("installed_portable") else
+                         "system" if r.get("installed") else
+                         "installable" if r.get("installable") else "unpinned")
+                print(f"{r['name']:<14} {state:<12} {(r.get('version') or '-'):<12} "
+                      f"{r.get('trust_tier', ''):<10} {r.get('binary', '')}")
+    elif sub == "install":
+        res = ctx.tool_manager.install(
+            args.name, version=getattr(args, "version", "") or None,
+            approved=bool(getattr(args, "approved", False)),
+            expected_sha256=getattr(args, "expected_sha256", "") or "",
+            force=bool(getattr(args, "force", False)))
+        _print(res)
+        return 0 if res.get("status") in ("installed", "exists", "needs-approval") else 1
+    elif sub == "verify":
+        res = ctx.tool_manager.verify(args.name, version=getattr(args, "version", "") or None)
+        _print(res)
+        return 0 if res.get("ok") else 1
+    elif sub == "remove":
+        res = ctx.tool_manager.remove(args.name, version=getattr(args, "version", "") or None)
+        _print(res)
+        return 0 if res.get("status") in ("removed", "not-installed") else 1
+    elif sub == "install-plan":
         names = [args.tool] if args.tool else None
-        manifests = awaitable = asyncio.run(tools_registry.discover(ctx.env_info, names))
+        manifests = asyncio.run(tools_registry.discover(ctx.env_info, names))
         plans = [plan_install(m, ctx.env_info).to_dict() for m in manifests]
         if args.apply:
             async def _apply():
@@ -204,8 +241,26 @@ def cmd_assess(args) -> int:
 
     if args.watch_stop:
         threading.Thread(target=_watcher, daemon=True).start()
-    result = asyncio.run(orch.run_assessment(args.objective, args.target))
+    loop_options = {}
+    if getattr(args, "max_wakeups", 0):
+        loop_options["max_wakeups"] = int(args.max_wakeups)
+    if getattr(args, "max_no_progress", 0):
+        loop_options["max_no_progress"] = int(args.max_no_progress)
+    budget_kwargs = {
+        "max_turns": int(getattr(args, "max_turns", 0) or 0),
+        "max_tool_calls": int(getattr(args, "max_tool_calls", 0) or 0),
+        "max_tokens": int(getattr(args, "max_tokens", 0) or 0),
+        "max_requests": int(getattr(args, "max_requests", 0) or 0),
+        "max_wall_s": float(getattr(args, "max_wall_s", 0) or 0),
+        "rate_per_sec": float(getattr(args, "rate", 0) or 0),
+        "host_concurrency": int(getattr(args, "host_concurrency", 0) or 0),
+    }
+    result = asyncio.run(orch.run_assessment(
+        args.objective, args.target, legacy=bool(getattr(args, "legacy_planner", False)),
+        loop_options=loop_options, **budget_kwargs))
     print(f"assessment: {result['assessment_id']}")
+    if result.get("stop_reason"):
+        print(f"planner: {result['stop_reason']}")
     print(result["model_summary"])
     print(to_markdown(result["report"]))
     if args.out:
@@ -223,17 +278,341 @@ def cmd_report(args) -> int:
     ctx = build_runtime(Settings())
     from .reporting import build_report
     aid = args.assessment
-    findings = ctx.store.list_findings(aid)
+    findings = ctx.store.finding_records(aid, include_suspected=True)
     evidence = ctx.store.list_evidence(aid)
     tasks = ctx.store.list_tasks(aid)
     report = build_report({"id": aid, "objective": "(from store)", "status": "complete"},
-                          findings, evidence, tasks)
+                          findings, evidence, tasks,
+                          include_suspected=bool(getattr(args, "include_suspected", False)),
+                          include_all=bool(getattr(args, "all", False)))
     text = {"md": to_markdown, "json": to_json, "html": to_html, "bounty": to_bounty}[args.format](report)
     if args.out:
         Path(args.out).write_text(text)
         print(f"wrote {args.out}")
     else:
         print(text)
+    return 0
+
+
+def cmd_traces(args) -> int:
+    from .security import Scope
+    ctx = build_runtime(Settings(), Scope())
+    aid = getattr(args, "assessment", "") or None
+    if getattr(args, "query", ""):
+        rows = ctx.store.search_traces(args.query, aid=aid, limit=int(args.limit))
+    else:
+        rows = ctx.store.list_traces(aid, limit=int(args.limit))
+    kind = getattr(args, "kind", "")
+    if kind:
+        rows = [r for r in rows if (r.get("kind") or "") == kind]
+    if getattr(args, "json", False):
+        _print(rows)
+        return 0
+    if not rows:
+        print("No traces recorded.")
+        return 0
+    for r in rows:
+        when = time.strftime("%H:%M:%S", time.localtime(r.get("start_ts") or 0))
+        print(f"{r.get('id', ''):<14} {when} {r.get('kind', ''):<8} {r.get('status', ''):<8} "
+              f"{str(r.get('tool') or ''):<12} {str(r.get('target') or '')[:60]} — "
+              f"{str(r.get('preview') or '').replace(chr(10), ' ')[:90]}")
+    return 0
+
+
+def cmd_approvals(args) -> int:
+    from .security import Scope
+    ctx = build_runtime(Settings(), Scope())
+    st = ctx.store
+    sub = getattr(args, "approvals_cmd", None) or "list"
+    if sub in ("approve", "deny"):
+        decision = "approved" if sub == "approve" else "denied"
+        try:
+            rec = st.decide_approval(args.id, decision, actor="cli")
+        except Exception as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        _print(rec)
+        return 0
+    if sub == "show":
+        rec = st.get_approval(args.id)
+        if not rec:
+            print("Approval not found.", file=sys.stderr)
+            return 1
+        _print(rec)
+        return 0
+    rows = st.list_approvals(status=getattr(args, "status", "") or None,
+                             task_id=getattr(args, "task", "") or None,
+                             limit=int(getattr(args, "limit", 100)))
+    if getattr(args, "json", False):
+        _print(rows)
+        return 0
+    if not rows:
+        print("No approvals recorded.")
+        return 0
+    for r in rows:
+        print(f"{r['id']}  {r['status']:<9} task={r.get('task_id', '')} tool={r.get('tool', '')} "
+              f"argv={' '.join(r.get('argv') or [])[:90]} — {(r.get('reason') or '')[:70]}")
+    return 0
+
+
+def cmd_evidence(args) -> int:
+    from .security import Scope
+    ctx = build_runtime(Settings(), Scope())
+    st = ctx.store
+    fid = getattr(args, "finding", "") or ""
+    if fid:
+        rows = st.finding_evidence(fid)
+    else:
+        rows = st.list_evidence(args.assessment, limit=int(args.limit))
+    out: dict = {"evidence": rows}
+    if getattr(args, "verify", False):
+        traffic = getattr(ctx, "traffic", None)
+        out["verification"] = (traffic.verify_evidence(args.assessment or None)
+                               if traffic is not None else {"error": "traffic store unavailable"})
+        out["finding_lifecycle"] = [
+            {"id": f.get("id"), "title": f.get("title"), "status": f.get("status"),
+             "retest_state": f.get("retest_state")}
+            for f in st.finding_records(args.assessment, include_suspected=True)
+        ] if args.assessment else []
+    if getattr(args, "json", False):
+        _print(out)
+        return 0
+    if not rows:
+        print("No evidence recorded.")
+    for ev in rows:
+        print(f"{ev.get('id', ''):<14} {(ev.get('kind') or ''):<14} trace={ev.get('trace_id') or '-':<14} "
+              f"sha={str(ev.get('sha256') or '')[:12]:<12} {str(ev.get('target') or '')[:70]}")
+    if "verification" in out:
+        v = out["verification"]
+        print(f"blob verification: checked={v.get('checked', 0)} ok={v.get('ok', 0)} "
+              f"failed={v.get('failed', 0)}")
+    return 0
+
+
+def cmd_traffic(args) -> int:
+    from .security import Scope
+    ctx = build_runtime(Settings(), Scope())
+    st = ctx.store
+    sub = getattr(args, "traffic_cmd", None) or "list"
+    if sub == "show":
+        ex = st.get_exchange(args.exchange_id)
+        if not ex:
+            print("Exchange not found.", file=sys.stderr)
+            return 1
+        traffic = getattr(ctx, "traffic", None)
+        full = traffic.exchange_full(args.exchange_id) if (traffic is not None and getattr(args, "full", False)) else {}
+        _print({"exchange": ex, **full})
+        return 0
+    rows = st.list_exchanges(getattr(args, "assessment", "") or None, limit=int(args.limit),
+                             task_id=getattr(args, "task", "") or None)
+    if getattr(args, "json", False):
+        _print(rows)
+        return 0
+    if not rows:
+        print("No HTTP exchanges captured.")
+        return 0
+    for ex in rows:
+        print(f"{ex['id']:<15} {ex.get('method', 'GET'):<6} {ex.get('status', 0):<4} "
+              f"{str(ex.get('url') or '')[:90]} trace={ex.get('trace_id') or '-'}")
+    return 0
+
+
+def _scope_for_assessment(aid: str):
+    """Rebuild the persisted authorization scope for a saved assessment.
+
+    Scope gate stays active: only targets recorded in the assessment's scope
+    (plus any explicit CLI scope flags) are allowed in the new runtime."""
+    settings = Settings()
+    ctx = build_runtime(settings, Scope())
+    a = ctx.store.get_assessment(aid)
+    scope_dict = (a or {}).get("scope") or {}
+    targets = list(scope_dict.get("targets") or [])
+    base = Scope.from_dict({k: v for k, v in scope_dict.items() if k != "targets"})
+    scope = _split_targets(targets, base)
+    ctx.store.close()
+    return settings, scope, a
+
+
+def cmd_retest(args) -> int:
+    from .traffic import retest_finding
+    fid = args.finding
+    settings = Settings()
+    probe_ctx = build_runtime(settings, Scope())
+    f = probe_ctx.store.get_finding(fid)
+    probe_ctx.store.close()
+    if not f:
+        print(f"Finding not found: {fid}", file=sys.stderr)
+        return 1
+    aid = str(f.get("assessment_id") or "")
+    _settings, scope, _a = _scope_for_assessment(aid) if aid else (settings, Scope(), None)
+    ctx = build_runtime(settings, scope)
+    if getattr(args, "allow_ip", None) or getattr(args, "allow_domain", None):
+        for ip in args.allow_ip or []:
+            if ip not in ctx.scope_manager.scope.allowed_ips:
+                ctx.scope_manager.scope.allowed_ips.append(ip)
+        for d in args.allow_domain or []:
+            if d not in ctx.scope_manager.scope.allowed_domains:
+                ctx.scope_manager.scope.allowed_domains.append(d)
+    traffic = getattr(ctx, "traffic", None)
+    if traffic is None:
+        print("traffic store unavailable", file=sys.stderr)
+        return 1
+    res = asyncio.run(retest_finding(traffic, ctx, fid))
+    _print({k: v for k, v in res.items() if k != "replays"})
+    if getattr(args, "json", False):
+        _print(res)
+    return 0
+
+
+def cmd_planner(args) -> int:
+    from .planner_loop import AutonomousLoop, planner_task_id
+    from .security import Scope
+    st = build_runtime(Settings(), Scope()).store
+    sub = getattr(args, "planner_cmd", None) or "status"
+    if sub == "list":
+        rows = st.list_assessments(int(getattr(args, "limit", 20)))
+        out = []
+        for r in rows:
+            prow = st.get_task(planner_task_id(r["id"])) or {}
+            payload = {}
+            try:
+                payload = json.loads(prow.get("payload_json") or "{}")
+            except Exception:
+                payload = {}
+            out.append({"id": r["id"], "objective": r.get("objective"), "status": r.get("status"),
+                        "stop_reason": payload.get("stop_reason", ""),
+                        "wakeups": payload.get("wakeups", 0),
+                        "no_progress": payload.get("no_progress", 0)})
+        if getattr(args, "json", False):
+            _print(out)
+        else:
+            for r in out:
+                print(f"{r['id']}  {r['status']:<9} wakes={r['wakeups']:<3} "
+                      f"stop={r['stop_reason'] or '-':<34} {r['objective']}")
+        st.close()
+        return 0
+    aid = args.assessment
+    prow = st.get_task(planner_task_id(aid))
+    if not prow:
+        print(f"No planner state for assessment {aid}", file=sys.stderr)
+        st.close()
+        return 1
+    payload = {}
+    try:
+        payload = json.loads(prow.get("payload_json") or "{}")
+    except Exception:
+        payload = {}
+    if sub == "status":
+        data = {
+            "assessment": st.get_assessment(aid),
+            "planner_task": prow,
+            "budget": st.get_budget(planner_task_id(aid)),
+            "todo": st.list_todo(planner_task_id(aid)),
+            "intent_counts": st.intent_counts(planner_task_id(aid)),
+            "intents": st.list_intents(planner_task_id(aid), limit=200),
+            "findings": st.finding_records(aid, include_suspected=True),
+            "approvals": st.list_approvals(task_id=planner_task_id(aid), limit=100),
+            "payload": payload,
+        }
+        st.close()
+        if getattr(args, "json", False):
+            _print(data)
+            return 0
+        a = data["assessment"] or {}
+        print(f"assessment {aid} [{a.get('status')}] {a.get('objective', '')}")
+        print(f"planner stop={payload.get('stop_reason') or '-'} wakeups={payload.get('wakeups', 0)} "
+              f"no_progress={payload.get('no_progress', 0)}")
+        b = data["budget"] or {}
+        if b:
+            print(f"budget turns={b.get('turns_used')}/{b.get('max_turns')} "
+                  f"tools={b.get('tool_calls_used')}/{b.get('max_tool_calls')} "
+                  f"requests={b.get('requests_used')}/{b.get('max_requests')} "
+                  f"tokens={b.get('tokens_used')}/{b.get('max_tokens')}")
+        print(f"intents: {data['intent_counts']}")
+        for td in data["todo"]:
+            print(f"  todo [{td.get('status', ''):<11}] {td.get('step_id')}")
+        for f in data["findings"]:
+            print(f"  finding [{f.get('status', '')}] {f.get('severity', '')} {f.get('title', '')}")
+        for ap in data["approvals"]:
+            if ap.get("status") == "pending":
+                print(f"  approval pending {ap['id']} argv={' '.join(ap.get('argv') or [])}")
+        return 0
+    if sub == "resume":
+        st.close()
+        settings, scope, a = _scope_for_assessment(aid)
+        if not a:
+            print(f"Assessment not found: {aid}", file=sys.stderr)
+            return 1
+        ctx = build_runtime(settings, scope)
+        loop = AutonomousLoop(
+            ctx, max_parallel=settings.max_parallel,
+            on_event=lambda ev, d: print(f"[{ev}] {d}", flush=True),
+            max_wakeups=int(getattr(args, "max_wakeups", 0) or 16),
+            max_no_progress=int(getattr(args, "max_no_progress", 0) or 2))
+        res = asyncio.run(loop.resume(
+            aid,
+            max_turns=int(getattr(args, "max_turns", 0) or 0),
+            max_tool_calls=int(getattr(args, "max_tool_calls", 0) or 0),
+            max_tokens=int(getattr(args, "max_tokens", 0) or 0),
+            max_requests=int(getattr(args, "max_requests", 0) or 0),
+            max_wall_s=float(getattr(args, "max_wall_s", 0) or 0),
+            rate_per_sec=float(getattr(args, "rate", 0) or 0),
+            host_concurrency=int(getattr(args, "host_concurrency", 0) or 0)))
+        print(f"stop_reason: {res.get('stop_reason')}")
+        print(res.get("model_summary") or "")
+        md = to_markdown(res["report"])
+        if getattr(args, "out", ""):
+            Path(args.out).write_text(md)
+            print(f"wrote {args.out}")
+        else:
+            print(md)
+        return 0
+    st.close()
+    return 0
+
+
+def cmd_sandbox(args) -> int:
+    from .sandbox import backend_report
+    rep = backend_report()
+    if getattr(args, "probe", False):
+        ctx = build_runtime(Settings(), Scope())
+        res = asyncio.run(ctx.supervisor.run(["echo", "sandbox-ok"], timeout=10.0, network=False,
+                                             tool_names=[]))
+        rep["probe"] = {"exit_code": res.exit_code, "backend": res.backend,
+                        "stdout": (res.stdout or "").strip()[:200], "error": res.error,
+                        "workspace": res.workspace, "sandbox_workspace": res.sandbox_workspace}
+    _print(rep)
+    return 0
+
+
+def cmd_proxy(args) -> int:
+    from .egress_guard import EgressGuard, NoiseGovernor
+    from .traffic import RecordingProxy
+    ctx = build_runtime(Settings(), Scope())
+    traffic = getattr(ctx, "traffic", None)
+    if traffic is None:
+        print("traffic store unavailable", file=sys.stderr)
+        return 1
+    proxy = RecordingProxy(
+        traffic, EgressGuard(), NoiseGovernor(rate_per_sec=float(args.rate or 5.0)),
+        assessment_id=args.assessment or "", task_id=args.task or "",
+        host=args.host, port=int(args.port), source="proxy")
+
+    async def _serve():
+        await proxy.start()
+        print(f"Recording proxy listening on {proxy.url} "
+              f"(assessment={args.assessment or '-'}); Ctrl+C to stop", flush=True)
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            await proxy.close()
+
+    try:
+        asyncio.run(_serve())
+    except KeyboardInterrupt:
+        pass
+    _print({"stats": proxy.stats, "url": proxy.url})
     return 0
 
 
@@ -280,8 +659,64 @@ def cmd_benchmarks(args) -> int:
         cache = TTLCache(maxsize=512)
         for i in range(2000):
             cache.set(cache_key(str(i)), i); cache.get(cache_key(str(i)))
-    _print({"cache_2000_ops_x5": bench(check, repeats=5),
-            "dag_1000_chain": bench(make_tasks, repeats=3)})
+    import tempfile
+    from .store import Store
+    from .traffic import TrafficStore
+
+    def _store_bench(fn, name, repeats=3):
+        def run():
+            with tempfile.TemporaryDirectory(prefix="ak-bench-") as td:
+                fn(Path(td))
+        return {name: bench(run, repeats=repeats)}
+
+    def _graph(td):
+        st = Store(td / "g.db")
+        aid = st.create_assessment("bench", {"targets": ["http://127.0.0.1/"]})
+        prev = ""
+        for i in range(500):
+            n = st.ensure_node(aid, "endpoint", f"/p{i}", target="http://127.0.0.1/")
+            if prev:
+                st.add_graph_edge(aid, prev, n, "next")
+            prev = n
+        st.close()
+
+    def _todo(td):
+        st = Store(td / "t.db")
+        for i in range(500):
+            st.set_todo_item("P-a", f"s{i}", "step", status="pending", order=i)
+        for i in range(500):
+            st.update_todo_status("P-a", f"s{i}", "done")
+        st.close()
+
+    def _trace(td):
+        st = Store(td / "tr.db")
+        aid = st.create_assessment("bench", {"targets": ["http://127.0.0.1/"]})
+        for i in range(500):
+            st.add_trace(aid, tool="nmap" if i % 2 else "curl",
+                         target=f"http://127.0.0.1:{8000 + i % 5}/path{i}",
+                         preview="output preview sqlmap marker" if i == 321 else f"out {i}")
+        assert st.search_traces("sqlmap marker", limit=10)
+        st.close()
+
+    def _traffic(td):
+        st = Store(td / "x.db")
+        aid = st.create_assessment("bench", {"targets": ["http://127.0.0.1/"]})
+        tr = TrafficStore(st, td / "blobs")
+        for i in range(100):
+            eid = tr.record(assessment_id=aid, method="GET", url=f"http://127.0.0.1/p{i}",
+                            req_headers={"Cookie": "sid=secret"}, req_body="", status=200,
+                            resp_headers={"Content-Type": "text/html"},
+                            resp_body=f"<html>{i}</html>")
+            tr.evidence_from_exchange(eid)
+        st.close()
+
+    out = {"cache_2000_ops_x5": bench(check, repeats=5),
+           "dag_1000_chain": bench(make_tasks, repeats=3)}
+    out.update(_store_bench(_graph, "store_graph_500_nodes_edges", 3))
+    out.update(_store_bench(_todo, "store_todo_500_set_update", 3))
+    out.update(_store_bench(_trace, "store_trace_500_add_fts_search", 3))
+    out.update(_store_bench(_traffic, "store_traffic_100_record_evidence", 3))
+    _print(out)
     return 0
 
 
@@ -329,17 +764,24 @@ def _run_local_audit(args) -> int:
     from .cache import TTLCache
     from .research import ResearchManager, build_web_client
     from .models_gateway import build_router
+    from .tool_manager import ToolManager
     settings = Settings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(settings.db_path)
+    tool_manager = ToolManager()
     ctx = Context(settings=settings, store=store, scope_manager=ScopeManager(Scope()),
                   policy=PolicyEngine(ScopeManager(Scope()), PrivilegeGuard()),
                   supervisor=Supervisor(max_output_bytes=settings.max_output_bytes,
-                                        audit=lambda a, d: store.audit(a, a, d)),
+                                        audit=lambda a, d: store.audit(a, a, d),
+                                        runs_root=settings.data_dir / "runs",
+                                        tools_root=tool_manager.root,
+                                        tool_manager=tool_manager),
                   router=build_router(settings),
                   research=ResearchManager(build_web_client(settings), TTLCache(settings.cache_max, settings.cache_ttl),
                                            max_parallel=settings.max_parallel),
-                  env_info=envdetect.detect())
+                  env_info=envdetect.detect(),
+                  tool_manager=tool_manager)
+    ctx.supervisor.traffic = ctx.traffic
     kind = getattr(args, "audit_kind", "host")
     path = getattr(args, "path", "") or ""
     from . import agents as A
@@ -777,6 +1219,136 @@ def cmd_servers(args) -> int:
     return 0
 
 
+def cmd_skills(args) -> int:
+    from .extensibility import load_skills, skill_dirs
+    settings = Settings()
+    rows = load_skills(settings)
+    if getattr(args, "json", False):
+        _print({"skills": rows, "dirs": [str(p) for p in skill_dirs(settings)]})
+        return 0
+    if not rows:
+        print("No skills loaded. Skill directories: " + ", ".join(str(p) for p in skill_dirs(settings)))
+        return 0
+    for r in rows:
+        flags = []
+        if r.get("always"):
+            flags.append("always")
+        if r.get("targets"):
+            flags.append("targets=" + ",".join(r["targets"]))
+        if r.get("tools"):
+            flags.append("tools=" + ",".join(r["tools"]))
+        print(f"{r.get('name', ''):<28} {r.get('description', '')[:70]:<72} "
+              f"{'; '.join(flags)}  [{r.get('source', '')}]")
+    return 0
+
+
+def cmd_memory(args) -> int:
+    from .extensibility import compact_memory, remember
+    ctx = build_runtime(Settings(), Scope())
+    st = ctx.store
+    sub = getattr(args, "memory_cmd", None) or "list"
+    try:
+        if sub == "add":
+            text = (args.text or "").strip()
+            if not text:
+                print("error: memory text must not be empty", file=sys.stderr)
+                return 1
+            mid = remember(st, text, scope=getattr(args, "scope", "") or "project",
+                           key=getattr(args, "key", "") or "", source="cli")
+            _print({"id": mid, "scope": getattr(args, "scope", "") or "project"})
+            return 0
+        if sub == "compact":
+            res = compact_memory(st, keep_per_scope=int(getattr(args, "keep", 200) or 200))
+            _print(res)
+            return 0
+        if sub == "search":
+            rows = st.search_memory(args.query, scope=getattr(args, "scope", "") or None,
+                                    limit=int(getattr(args, "limit", 10) or 10))
+        else:
+            rows = st.list_memory(scope=getattr(args, "scope", "") or None,
+                                  limit=int(getattr(args, "limit", 100) or 100))
+        if getattr(args, "json", False):
+            _print(rows)
+            return 0
+        if not rows:
+            print("No memory notes recorded.")
+            return 0
+        for r in rows:
+            print(f"{r.get('id', ''):<16} {str(r.get('scope', ''))[:40]:<42} "
+                  f"{str(r.get('mem_key', ''))[:20]:<22} {str(r.get('content', '')).replace(chr(10), ' ')[:100]}")
+        return 0
+    finally:
+        try:
+            st.close()
+        except Exception:
+            pass
+
+
+def cmd_mcp(args) -> int:
+    from .extensibility import MCPManager
+    ctx = build_runtime(Settings(), Scope())
+    mgr = MCPManager(ctx=ctx)
+    sub = getattr(args, "mcp_cmd", None) or "servers"
+    try:
+        if sub in ("servers", "list"):
+            rows = mgr.servers()
+            if getattr(args, "json", False):
+                _print(rows)
+            elif not rows:
+                print("No MCP servers configured.")
+            else:
+                for r in rows:
+                    where = r.get("url") or r.get("command") or ""
+                    print(f"{r.get('name', ''):<24} {r.get('transport', ''):<8} {where}  "
+                          f"{r.get('description', '')[:60]}")
+            return 0
+        if sub == "tools":
+            res = mgr.introspect(args.server, approved=bool(getattr(args, "approved", False)),
+                                 task_id=getattr(args, "task", "") or "",
+                                 assessment_id=getattr(args, "assessment", "") or "")
+            _print(res)
+            return 0 if res.get("status") == "ok" else 1
+        if sub == "call":
+            try:
+                payload = json.loads(getattr(args, "arguments", "") or "{}")
+            except Exception as e:
+                print(f"error: --arguments must be a JSON object: {e}", file=sys.stderr)
+                return 1
+            if not isinstance(payload, dict):
+                print("error: --arguments must be a JSON object", file=sys.stderr)
+                return 1
+            res = mgr.call_tool(args.server, args.tool, payload,
+                                approved=bool(getattr(args, "approved", False)),
+                                approval_id=getattr(args, "approval_id", "") or "",
+                                task_id=getattr(args, "task", "") or "",
+                                assessment_id=getattr(args, "assessment", "") or "")
+            _print(res)
+            return 0 if res.get("status") == "ok" else 1
+        return 0
+    finally:
+        try:
+            ctx.store.close()
+        except Exception:
+            pass
+
+
+def cmd_plugins(args) -> int:
+    from .extensibility import list_plugin_specs, plugins_enabled
+    settings = Settings()
+    rows = list_plugin_specs()
+    enabled = plugins_enabled(settings)
+    if getattr(args, "json", False):
+        _print({"enabled": enabled, "plugins": rows})
+        return 0
+    print(f"worker plugins: {'enabled' if enabled else 'disabled (set AGENTIC_KALI_ENABLE_PLUGINS=1)'}")
+    if not rows:
+        print("No plugin entry points installed in group agentic_kali.workers.")
+        return 0
+    for r in rows:
+        print(f"{r.get('name', ''):<24} {r.get('value', '')}")
+    return 0
+
+
 def cmd_config(args) -> int:
     s = Settings()
     _print({"root": str(s.root), "db": str(s.db_path), "max_parallel": s.max_parallel,
@@ -827,6 +1399,25 @@ def build_parser() -> argparse.ArgumentParser:
     ip.add_argument("--apply", action="store_true", help="execute (requires --approved; OS prompt handles sudo)")
     ip.add_argument("--approved", action="store_true")
     ip.set_defaults(fn=cmd_tools)
+    tse = tsub.add_parser("search", help="search portable manifest entries")
+    tse.add_argument("query", nargs="?", default="")
+    tse.add_argument("--json", action="store_true")
+    tse.set_defaults(fn=cmd_tools)
+    tin = tsub.add_parser("install", help="install a pinned portable tool (needs --approved)")
+    tin.add_argument("name")
+    tin.add_argument("--version", default="")
+    tin.add_argument("--approved", action="store_true")
+    tin.add_argument("--force", action="store_true")
+    tin.add_argument("--expected-sha256", default="")
+    tin.set_defaults(fn=cmd_tools)
+    tv = tsub.add_parser("verify", help="verify an installed portable tool")
+    tv.add_argument("name")
+    tv.add_argument("--version", default="")
+    tv.set_defaults(fn=cmd_tools)
+    trm = tsub.add_parser("remove", help="remove an installed portable tool")
+    trm.add_argument("name")
+    trm.add_argument("--version", default="")
+    trm.set_defaults(fn=cmd_tools)
 
     sp = sub.add_parser("scope")
     ssub2 = sp.add_subparsers(dest="scope_cmd", required=True)
@@ -847,6 +1438,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--effort", "--reasoning-effort", dest="effort", default="",
                     help="reasoning effort: off|low|medium|high|xhigh|max")
     ap.add_argument("--scope-file", default="", help="authorized engagement / bug-bounty scope JSON")
+    ap.add_argument("--legacy-planner", action="store_true", help="use the previous fixed-DAG pipeline")
+    ap.add_argument("--max-wakeups", type=int, default=0, help="planner wake-up budget")
+    ap.add_argument("--max-no-progress", type=int, default=0, help="no-progress wake-ups before exhaustion")
+    ap.add_argument("--max-turns", type=int, default=0)
+    ap.add_argument("--max-tool-calls", type=int, default=0)
+    ap.add_argument("--max-tokens", type=int, default=0)
+    ap.add_argument("--max-requests", type=int, default=0)
+    ap.add_argument("--max-wall-s", type=float, default=0.0)
+    ap.add_argument("--rate", type=float, default=0.0, help="requests/sec budget")
+    ap.add_argument("--host-concurrency", type=int, default=0)
     ap.set_defaults(fn=cmd_assess)
 
     ta = sub.add_parser("tasks")
@@ -857,7 +1458,83 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("assessment")
     rp.add_argument("--format", choices=["md", "json", "html", "bounty"], default="md")
     rp.add_argument("--out", default="")
+    rp.add_argument("--include-suspected", action="store_true", help="include suspected/confirmed observations")
+    rp.add_argument("--all", action="store_true", help="include every lifecycle state")
     rp.set_defaults(fn=cmd_report)
+
+    tr = sub.add_parser("traces", help="list or search durable execution traces")
+    tr.add_argument("--assessment", default="")
+    tr.add_argument("--query", "-q", default="")
+    tr.add_argument("--kind", default="")
+    tr.add_argument("--limit", type=int, default=50)
+    tr.add_argument("--json", action="store_true")
+    tr.set_defaults(fn=cmd_traces)
+
+    apr = sub.add_parser("approvals", help="list/decide human-in-the-loop tool approvals")
+    asub = apr.add_subparsers(dest="approvals_cmd")
+    al = asub.add_parser("list"); al.add_argument("--status", default=""); al.add_argument("--task", default="")
+    al.add_argument("--limit", type=int, default=100); al.add_argument("--json", action="store_true"); al.set_defaults(fn=cmd_approvals)
+    ash = asub.add_parser("show"); ash.add_argument("id"); ash.set_defaults(fn=cmd_approvals)
+    aap = asub.add_parser("approve"); aap.add_argument("id"); aap.set_defaults(fn=cmd_approvals)
+    adn = asub.add_parser("deny"); adn.add_argument("id"); adn.set_defaults(fn=cmd_approvals)
+    apr.set_defaults(fn=cmd_approvals, approvals_cmd="list", status="", task="", limit=100, json=False)
+
+    ev = sub.add_parser("evidence", help="list evidence for an assessment/finding and verify raw blobs")
+    ev.add_argument("assessment", nargs="?", default="")
+    ev.add_argument("--finding", default="")
+    ev.add_argument("--limit", type=int, default=100)
+    ev.add_argument("--verify", action="store_true")
+    ev.add_argument("--json", action="store_true")
+    ev.set_defaults(fn=cmd_evidence)
+
+    tf = sub.add_parser("traffic", help="list/inspect captured HTTP exchanges")
+    tfsub = tf.add_subparsers(dest="traffic_cmd")
+    tfl = tfsub.add_parser("list", aliases=["ls"])
+    tfl.add_argument("assessment", nargs="?", default=""); tfl.add_argument("--task", default="")
+    tfl.add_argument("--limit", type=int, default=50); tfl.add_argument("--json", action="store_true")
+    tfl.set_defaults(fn=cmd_traffic)
+    tfs = tfsub.add_parser("show")
+    tfs.add_argument("exchange_id"); tfs.add_argument("--full", action="store_true")
+    tfs.set_defaults(fn=cmd_traffic)
+    tf.set_defaults(fn=cmd_traffic, traffic_cmd="list", assessment="", task="", limit=50, json=False)
+
+    rt = sub.add_parser("retest", help="replay a finding's bound proof and update its lifecycle")
+    rt.add_argument("finding")
+    rt.add_argument("--allow-ip", action="append", default=[])
+    rt.add_argument("--allow-domain", action="append", default=[])
+    rt.add_argument("--json", action="store_true")
+    rt.set_defaults(fn=cmd_retest)
+
+    pl = sub.add_parser("planner", help="inspect/resume the durable autonomous planner")
+    plsub = pl.add_subparsers(dest="planner_cmd")
+    pll = plsub.add_parser("list"); pll.add_argument("--limit", type=int, default=20); pll.add_argument("--json", action="store_true"); pll.set_defaults(fn=cmd_planner)
+    pls = plsub.add_parser("status"); pls.add_argument("assessment"); pls.add_argument("--json", action="store_true"); pls.set_defaults(fn=cmd_planner)
+    plr = plsub.add_parser("resume", help="resume an assessment from durable state")
+    plr.add_argument("assessment")
+    plr.add_argument("--out", default="")
+    plr.add_argument("--max-wakeups", type=int, default=0)
+    plr.add_argument("--max-no-progress", type=int, default=0)
+    plr.add_argument("--max-turns", type=int, default=0)
+    plr.add_argument("--max-tool-calls", type=int, default=0)
+    plr.add_argument("--max-tokens", type=int, default=0)
+    plr.add_argument("--max-requests", type=int, default=0)
+    plr.add_argument("--max-wall-s", type=float, default=0.0)
+    plr.add_argument("--rate", type=float, default=0.0)
+    plr.add_argument("--host-concurrency", type=int, default=0)
+    plr.set_defaults(fn=cmd_planner)
+    pl.set_defaults(fn=cmd_planner, planner_cmd="list", limit=20, json=False)
+
+    sb = sub.add_parser("sandbox", help="show detected execution sandbox backends / probe")
+    sb.add_argument("--probe", action="store_true", help="run a trivial command inside the sandbox")
+    sb.set_defaults(fn=cmd_sandbox)
+
+    px = sub.add_parser("proxy", help="run the allowlist-enforcing recording HTTP proxy")
+    px.add_argument("--assessment", default="")
+    px.add_argument("--task", default="")
+    px.add_argument("--host", default="127.0.0.1")
+    px.add_argument("--port", type=int, default=8899)
+    px.add_argument("--rate", type=float, default=5.0)
+    px.set_defaults(fn=cmd_proxy)
 
     re_ = sub.add_parser("research")
     rsub = re_.add_subparsers(dest="research_cmd", required=True)
@@ -951,6 +1628,33 @@ def build_parser() -> argparse.ArgumentParser:
     ac.add_argument("path", nargs="?", default="")
     ac.add_argument("--out", default="")
     ac.set_defaults(fn=cmd_audit_code)
+
+    sk = sub.add_parser("skills", help="list markdown/JSON skills available to the planner")
+    sksub = sk.add_subparsers(dest="skills_cmd", required=True)
+    skl = sksub.add_parser("list")
+    skl.add_argument("--json", action="store_true")
+    skl.set_defaults(fn=cmd_skills)
+    sk.set_defaults(fn=cmd_skills, skills_cmd="list", json=False)
+
+    mem = sub.add_parser("memory", help="shared per-target/project memory (untrusted data)")
+    msub2 = mem.add_subparsers(dest="memory_cmd", required=True)
+    ml = msub2.add_parser("list"); ml.add_argument("--scope", default=""); ml.add_argument("--limit", type=int, default=100); ml.add_argument("--json", action="store_true"); ml.set_defaults(fn=cmd_memory)
+    ms = msub2.add_parser("search"); ms.add_argument("query"); ms.add_argument("--scope", default=""); ms.add_argument("--limit", type=int, default=10); ms.add_argument("--json", action="store_true"); ms.set_defaults(fn=cmd_memory)
+    ma = msub2.add_parser("add"); ma.add_argument("text"); ma.add_argument("--scope", default="project"); ma.add_argument("--key", default=""); ma.set_defaults(fn=cmd_memory)
+    mc = msub2.add_parser("compact"); mc.add_argument("--keep", type=int, default=200); mc.set_defaults(fn=cmd_memory)
+    mem.set_defaults(fn=cmd_memory, memory_cmd="list", scope="", limit=100, json=False)
+
+    mcpp = sub.add_parser("mcp", help="inspect/call approval-gated MCP tool providers")
+    mcpsub = mcpp.add_subparsers(dest="mcp_cmd", required=True)
+    mcpl = mcpsub.add_parser("servers", aliases=["list"]); mcpl.add_argument("--json", action="store_true"); mcpl.set_defaults(fn=cmd_mcp)
+    mcpt = mcpsub.add_parser("tools"); mcpt.add_argument("server"); mcpt.add_argument("--approved", action="store_true"); mcpt.add_argument("--task", default=""); mcpt.add_argument("--assessment", default=""); mcpt.set_defaults(fn=cmd_mcp)
+    mcpc = mcpsub.add_parser("call"); mcpc.add_argument("server"); mcpc.add_argument("tool"); mcpc.add_argument("--arguments", default="{}"); mcpc.add_argument("--approved", action="store_true"); mcpc.add_argument("--approval-id", default=""); mcpc.add_argument("--task", default=""); mcpc.add_argument("--assessment", default=""); mcpc.set_defaults(fn=cmd_mcp)
+    mcpp.set_defaults(fn=cmd_mcp, mcp_cmd="servers", json=False)
+
+    plg = sub.add_parser("plugins", help="list worker plugin entry points (disabled by default)")
+    plgsub = plg.add_subparsers(dest="plugins_cmd", required=True)
+    plgl = plgsub.add_parser("list"); plgl.add_argument("--json", action="store_true"); plgl.set_defaults(fn=cmd_plugins)
+    plg.set_defaults(fn=cmd_plugins, plugins_cmd="list", json=False)
 
     db = sub.add_parser("dashboard")
     db.add_argument("--host", default="127.0.0.1"); db.add_argument("--port", type=int, default=8765)

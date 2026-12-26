@@ -79,7 +79,13 @@ const S = {
   wsPath: '',
   wsFile: '',
   tools: null,
+  portableTools: null,
   stats: null,
+  planner: null,
+  plannerList: [],
+  traces: [],
+  traffic: [],
+  extensions: null,
   pending: null,
 };
 
@@ -976,7 +982,7 @@ function findingDetailHtml(f) {
     <div class="finding-detail">
       <h4>Details</h4>
       <div class="stack" style="gap:4px">${metaRows.join('')}</div>
-      ${f.assessment_id ? `<div class="msg-actions"><button class="btn btn-sm" data-open-report="${esc(f.assessment_id)}">Open full report ↗</button><button class="btn btn-sm" data-open-tasks="${esc(f.assessment_id)}">Task timeline</button></div>` : ''}
+      ${f.assessment_id ? `<div class="msg-actions"><button class="btn btn-sm" data-open-report="${esc(f.assessment_id)}">Open full report ↗</button><button class="btn btn-sm" data-open-tasks="${esc(f.assessment_id)}">Task timeline</button>${f.id ? `<button class="btn btn-sm" data-open-evidence="${esc(f.id)}">Evidence replay</button>` : ''}</div>` : ''}
     </div>
   </div>`;
 }
@@ -1031,7 +1037,8 @@ function renderFindings() {
       <td><span class="asset-cell">${esc(x.asset || '')}</span></td>
       <td>${statusBadge(x.validation_status)}</td>
       <td><code>${esc(x.assessment_id || '')}</code><div class="finding-sub">${esc((x.assessment_objective || '').slice(0, 60))}</div></td>
-      <td><button class="btn btn-sm" data-open-report="${esc(x.assessment_id || '')}">Report ↗</button></td>
+      <td><button class="btn btn-sm" data-open-report="${esc(x.assessment_id || '')}">Report ↗</button>
+          <button class="btn btn-sm" data-open-evidence="${esc(x.id || '')}">Evidence</button></td>
     </tr>
     <tr class="detail-row" hidden><td colspan="7">${findingDetailHtml(x)}</td></tr>`;
   }).join('');
@@ -1942,6 +1949,7 @@ async function loadToolsPage() {
     if (r) r.textContent = S.state.workspace || '';
   }
   await loadTools();
+  await loadPortableTools();
   await loadWorkspace(S.wsPath || '');
 }
 
@@ -1998,8 +2006,264 @@ async function loadStats() {
   } catch (e) { toast('Could not load stats: ' + e.message, true); }
 }
 
+/* ------------------------------ autonomy page ------------------------------ */
+function renderAutonomy() {
+  const d = S.planner;
+  const empty = $('#autonomy-empty');
+  const body = $('#autonomy-body');
+  if (!d) {
+    if (empty) empty.hidden = false;
+    if (body) body.hidden = true;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  if (body) body.hidden = false;
+  const a = d.assessment || {};
+  const p = d.payload || {};
+  const g = d.graph || {nodes: [], edges: []};
+  const sum = $('#autonomy-summary');
+  if (sum) {
+    sum.innerHTML = `<div><b>${esc(a.objective || '')}</b> ${statusBadge(a.status)}</div>
+      <div style="margin-top:6px">planner stop: <code>${esc(p.stop_reason || '—')}</code> · wake-ups <b>${p.wakeups || 0}</b> · no-progress <b>${p.no_progress || 0}</b>
+      · graph <b>${g.nodes.length}</b> nodes / <b>${g.edges.length}</b> edges · traffic <b>${d.traffic_count || 0}</b> exchanges
+      · intents <b>${JSON.stringify(d.intent_counts || {})}</b></div>`;
+  }
+  const todo = d.todo || [];
+  const tEl = $('#autonomy-todo');
+  if (tEl) tEl.innerHTML = todo.length ? todo.map((t) => `<div class="tl-row">
+      <span class="tl-icon">${t.status === 'done' ? '✓' : t.status === 'failed' ? '!' : t.status === 'running' ? '●' : '○'}</span>
+      <div class="tl-body"><div class="tl-top"><code>${esc(t.step_id)}</code>${statusBadge(t.status)}<span class="tl-right">${esc(t.owner || '')}</span></div>
+      <div class="tl-obj">${esc(t.title || '')}${t.evidence_id ? ' · evidence <code>' + esc(t.evidence_id) + '</code>' : ''}</div></div></div>`).join('')
+    : '<div class="muted small">No todolist steps yet.</div>';
+  const tc = $('#autonomy-todo-count');
+  if (tc) tc.textContent = todo.length ? `(${todo.length})` : '';
+  const b = d.budget;
+  const bEl = $('#autonomy-budget');
+  if (bEl) {
+    const line = (lab, used, cap) => `<div class="small">${esc(lab)}: <b>${fmtNum(used || 0)}</b>${cap ? ' / ' + fmtNum(cap) : ''}</div>`;
+    bEl.innerHTML = b ? `<div class="stack" style="gap:4px">
+        ${line('Turns', b.turns_used, b.max_turns)}${line('Tool calls', b.tool_calls_used, b.max_tool_calls)}
+        ${line('Requests', b.requests_used, b.max_requests)}${line('Tokens', b.tokens_used, b.max_tokens)}
+        <div class="small">Rate: ${esc(b.rate_per_sec || 0)}/s · host concurrency: ${esc(b.host_concurrency || 0)}${b.deadline ? ' · deadline ' + esc(fmtTime(b.deadline)) : ''}</div></div>`
+      : '<div class="muted small">No budget row recorded (legacy assessment or not yet started).</div>';
+  }
+  const gEl = $('#autonomy-graph');
+  if (gEl) {
+    const nodeById = {};
+    g.nodes.forEach((n) => { nodeById[n.id] = n; });
+    const nodes = g.nodes.slice(0, 80).map((n) => `<div class="small"><code>${esc(n.id)}</code> ${esc(n.kind)} · ${esc(n.target || '')} · ${esc(n.node_key || '')}</div>`).join('');
+    const edges = g.edges.slice(0, 120).map((e) => `<div class="small muted">${esc(e.src)} → ${esc(e.dst)} <b>${esc(e.relation)}</b>${e.evidence_id ? ' [' + esc(e.evidence_id) + ']' : ''}</div>`).join('');
+    gEl.innerHTML = (nodes || '<div class="muted small">No graph nodes yet.</div>') +
+      (edges ? '<div style="margin-top:8px">' + edges + '</div>' : '');
+  }
+  const gc = $('#autonomy-graph-count');
+  if (gc) gc.textContent = `(${g.nodes.length} nodes · ${g.edges.length} edges)`;
+  const intents = d.intents || [];
+  const iEl = $('#autonomy-intents');
+  if (iEl) iEl.innerHTML = intents.length ? `<div class="table-card flat"><table class="data-table"><thead><tr><th>Intent</th><th>Kind</th><th>Status</th><th>Target</th><th>Objective</th></tr></thead><tbody>` +
+    intents.slice(0, 80).map((i) => `<tr><td><code>${esc(i.id)}</code></td><td>${esc(i.kind)}</td><td>${statusBadge(i.status)}</td><td>${esc(i.target || '')}</td><td>${esc((i.objective || '').slice(0, 100))}</td></tr>`).join('') +
+    '</tbody></table></div>' : '<div class="muted small">No intents yet.</div>';
+  const approvals = d.approvals || [];
+  const apEl = $('#autonomy-approvals');
+  if (apEl) apEl.innerHTML = approvals.length ? approvals.map((ap) => `<div class="tl-row">
+      <span class="tl-icon">${ap.status === 'approved' ? '✓' : ap.status === 'denied' ? '✕' : '?'}</span>
+      <div class="tl-body"><div class="tl-top"><code>${esc(ap.id)}</code>${statusBadge(ap.status)}<span class="tl-right">${esc(ap.tool || '')}</span></div>
+      <div class="tl-obj"><code>${esc((ap.argv || []).join(' '))}</code> — ${esc(ap.reason || '')}</div>
+      ${ap.status === 'pending' ? `<div class="msg-actions"><button class="btn btn-sm" data-approval-id="${esc(ap.id)}" data-decision="approved">Approve</button><button class="btn btn-sm btn-danger" data-approval-id="${esc(ap.id)}" data-decision="denied">Deny</button></div>` : ''}
+      </div></div>`).join('') : '<div class="muted small">No approvals recorded.</div>';
+  const findings = d.findings || [];
+  const fEl = $('#autonomy-findings');
+  if (fEl) fEl.innerHTML = findings.length ? findings.map((f) => `<div class="mini-finding">${sevBadge(f.severity)}
+      <div style="min-width:0"><div class="finding-title">${esc(f.title || '')}</div>
+      <div class="finding-sub"><code>${esc(f.id || '')}</code> · lifecycle ${esc(f.status || '—')} · retest ${esc(f.retest_state || '—')} · ${esc(f.asset || '')}</div>
+      <div class="msg-actions"><button class="btn btn-sm" data-open-evidence="${esc(f.id || '')}">Evidence</button><button class="btn btn-sm" data-retest-fid="${esc(f.id || '')}">Retest</button></div></div></div>`).join('')
+    : '<div class="muted small">No findings recorded.</div>';
+  const denials = d.egress_denials || [];
+  const dEl = $('#autonomy-denials');
+  if (dEl) dEl.innerHTML = denials.length ? denials.slice(0, 60).map((r) => `<div class="small"><code>${esc(r.host)}:${esc(r.port || 0)}</code> — ${esc(r.reason || '')}</div>`).join('')
+    : '<div class="muted small">No egress denials.</div>';
+}
+
+async function loadAutonomyList() {
+  try {
+    const data = await api('/api/planner?limit=50');
+    S.plannerList = data.planner || [];
+    const sel = $('#autonomy-assessment');
+    if (sel) {
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">Select assessment…</option>' + S.plannerList.map((a) =>
+        `<option value="${esc(a.id)}">${esc(a.id)} — ${esc((a.objective || '').slice(0, 70))}</option>`).join('');
+      if (cur && S.plannerList.some((a) => a.id === cur)) sel.value = cur;
+    }
+    const selAid = sel ? sel.value : '';
+    if (selAid) await loadAutonomy(selAid);
+    else { S.planner = null; renderAutonomy(); }
+  } catch (e) { toast('Could not load planner list: ' + e.message, true); }
+}
+
+async function loadAutonomy(aid) {
+  if (!aid) { S.planner = null; renderAutonomy(); return; }
+  try {
+    S.planner = await api('/api/planner/' + encodeURIComponent(aid));
+    renderAutonomy();
+  } catch (e) { toast('Could not load planner state: ' + e.message, true); }
+}
+
+/* ------------------------------ traces & traffic ------------------------------ */
+function renderTraces() {
+  const body = $('#traces-body');
+  const empty = $('#traces-empty');
+  if (body) {
+    body.innerHTML = S.traces.map((t) => `<tr>
+      <td><code>${esc(t.id)}</code></td><td>${esc(fmtTime(t.start_ts))}</td><td>${esc(t.kind || '')}</td>
+      <td>${esc(t.worker || '')} / <code>${esc(t.tool || '')}</code></td>
+      <td style="word-break:break-word">${esc((t.target || '').slice(0, 120))}</td>
+      <td>${statusBadge(t.status)}</td>
+      <td style="word-break:break-word">${esc((t.preview || '').replace(/\s+/g, ' ').slice(0, 180))}</td></tr>`).join('');
+  }
+  if (empty) empty.hidden = S.traces.length > 0;
+  const tb = $('#traffic-body');
+  if (tb) {
+    tb.innerHTML = S.traffic.length ? S.traffic.map((x) => `<tr>
+      <td><code>${esc(x.id)}</code></td><td>${esc(fmtTime(x.created))}</td><td>${esc(x.method || '')}</td>
+      <td>${esc(x.status || 0)}</td><td style="word-break:break-word">${esc(x.url || '')}</td>
+      <td><code>${esc(x.trace_id || '-')}</code></td>
+      <td><button class="btn btn-sm" data-traffic-id="${esc(x.id)}">View</button></td></tr>`).join('')
+      : '<tr><td colspan="7" class="muted small">No captured HTTP exchanges yet.</td></tr>';
+  }
+}
+
+async function loadTraffic(aid) {
+  try {
+    const data = await api('/api/traffic?limit=100' + (aid ? '&assessment=' + encodeURIComponent(aid) : ''));
+    S.traffic = data.exchanges || [];
+    renderTraces();
+  } catch (e) { toast('Could not load traffic: ' + e.message, true); }
+}
+
+async function loadTraces() {
+  const q = ($('#trace-query') && $('#trace-query').value || '').trim();
+  const aid = ($('#trace-assessment') && $('#trace-assessment').value || '').trim();
+  const kind = ($('#trace-kind') && $('#trace-kind').value || '').trim();
+  try {
+    const params = new URLSearchParams({limit: '150'});
+    if (q) params.set('query', q);
+    if (aid) params.set('assessment', aid);
+    if (kind) params.set('kind', kind);
+    const data = await api('/api/traces?' + params.toString());
+    S.traces = data.traces || [];
+    await loadTraffic(aid);
+    renderTraces();
+  } catch (e) { toast('Could not load traces: ' + e.message, true); }
+}
+
+async function showTrafficDetail(id) {
+  const card = $('#traffic-detail-card');
+  const box = $('#traffic-detail');
+  const lab = $('#traffic-detail-id');
+  if (!box) return;
+  try {
+    const ex = await api('/api/traffic/' + encodeURIComponent(id));
+    if (card) card.hidden = false;
+    if (lab) lab.textContent = ex.id || id;
+    const hdr = (h) => JSON.stringify(h || {}, null, 2);
+    box.innerHTML = `<div class="small"><b>${esc(ex.method)} ${esc(ex.url)}</b> → HTTP ${esc(ex.status)} · ${esc(ex.duration_ms || 0)} ms · source ${esc(ex.source || '')}</div>
+      <h4>Request headers</h4><pre class="pre-box">${esc(hdr(ex.req_headers))}</pre>
+      <h4>Request body</h4><pre class="pre-box">${esc(ex.req_body || '')}</pre>
+      <h4>Response headers</h4><pre class="pre-box">${esc(hdr(ex.resp_headers))}</pre>
+      <h4>Response body</h4><pre class="pre-box">${esc(ex.resp_body || '')}</pre>`;
+  } catch (e) { toast('Could not load exchange: ' + e.message, true); }
+}
+
+/* ------------------------------ extensions page ------------------------------ */
+function renderExtensions() {
+  const d = S.extensions;
+  if (!d) return;
+  const skills = d.skills || [];
+  const sk = $('#ext-skills');
+  if (sk) sk.innerHTML = skills.length ? skills.map((s) => `<div class="mini-finding"><span class="tag">skill</span>
+      <div style="min-width:0"><div class="finding-title">${esc(s.name)}</div>
+      <div class="finding-sub">${esc(s.description || '')}${s.always ? ' · always' : ''}${s.tools && s.tools.length ? ' · tools: ' + esc(s.tools.join(', ')) : ''}${s.targets && s.targets.length ? ' · targets: ' + esc(s.targets.join(', ')) : ''}</div></div></div>`).join('')
+    : '<div class="muted small">No skills loaded. Drop markdown/JSON skill files in a skills directory (see AGENTIC_KALI_SKILLS_DIR).</div>';
+  const sd = $('#ext-skill-dirs');
+  if (sd) sd.textContent = (d.skill_dirs || []).join(' · ');
+  const mcp = d.mcp_servers || [];
+  const me = $('#ext-mcp');
+  if (me) me.innerHTML = mcp.length ? mcp.map((m) => `<div class="mini-finding"><span class="tag">${esc(m.transport)}</span>
+      <div style="min-width:0"><div class="finding-title">${esc(m.name)}</div>
+      <div class="finding-sub">${esc(m.description || '')}${m.url ? ' · ' + esc(m.url) : ''}${m.command ? ' · ' + esc(m.command) : ''}${m.allowed_tools && m.allowed_tools.length ? ' · allowed: ' + esc(m.allowed_tools.join(', ')) : ''}</div></div></div>`).join('')
+    : '<div class="muted small">No MCP servers configured. Every MCP tool call requires an exact-argv approval decision.</div>';
+  const plugins = d.plugins || [];
+  const ps = $('#ext-plugins-state');
+  if (ps) ps.textContent = d.plugins_enabled ? 'enabled' : 'disabled by default (AGENTIC_KALI_ENABLE_PLUGINS=1)';
+  const pe = $('#ext-plugins');
+  if (pe) pe.innerHTML = plugins.length ? plugins.map((p) => `<div class="small"><code>${esc(p.name)}</code> — ${esc(p.value)}</div>`).join('')
+    : '<div class="muted small">No worker plugin entry points installed in group <code>agentic_kali.workers</code>.</div>';
+  const mem = d.memory || [];
+  const ml = $('#ext-memory');
+  if (ml) ml.innerHTML = mem.length ? `<div class="table-card flat"><table class="data-table"><thead><tr><th>ID</th><th>Scope</th><th>Key</th><th>Note</th></tr></thead><tbody>` +
+    mem.slice(0, 80).map((m) => `<tr><td><code>${esc(m.id || '')}</code></td><td>${esc(m.scope || '')}</td><td>${esc(m.mem_key || '')}</td><td style="word-break:break-word">${esc((m.content || '').slice(0, 240))}</td></tr>`).join('') +
+    '</tbody></table></div>' : '<div class="muted small">No shared memory notes yet.</div>';
+}
+
+async function loadExtensions() {
+  try {
+    S.extensions = await api('/api/extensions');
+    renderExtensions();
+  } catch (e) { toast('Could not load extensions: ' + e.message, true); }
+}
+
+/* ------------------------------ portable tool manager ------------------------------ */
+async function loadPortableTools() {
+  const q = ($('#portable-search') && $('#portable-search').value || '').trim();
+  try {
+    const data = await api('/api/tools/portable' + (q ? '?query=' + encodeURIComponent(q) : ''));
+    S.portableTools = data;
+    const mh = $('#portable-manifest-hash');
+    if (mh) mh.textContent = data.manifest_sha256 ? ' manifest ' + data.manifest_sha256.slice(0, 12) : '';
+    const body = $('#portable-tools-body');
+    if (body) {
+      const rows = data.tools || [];
+      body.innerHTML = rows.length ? rows.map((t) => {
+        const state = t.installed_portable ? 'portable' : (t.installed ? 'system' : (t.installable ? 'installable' : 'unpinned'));
+        return `<tr><td><b>${esc(t.name)}</b><div class="finding-sub">${esc(t.description || '')}</div></td>
+          <td>${statusBadge(state)}</td><td>${esc(t.version || '—')}</td><td>${esc(t.trust_tier || '')}</td>
+          <td><code>${esc(t.binary || '')}</code></td>
+          <td>${t.installed_portable
+            ? `<button class="btn btn-sm" data-portable-verify="${esc(t.name)}">Verify</button> <button class="btn btn-sm btn-danger" data-portable-remove="${esc(t.name)}">Remove</button>`
+            : (t.installable ? `<button class="btn btn-sm" data-portable-install="${esc(t.name)}">Install</button>` : '<span class="muted small">needs pin</span>')}</td></tr>`;
+      }).join('') : '<tr><td colspan="6" class="muted small">No portable manifest entries matched.</td></tr>';
+    }
+  } catch (e) { toast('Could not load portable tools: ' + e.message, true); }
+}
+
+function showPortableResult(obj) {
+  const pre = $('#portable-result');
+  if (!pre) return;
+  pre.hidden = false;
+  pre.textContent = JSON.stringify(obj, null, 2);
+}
+
+async function portableAction(kind, name) {
+  try {
+    let res;
+    if (kind === 'install') {
+      if (!confirm(`Install pinned portable tool "${name}"?\n\nIt will be downloaded over HTTPS from the pinned trusted source, sha256-verified, safely extracted into the managed tools root, and only executed inside the sandbox.`)) return;
+      res = await api('/api/tools/install', {method: 'POST', body: {name, approved: true}});
+    } else if (kind === 'verify') {
+      res = await api('/api/tools/verify', {method: 'POST', body: {name}});
+    } else {
+      if (!confirm(`Remove managed portable tool "${name}" from the tools root?`)) return;
+      res = await api('/api/tools/remove', {method: 'POST', body: {name}});
+    }
+    showPortableResult(res);
+    toast(`Portable tool ${kind}: ${res.status || (res.ok ? 'ok' : 'done')}`);
+    await loadPortableTools();
+  } catch (e) { toast(e.message, true); showPortableResult({error: e.message}); }
+}
+
 /* ------------------------------ navigation ------------------------------ */
-const VIEWS = ['chat', 'tasks', 'findings', 'sessions', 'models', 'tools', 'stats'];
+const VIEWS = ['chat', 'tasks', 'findings', 'sessions', 'models', 'tools', 'autonomy', 'traces', 'extensions', 'stats'];
 function setView(view, replace = false) {
   if (!VIEWS.includes(view)) view = 'chat';
   S.route = view;
@@ -2013,11 +2277,17 @@ function setView(view, replace = false) {
   if (view === 'sessions') loadSessionsPage();
   if (view === 'models') loadModels(false);
   if (view === 'tools') loadToolsPage();
+  if (view === 'autonomy') loadAutonomyList();
+  if (view === 'traces') loadTraces();
+  if (view === 'extensions') loadExtensions();
   if (view === 'stats') loadStats();
 }
 
 window.openReport = (aid) => {
   if (aid) window.open('/api/report/' + encodeURIComponent(aid) + '?format=html', '_blank');
+};
+window.openEvidence = (fid) => {
+  if (fid) window.open('/findings/' + encodeURIComponent(fid) + '/evidence', '_blank');
 };
 window.openFindingsFor = (aid) => {
   S.findingFilter.aid = aid || '';
@@ -2122,6 +2392,8 @@ function bindGlobalUI() {
     if (f) { ev.preventDefault(); ev.stopPropagation(); window.openFindingsFor(f.dataset.openFindings); return; }
     const t = ev.target.closest('[data-open-tasks]');
     if (t) { ev.preventDefault(); ev.stopPropagation(); window.openTasksFor(t.dataset.openTasks); return; }
+    const evb = ev.target.closest('[data-open-evidence]');
+    if (evb) { ev.preventDefault(); ev.stopPropagation(); window.openEvidence(evb.dataset.openEvidence); return; }
     // copy button on fenced code blocks
     const cp = ev.target.closest('.md-copy');
     if (cp) {
@@ -2384,6 +2656,77 @@ function bindGlobalUI() {
   if (shc) shc.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); doShell(); } });
   const rs = $('#btn-refresh-stats');
   if (rs) rs.addEventListener('click', loadStats);
+  // autonomy / traces / extensions / portable tools
+  const ra = $('#btn-refresh-autonomy');
+  if (ra) ra.addEventListener('click', loadAutonomyList);
+  const asel = $('#autonomy-assessment');
+  if (asel) asel.addEventListener('change', () => loadAutonomy(asel.value));
+  const rt2 = $('#btn-refresh-traces');
+  if (rt2) rt2.addEventListener('click', loadTraces);
+  const bst = $('#btn-search-traces');
+  if (bst) bst.addEventListener('click', loadTraces);
+  const tq = $('#trace-query');
+  if (tq) tq.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadTraces(); } });
+  const rex = $('#btn-refresh-extensions');
+  if (rex) rex.addEventListener('click', loadExtensions);
+  const psearch = $('#btn-portable-refresh');
+  if (psearch) psearch.addEventListener('click', loadPortableTools);
+  const pq = $('#portable-search');
+  if (pq) pq.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadPortableTools(); } });
+  const memAdd = $('#btn-mem-add');
+  if (memAdd) memAdd.addEventListener('click', async () => {
+    const text = ($('#mem-text') && $('#mem-text').value || '').trim();
+    if (!text) { toast('Enter a memory note', true); return; }
+    try {
+      await api('/api/memory', {method: 'POST', body: {text, scope: ($('#mem-scope') && $('#mem-scope').value) || 'project', key: ($('#mem-key') && $('#mem-key').value) || ''}});
+      if ($('#mem-text')) $('#mem-text').value = '';
+      toast('Memory note saved');
+      await loadExtensions();
+    } catch (e) { toast(e.message, true); }
+  });
+  const memCompact = $('#btn-mem-compact');
+  if (memCompact) memCompact.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/memory/compact', {method: 'POST', body: {keep_per_scope: 200}});
+      toast('Memory compacted: removed ' + (res.removed || 0));
+      await loadExtensions();
+    } catch (e) { toast(e.message, true); }
+  });
+  document.addEventListener('click', async (ev) => {
+    const ap = ev.target.closest('[data-approval-id]');
+    if (ap) {
+      ev.preventDefault();
+      const decision = ap.dataset.decision;
+      try {
+        await api('/api/approvals/decide', {method: 'POST', body: {id: ap.dataset.approvalId, decision}});
+        toast('Approval ' + decision);
+        if ($('#autonomy-assessment') && $('#autonomy-assessment').value) await loadAutonomy($('#autonomy-assessment').value);
+      } catch (e) { toast(e.message, true); }
+      return;
+    }
+    const tr = ev.target.closest('[data-traffic-id]');
+    if (tr) { ev.preventDefault(); await showTrafficDetail(tr.dataset.trafficId); return; }
+    const pi = ev.target.closest('[data-portable-install]');
+    if (pi) { ev.preventDefault(); await portableAction('install', pi.dataset.portableInstall); return; }
+    const pv = ev.target.closest('[data-portable-verify]');
+    if (pv) { ev.preventDefault(); await portableAction('verify', pv.dataset.portableVerify); return; }
+    const pr = ev.target.closest('[data-portable-remove]');
+    if (pr) { ev.preventDefault(); await portableAction('remove', pr.dataset.portableRemove); return; }
+    const rf = ev.target.closest('[data-retest-fid]');
+    if (rf) {
+      ev.preventDefault();
+      const fid = rf.dataset.retestFid;
+      if (!fid || !confirm('Replay the bound proof for finding ' + fid + ' and update its lifecycle?')) return;
+      rf.disabled = true;
+      try {
+        const res = await api('/api/findings/' + encodeURIComponent(fid) + '/retest', {method: 'POST', body: {}});
+        toast('Retest: ' + (res.retest_state || res.status || 'done'));
+        if ($('#autonomy-assessment') && $('#autonomy-assessment').value) await loadAutonomy($('#autonomy-assessment').value);
+      } catch (e) { toast(e.message, true); }
+      finally { rf.disabled = false; }
+      return;
+    }
+  });
 }
 
 async function doWebsearch() {

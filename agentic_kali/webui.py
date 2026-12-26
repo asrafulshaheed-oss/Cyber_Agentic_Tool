@@ -12,6 +12,7 @@ never trusted for authorization).
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import json
 import os
 import re
@@ -890,7 +891,7 @@ class WebUIService:
         a = self.store.get_assessment(aid)
         if not a:
             raise KeyError("assessment not found")
-        findings = self.store.list_findings(aid)
+        findings = self.store.finding_records(aid, include_suspected=True)
         evidence = self.store.list_evidence(aid)
         tasks = self.store.list_tasks(aid)
         report = build_report({"id": aid, "objective": a.get("objective", ""),
@@ -942,12 +943,12 @@ class WebUIService:
             a = self.store.get_assessment(aid)
             if not a:
                 raise KeyError("assessment not found")
-            for f in self.store.list_findings(aid):
+            for f in self.store.finding_records(aid, include_suspected=True):
                 findings.append({**f, "assessment_id": aid, "assessment_objective": a.get("objective", ""),
                                  "assessment_created": a.get("created")})
         else:
             for a in self.store.list_assessments(30):
-                for f in self.store.list_findings(a["id"]):
+                for f in self.store.finding_records(a["id"], include_suspected=True):
                     findings.append({**f, "assessment_id": a["id"],
                                      "assessment_objective": a.get("objective", ""),
                                      "assessment_created": a.get("created")})
@@ -986,6 +987,262 @@ class WebUIService:
             "workspace": str(self.settings.root),
             "todos": todos if isinstance(todos, list) else [],
         }
+
+    # -- autonomy: planner state, graph, todolist, traces, traffic, approvals
+    def planner_list(self, limit: int = 20) -> list[dict]:
+        from .planner_loop import planner_task_id
+        out = []
+        for r in self.store.list_assessments(int(limit)):
+            prow = self.store.get_task(planner_task_id(r["id"])) or {}
+            payload = {}
+            try:
+                payload = json.loads(prow.get("payload_json") or "{}")
+            except Exception:
+                payload = {}
+            out.append({**r, "stop_reason": payload.get("stop_reason", ""),
+                        "wakeups": payload.get("wakeups", 0),
+                        "no_progress": payload.get("no_progress", 0)})
+        return out
+
+    def planner_state(self, aid: str) -> dict:
+        from .planner_loop import planner_task_id
+        a = self.store.get_assessment(aid)
+        if not a:
+            raise KeyError("assessment not found")
+        ptid = planner_task_id(aid)
+        prow = self.store.get_task(ptid) or {}
+        payload = {}
+        try:
+            payload = json.loads(prow.get("payload_json") or "{}")
+        except Exception:
+            payload = {}
+        return {
+            "assessment": a, "planner_task": prow, "payload": payload,
+            "graph": self.store.graph(aid),
+            "assets": self.store.list_assets(limit=300),
+            "todo": self.store.list_todo(ptid),
+            "intents": self.store.list_intents(ptid, limit=200),
+            "intent_counts": self.store.intent_counts(ptid),
+            "budget": self.store.get_budget(ptid),
+            "traces": self.store.list_traces(aid, limit=100),
+            "approvals": self.store.list_approvals(task_id=ptid, limit=100),
+            "findings": self.store.finding_records(aid, include_suspected=True),
+            "egress_denials": self.store.list_egress_denials(aid, limit=100),
+            "traffic_count": len(self.store.list_exchanges(aid, limit=500)),
+        }
+
+    def traces(self, aid: str = "", query: str = "", kind: str = "",
+               limit: int = 100) -> list[dict]:
+        aid_ = aid or None
+        if (query or "").strip():
+            rows = self.store.search_traces(query.strip(), aid=aid_, limit=int(limit))
+        else:
+            rows = self.store.list_traces(aid_, limit=int(limit))
+        if kind:
+            rows = [r for r in rows if (r.get("kind") or "") == kind]
+        return rows
+
+    def traffic(self, aid: str = "", task_id: str = "", limit: int = 100) -> list[dict]:
+        return self.store.list_exchanges(aid or None, limit=int(limit), task_id=task_id or None)
+
+    def traffic_detail(self, exchange_id: str) -> dict:
+        traffic = getattr(self.root_ctx, "traffic", None)
+        if traffic is None:
+            ex = self.store.get_exchange(exchange_id)
+            if not ex:
+                raise KeyError("exchange not found")
+            return {"exchange": ex}
+        return traffic.exchange_full(exchange_id)
+
+    def approvals(self, status: str = "", task_id: str = "", limit: int = 200) -> list[dict]:
+        return self.store.list_approvals(status=status or None, task_id=task_id or None,
+                                         limit=int(limit))
+
+    def decide_approval(self, approval_id: str, decision: str) -> dict:
+        if decision not in ("approved", "denied"):
+            raise ValueError("decision must be 'approved' or 'denied'")
+        return self.store.decide_approval(approval_id, decision, actor="gui")
+
+    def evidence_replay(self, finding_id: str) -> dict:
+        """Full captured request/response pairs bound to a finding (masked at write time)."""
+        f = self.store.get_finding(finding_id)
+        if not f:
+            raise KeyError("finding not found")
+        links = self.store.finding_evidence(finding_id)
+        traffic = getattr(self.root_ctx, "traffic", None)
+        exchanges: list[dict] = []
+        seen: set[str] = set()
+        for ev in links:
+            trace_id = ev.get("trace_id") or ""
+            if not trace_id:
+                continue
+            for ex in self.store.exchanges_for_trace(trace_id):
+                if ex["id"] in seen:
+                    continue
+                seen.add(ex["id"])
+                full = {}
+                if traffic is not None:
+                    try:
+                        full = traffic.exchange_full(ex["id"])
+                    except Exception:
+                        full = {}
+                exchanges.append({**ex, **{k: full.get(k) for k in
+                                           ("req_body", "resp_body", "req_size", "resp_size") if k in full}})
+        blob = {}
+        try:
+            blob = json.loads(f.get("evidence_json") or "{}") or {}
+        except Exception:
+            blob = {}
+        return {
+            "finding": {**f, "detail": blob.get("detail") or {}},
+            "evidence": links,
+            "exchanges": exchanges,
+            "trace_ids": sorted({ev.get("trace_id") for ev in links if ev.get("trace_id")}),
+            "status": blob.get("status") or f.get("status") or "",
+            "retest_state": f.get("retest_state") or "",
+        }
+
+    def evidence_replay_html(self, finding_id: str) -> str:
+        """Human-verifiable HTML view of the captured proof for a finding."""
+        data = self.evidence_replay(finding_id)
+        f = data["finding"]
+        e = lambda v: html_lib.escape(str(v if v is not None else ""))
+        rows = []
+        for ev in data["evidence"]:
+            rows.append(
+                f"<tr><td><code>{e(ev.get('id'))}</code></td><td>{e(ev.get('kind'))}</td>"
+                f"<td><code>{e(ev.get('trace_id') or '-')}</code></td>"
+                f"<td><code>{e(str(ev.get('sha256') or '')[:16])}</code></td>"
+                f"<td>{e((ev.get('body') or '')[:400])}</td></tr>")
+        ex_blocks = []
+        for ex in data["exchanges"]:
+            req_headers = json.dumps(ex.get("req_headers") or {}, indent=2, sort_keys=True)
+            resp_headers = json.dumps(ex.get("resp_headers") or {}, indent=2, sort_keys=True)
+            ex_blocks.append(
+                f"<div class='exchange'><h3>{e(ex.get('method'))} {e(ex.get('url'))} "
+                f"<span class='status'>{e(ex.get('status'))}</span></h3>"
+                f"<p class='muted'>exchange <code>{e(ex.get('id'))}</code> · trace "
+                f"<code>{e(ex.get('trace_id') or '-')}</code> · {e(ex.get('duration_ms'))} ms</p>"
+                f"<h4>Request headers</h4><pre>{e(req_headers)}</pre>"
+                f"<h4>Request body</h4><pre>{e(ex.get('req_body') or '')}</pre>"
+                f"<h4>Response headers</h4><pre>{e(resp_headers)}</pre>"
+                f"<h4>Response body</h4><pre>{e(ex.get('resp_body') or '')}</pre></div>")
+        if not ex_blocks:
+            ex_blocks.append("<p class='muted'>No captured HTTP exchange is bound to this finding "
+                             "(free-text evidence only — not replayable).</p>")
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            f"<title>Evidence — {e(f.get('title'))}</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#0f1117;color:#e6e8ef;"
+            "margin:0;padding:28px;line-height:1.5}code,pre{font-family:ui-monospace,monospace}"
+            "pre{background:#171a23;border:1px solid #2a2f3d;border-radius:8px;padding:10px;"
+            "overflow:auto;max-height:420px;white-space:pre-wrap;word-break:break-word}"
+            "table{border-collapse:collapse;width:100%;margin:10px 0 22px}"
+            "th,td{border:1px solid #2a2f3d;padding:6px 8px;text-align:left;vertical-align:top;"
+            "font-size:13px;word-break:break-word}th{background:#171a23}.exchange{background:#141824;"
+            "border:1px solid #2a2f3d;border-radius:10px;padding:14px;margin:14px 0}"
+            ".muted{color:#9aa3b5}.status{color:#f59e0b}h1{margin:0 0 6px}h2{margin-top:24px}"
+            "a{color:#8ab4ff}</style></head><body>"
+            f"<h1>{e(f.get('title'))}</h1>"
+            f"<p class='muted'>finding <code>{e(f.get('id'))}</code> · severity {e(f.get('severity'))} "
+            f"· lifecycle {e(data.get('status') or '—')} · retest {e(data.get('retest_state') or '—')} "
+            f"· asset {e(f.get('asset'))}</p>"
+            "<p><a href='javascript:history.back()'>← back</a></p>"
+            "<h2>Bound evidence rows</h2>"
+            "<table><thead><tr><th>Evidence</th><th>Kind</th><th>Trace</th><th>SHA-256</th>"
+            "<th>Preview</th></tr></thead><tbody>"
+            + ("".join(rows) or "<tr><td colspan='5' class='muted'>No evidence rows bound.</td></tr>")
+            + "</tbody></table><h2>Captured request / response (masked at write time)</h2>"
+            + "".join(ex_blocks) + "</body></html>")
+
+    def retest(self, finding_id: str) -> dict:
+        """Replay a finding's bound proof using the persisted assessment scope."""
+        from .traffic import retest_finding
+        f = self.store.get_finding(finding_id)
+        if not f:
+            raise KeyError("finding not found")
+        aid = str(f.get("assessment_id") or "")
+        from .cli import _scope_for_assessment, build_runtime
+        settings, scope, _a = _scope_for_assessment(aid) if aid else (self.settings, Scope(), None)
+        ctx = build_runtime(settings, scope)
+        try:
+            if getattr(ctx, "traffic", None) is None:
+                raise RuntimeError("traffic store unavailable")
+            res = self.run_async(retest_finding(ctx.traffic, ctx, finding_id), timeout=120)
+        finally:
+            try:
+                ctx.store.close()
+            except Exception:
+                pass
+        return {k: v for k, v in res.items() if k != "replays"}
+
+    # -- portable tools + extensibility (skills / memory / MCP / plugins) ---
+    def portable_tools(self, query: str = "") -> dict:
+        tm = getattr(self.root_ctx, "tool_manager", None)
+        if tm is None:
+            return {"tools": [], "installed": [], "manifest_sha256": ""}
+        return {"tools": tm.search(query or ""), "installed": tm.list_installed(),
+                "manifest_sha256": tm.manifest_hash()}
+
+    def install_tool(self, name: str, version: str = "", approved: bool = False,
+                     expected_sha256: str = "", force: bool = False) -> dict:
+        tm = getattr(self.root_ctx, "tool_manager", None)
+        if tm is None:
+            raise RuntimeError("tool manager unavailable")
+        if not approved:
+            raise PermissionError("installing a portable tool requires explicit operator approval")
+        return tm.install(name, version=version or None, approved=True,
+                          expected_sha256=expected_sha256 or "", force=bool(force))
+
+    def verify_tool(self, name: str, version: str = "") -> dict:
+        tm = getattr(self.root_ctx, "tool_manager", None)
+        if tm is None:
+            raise RuntimeError("tool manager unavailable")
+        return tm.verify(name, version=version or None)
+
+    def remove_tool(self, name: str, version: str = "") -> dict:
+        tm = getattr(self.root_ctx, "tool_manager", None)
+        if tm is None:
+            raise RuntimeError("tool manager unavailable")
+        return tm.remove(name, version=version or None)
+
+    def extensions(self) -> dict:
+        from . import extensibility as ex
+        try:
+            skills = ex.load_skills(self.settings)
+        except Exception:
+            skills = []
+        try:
+            mcp_servers = ex.MCPManager(ctx=self.root_ctx).servers()
+        except Exception:
+            mcp_servers = []
+        try:
+            plugins = ex.list_plugin_specs()
+        except Exception:
+            plugins = []
+        return {
+            "skills": [{k: v for k, v in s.items() if k != "prompt"} for s in skills],
+            "memory": self.store.list_memory(limit=200),
+            "mcp_servers": mcp_servers,
+            "plugins": plugins,
+            "plugins_enabled": bool(ex.plugins_enabled(self.settings)),
+            "skill_dirs": [str(p) for p in ex.skill_dirs(self.settings)],
+        }
+
+    def add_memory(self, text: str, scope: str = "project", key: str = "") -> dict:
+        from . import extensibility as ex
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("memory text must not be empty")
+        if len(text) > 8000:
+            raise ValueError("memory text too long (max 8000 chars)")
+        mid = ex.remember(self.store, text, scope=(scope or "project")[:300], key=(key or "")[:200],
+                          source="gui")
+        return {"id": mid, "ok": True}
+
+    def compact_memory(self, keep_per_scope: int = 200) -> dict:
+        from . import extensibility as ex
+        return ex.compact_memory(self.store, keep_per_scope=max(1, int(keep_per_scope or 200)))
 
     # -- tools / workspace / web / shell / stats ---------------------------
     async def _tools(self) -> list[dict]:
@@ -1079,29 +1336,24 @@ class WebUIService:
             raise PermissionError("permission mode is 'ask' — switch to auto/full to run shell commands")
         if _BASH_BLOCK_RE.search(command):
             raise PermissionError("root escalation / destructive system commands are blocked")
-        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "TERM"}
-        env = {k: v for k, v in os.environ.items() if k in allowed}
         t0 = time.monotonic()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "bash", "-lc", command, cwd=str(self.settings.root),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-            out, _ = await asyncio.wait_for(proc.communicate(),
-                                            timeout=float(getattr(self.settings, "tool_timeout", 120)))
-            code = proc.returncode if proc.returncode is not None else -1
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        sbx = getattr(getattr(self.root_ctx, "supervisor", None), "sandbox", None)
+        if sbx is None:
+            raise PermissionError("sandbox unavailable: execution refused")
+        res = await sbx.run_shell(
+            command, timeout=float(getattr(self.settings, "tool_timeout", 120)),
+            cwd_label="gui-shell")
+        if res.timed_out:
             raise ValueError("command timed out")
+        if res.backend == "failed":
+            raise ValueError(f"sandbox execution failed: {res.error}")
         try:
-            self.store.audit("gui", "bash", command[:500])
+            self.store.audit("gui", "bash", f"[{res.backend}] {command[:480]}"[:500])
         except Exception:
             pass
-        text = out[:60000].decode(errors="replace")
-        return {"command": command, "exit_code": code, "output": text,
-                "duration_s": round(time.monotonic() - t0, 2)}
+        text = ((res.stdout or "") + (res.stderr or ""))[:60000]
+        return {"command": command, "exit_code": res.exit_code, "output": text,
+                "duration_s": round(time.monotonic() - t0, 2), "backend": res.backend}
 
     def shell(self, command: str) -> dict:
         return self.run_async(self._shell(command), timeout=150)
@@ -1217,8 +1469,38 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.job(path.split("/", 3)[3]))
             elif path == "/api/assessments":
                 self._json(200, {"assessments": svc.assessments_summary(50)})
+            elif path.startswith("/api/assessments/") and path.endswith("/planner"):
+                aid = path.split("/")[3]
+                self._json(200, svc.planner_state(aid))
             elif path.startswith("/api/assessments/"):
                 self._json(200, svc.assessment_detail(path.split("/", 3)[3]))
+            elif path == "/api/planner":
+                self._json(200, {"planner": svc.planner_list(int(q.get("limit") or 20))})
+            elif path.startswith("/api/planner/"):
+                self._json(200, svc.planner_state(path.split("/", 3)[3]))
+            elif path == "/api/traces":
+                self._json(200, {"traces": svc.traces(
+                    q.get("assessment") or "", q.get("query") or q.get("q") or "",
+                    q.get("kind") or "", int(q.get("limit") or 100))})
+            elif path == "/api/traffic":
+                self._json(200, {"exchanges": svc.traffic(
+                    q.get("assessment") or "", q.get("task") or "", int(q.get("limit") or 100))})
+            elif path.startswith("/api/traffic/"):
+                self._json(200, svc.traffic_detail(path.split("/", 3)[3]))
+            elif path == "/api/approvals":
+                self._json(200, {"approvals": svc.approvals(
+                    q.get("status") or "", q.get("task") or "", int(q.get("limit") or 200))})
+            elif path == "/api/tools/portable":
+                self._json(200, svc.portable_tools(q.get("query") or ""))
+            elif path == "/api/extensions":
+                self._json(200, svc.extensions())
+            elif path.startswith("/api/findings/") and path.endswith("/evidence"):
+                fid = path.split("/")[3]
+                self._json(200, svc.evidence_replay(fid))
+            elif path.startswith("/findings/") and path.endswith("/evidence"):
+                fid = path.split("/")[2]
+                self._send(200, svc.evidence_replay_html(fid).encode("utf-8"),
+                           "text/html; charset=utf-8")
             elif path == "/api/findings":
                 self._json(200, svc.all_findings(q.get("assessment") or None))
             elif path.startswith("/api/report/"):
@@ -1310,6 +1592,30 @@ class _Handler(BaseHTTPRequestHandler):
             elif path.startswith("/api/sessions/") and path.endswith("/rename"):
                 sid = path.split("/")[3]
                 self._json(200, svc.rename_session(sid, str(body.get("title") or "")))
+            elif path == "/api/approvals/decide":
+                self._json(200, svc.decide_approval(
+                    str(body.get("id") or ""), str(body.get("decision") or "")))
+            elif path.startswith("/api/findings/") and path.endswith("/retest"):
+                fid = path.split("/")[3]
+                self._json(200, svc.retest(fid))
+            elif path == "/api/tools/install":
+                self._json(200, svc.install_tool(
+                    str(body.get("name") or ""), str(body.get("version") or ""),
+                    approved=bool(body.get("approved", False)),
+                    expected_sha256=str(body.get("expected_sha256") or ""),
+                    force=bool(body.get("force", False))))
+            elif path == "/api/tools/verify":
+                self._json(200, svc.verify_tool(str(body.get("name") or ""),
+                                                str(body.get("version") or "")))
+            elif path == "/api/tools/remove":
+                self._json(200, svc.remove_tool(str(body.get("name") or ""),
+                                                str(body.get("version") or "")))
+            elif path == "/api/memory":
+                self._json(200, svc.add_memory(
+                    str(body.get("text") or ""), str(body.get("scope") or "project"),
+                    str(body.get("key") or "")))
+            elif path == "/api/memory/compact":
+                self._json(200, svc.compact_memory(int(body.get("keep_per_scope") or 200)))
             else:
                 self._error(404, "not found")
         except KeyError as e:

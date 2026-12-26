@@ -176,6 +176,8 @@ class WebSecEngine:
         self.ctx = ctx
         self.settings = ctx.settings
         self._emit_cb = emit
+        self.assessment_id = ""
+        self.task_id = ""
 
     def emit(self, ev: str, msg: str) -> None:
         if self._emit_cb:
@@ -190,7 +192,13 @@ class WebSecEngine:
                            timeout=min(float(getattr(s, "web_timeout", 12) or 12), 15.0),
                            rate=float(getattr(s, "scan_rate", 8.0) or 8.0),
                            concurrency=max(4, int(getattr(s, "max_parallel", 4) or 4) + 2),
-                           max_body=600_000)
+                           max_body=600_000,
+                           capture=getattr(self.ctx, "traffic", None),
+                           assessment_id=self.assessment_id,
+                           task_id=self.task_id,
+                           egress=getattr(self.ctx, "egress", None),
+                           governor=getattr(self.ctx, "governor", None),
+                           source="websec")
 
     async def _pick_seed(self, url: str) -> tuple[str, HttpSession]:
         raw = (url or "").strip()
@@ -304,6 +312,7 @@ class WebSecEngine:
 
     async def run(self, url: str, assessment_id: str = "") -> dict:
         t0 = time.monotonic()
+        self.assessment_id = assessment_id or ""
         seed, session = await self._pick_seed(url)
         self.emit("web_start", f"{seed} (rate {session.limiter.interval and round(1/session.limiter.interval,1)} req/s)")
         max_pages = max(8, int(getattr(self.settings, "max_pages", 24) or 24))

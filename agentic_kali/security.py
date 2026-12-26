@@ -156,11 +156,25 @@ class PolicyEngine:
 
 
 # --- Untrusted-content framing & redaction ---
-_SECRET_RE = re.compile(r"(?i)(api[_-]?key|password|passwd|secret|token|bearer)\s*[:=]\s*[^\s,;\"']+")
+_SECRET_KEY = (r"(?:api[_-]?key|apikey|password|passwd|pwd|secret|token|bearer|"
+               r"authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+               r"private[_-]?key|session[_-]?id|set-cookie|cookie)")
+_SECRET_RE = re.compile(
+    r"(?i)([\"']?)(" + _SECRET_KEY + r")([\"']?)(\s*[:=]\s*)([\"']?)([^\s,;\"'&}]+)([\"']?)")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{4,}")
+
+
+def _redact_sub(m) -> str:
+    return f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}[REDACTED]{m.group(7)}"
 
 
 def redact(text: str) -> str:
-    return _SECRET_RE.sub(lambda m: m.group(0).split("=")[0].split(":")[0] + "=[REDACTED]", text)
+    if not text:
+        return text
+    # Mask Bearer tokens first: otherwise the generic authorization key=value
+    # rule would replace the "Bearer" word and leave the token exposed.
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    return _SECRET_RE.sub(_redact_sub, text)
 
 
 def wrap_untrusted(kind: str, content: str, max_chars: int = 8000) -> str:

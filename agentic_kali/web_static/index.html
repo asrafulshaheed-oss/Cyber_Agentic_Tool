@@ -44,6 +44,18 @@
         <svg viewBox="0 0 24 24"><path d="M4 7l4 5-4 5M12 17h8"/></svg>
         <span>Tools &amp; Workspace</span>
       </button>
+      <button class="nav-item" data-view="autonomy">
+        <svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg>
+        <span>Autonomy</span>
+      </button>
+      <button class="nav-item" data-view="traces">
+        <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+        <span>Traces &amp; Traffic</span>
+      </button>
+      <button class="nav-item" data-view="extensions">
+        <svg viewBox="0 0 24 24"><path d="M10 4h4v4h-4zM4 10h4v4H4zM16 10h4v4h-4zM10 16h4v4h-4z"/><path d="M10 6H6v4M14 6h4v4M6 14v4h4M18 14v4h-4"/></svg>
+        <span>Extensions</span>
+      </button>
       <div class="nav-group">System</div>
       <button class="nav-item" data-view="models">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>
@@ -303,6 +315,92 @@
         <h3>Installed security tools</h3>
         <div id="tools-meta" class="muted small"></div>
         <div class="tools-grid" id="tools-grid"></div>
+      </div>
+      <div class="card">
+        <h3>Portable tool manager <span class="tag">manifest + sha256 verified</span>
+          <span class="muted small mono" id="portable-manifest-hash"></span></h3>
+        <p class="muted small">System/Kali tools are always preferred. Missing tools can be installed from a pinned manifest entry only after explicit approval; unpinned entries are refused, archives are safely extracted and every installed binary is re-verified before execution inside the sandbox.</p>
+        <div class="inline-form">
+          <input class="input" id="portable-search" placeholder="Search portable manifest (e.g. nuclei, httpx, ffuf)…">
+          <button class="btn" id="btn-portable-refresh">Search</button>
+        </div>
+        <div class="table-card flat"><table class="data-table">
+          <thead><tr><th>Tool</th><th>State</th><th>Version</th><th>Trust</th><th>Binary</th><th>Actions</th></tr></thead>
+          <tbody id="portable-tools-body"></tbody>
+        </table></div>
+        <pre class="pre-box" id="portable-result" hidden></pre>
+      </div>
+    </section>
+
+    <!-- ============ AUTONOMY ============ -->
+    <section class="view" id="view-autonomy">
+      <div class="page-head">
+        <div><h1>Autonomy</h1><p class="subtitle">Closed-loop planner state: exploration graph, todolist, typed intents, budgets, approvals and finding lifecycle</p></div>
+        <div class="head-actions">
+          <select class="input" id="autonomy-assessment"><option value="">Select assessment…</option></select>
+          <button class="btn" id="btn-refresh-autonomy">↻ Refresh</button>
+        </div>
+      </div>
+      <div id="autonomy-empty" class="empty-panel">Select an assessment to inspect its planner state. Run one from Chat, or resume an interrupted task with <code>planner resume &lt;assessment&gt;</code>.</div>
+      <div id="autonomy-body" hidden>
+        <div class="card"><h3>Planner summary</h3><div id="autonomy-summary" class="muted small"></div></div>
+        <div class="two-col">
+          <div class="card"><h3>Todolist <span class="muted small" id="autonomy-todo-count"></span></h3><div id="autonomy-todo"></div></div>
+          <div class="card"><h3>Budget &amp; intent counts</h3><div id="autonomy-budget"></div></div>
+        </div>
+        <div class="card"><h3>Exploration graph <span class="muted small" id="autonomy-graph-count"></span></h3><div id="autonomy-graph"></div></div>
+        <div class="two-col">
+          <div class="card"><h3>Typed intents</h3><div id="autonomy-intents"></div></div>
+          <div class="card"><h3>Human approval queue</h3><div id="autonomy-approvals"></div></div>
+        </div>
+        <div class="two-col">
+          <div class="card"><h3>Finding lifecycle</h3><div id="autonomy-findings"></div></div>
+          <div class="card"><h3>Egress denials</h3><div id="autonomy-denials"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ TRACES & TRAFFIC ============ -->
+    <section class="view" id="view-traces">
+      <div class="page-head">
+        <div><h1>Traces &amp; Traffic</h1><p class="subtitle">Durable execution traces (searchable across workers) and captured HTTP exchanges with masked headers/bodies</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-traces">↻ Refresh</button></div>
+      </div>
+      <div class="filter-row">
+        <input class="input search" id="trace-query" placeholder="Search traces: tool, target, argv, output…">
+        <input class="input" id="trace-assessment" placeholder="assessment id (optional)">
+        <select class="input" id="trace-kind"><option value="">All kinds</option><option value="tool">tool</option><option value="http">http</option><option value="intent">intent</option></select>
+        <button class="btn-dark" id="btn-search-traces">Search</button>
+      </div>
+      <div class="table-card">
+        <table class="data-table"><thead><tr><th>Trace</th><th>When</th><th>Kind</th><th>Worker / tool</th><th>Target</th><th>Status</th><th>Preview</th></tr></thead>
+        <tbody id="traces-body"></tbody></table>
+        <div class="table-empty" id="traces-empty" hidden>No traces recorded yet.</div>
+      </div>
+      <div class="card">
+        <h3>Captured HTTP exchanges</h3>
+        <div class="table-card flat"><table class="data-table"><thead><tr><th>Exchange</th><th>When</th><th>Method</th><th>Status</th><th>URL</th><th>Trace</th><th></th></tr></thead>
+        <tbody id="traffic-body"></tbody></table></div>
+      </div>
+      <div class="card" id="traffic-detail-card" hidden><h3>Exchange detail <span class="muted small" id="traffic-detail-id"></span></h3><div id="traffic-detail"></div></div>
+    </section>
+
+    <!-- ============ EXTENSIONS ============ -->
+    <section class="view" id="view-extensions">
+      <div class="page-head">
+        <div><h1>Extensions</h1><p class="subtitle">Skills, shared memory, MCP servers and worker plugins — all untrusted input is framed as data and gated by approval rules</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-extensions">↻ Refresh</button></div>
+      </div>
+      <div class="two-col">
+        <div class="card"><h3>Skills <span class="muted small" id="ext-skill-dirs"></span></h3><div id="ext-skills"></div></div>
+        <div class="card"><h3>MCP servers</h3><div id="ext-mcp"></div></div>
+      </div>
+      <div class="two-col">
+        <div class="card"><h3>Worker plugins <span class="muted small" id="ext-plugins-state"></span></h3><div id="ext-plugins"></div></div>
+        <div class="card"><h3>Shared memory</h3>
+          <div class="inline-form"><input class="input" id="mem-text" placeholder="Add a project/target note (stored as untrusted data)…"><input class="input compact" id="mem-scope" placeholder="scope" value="project"><input class="input compact" id="mem-key" placeholder="key"><button class="btn-dark" id="btn-mem-add">Add</button><button class="btn" id="btn-mem-compact">Compact</button></div>
+          <div id="ext-memory"></div>
+        </div>
       </div>
     </section>
 

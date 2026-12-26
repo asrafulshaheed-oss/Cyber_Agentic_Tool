@@ -806,7 +806,12 @@ class ChatSession:
                 s = self.ctx.settings
                 sess = HttpSession(self.ctx.scope_manager, url,
                                    timeout=min(float(getattr(s, "web_timeout", 12) or 12), 12.0),
-                                   rate=float(getattr(s, "scan_rate", 8.0) or 8.0), max_body=200_000)
+                                   rate=float(getattr(s, "scan_rate", 8.0) or 8.0), max_body=200_000,
+                                   capture=getattr(self.ctx, "traffic", None),
+                                   assessment_id=self.last_assessment_id or "",
+                                   egress=getattr(self.ctx, "egress", None),
+                                   governor=getattr(self.ctx, "governor", None),
+                                   source="chat-http-probe")
                 r = await sess.request(url, method=method, data=body if isinstance(body, str) else None,
                                        headers=headers, follow=False)
                 hdrs = {k: v for k, v in list((r.headers or {}).items())[:25]}
@@ -846,23 +851,24 @@ class ChatSession:
                 if re.search(r"(?i)(^|[;&|(]\s*)(sudo|su|doas|pkexec|runuser)\b", cmd) or re.search(
                         r"(?i)(rm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)|mkfs(\.|\s|$)|dd\s+if=|shutdown|reboot|halt|poweroff)", cmd):
                     return json.dumps({"error": "blocked by privilege guard (root/destructive command)"})
-                allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER", "TERM"}
-                env = {k: v for k, v in os.environ.items() if k in allowed}
-                proc = await asyncio.create_subprocess_exec(
-                    "bash", "-lc", cmd, cwd=str(self.ctx.settings.root),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-                try:
-                    out, _ = await asyncio.wait_for(proc.communicate(),
-                                                    timeout=float(getattr(self.ctx.settings, "tool_timeout", 120)))
-                except asyncio.TimeoutError:
-                    proc.kill()
+                sup = getattr(self.ctx, "supervisor", None)
+                sbx = getattr(sup, "sandbox", None)
+                if sbx is None:
+                    return json.dumps({"error": "sandbox unavailable: execution refused"})
+                res = await sbx.run_shell(
+                    cmd, timeout=float(getattr(self.ctx.settings, "tool_timeout", 120)),
+                    cwd_label="chat-shell")
+                if res.timed_out:
                     return json.dumps({"error": "command timed out"})
                 try:
-                    self.ctx.store.audit("chat", "tool_shell", cmd[:400])
+                    self.ctx.store.audit("chat", "tool_shell",
+                                         f"[{res.backend}] {cmd[:380]}"[:500])
                 except Exception:
                     pass
-                return json.dumps({"exit_code": proc.returncode,
-                                   "output": out[:8000].decode(errors="replace")})
+                output = (res.stdout or "") + (res.stderr or "")
+                return json.dumps({"exit_code": res.exit_code, "output": output[:8000],
+                                   "backend": res.backend,
+                                   "error": res.error if res.backend == "failed" else ""})
             return json.dumps({"error": f"unknown tool: {name}"})
         except Exception as e:
             return json.dumps({"error": f"{type(e).__name__}: {e}"[:300]})

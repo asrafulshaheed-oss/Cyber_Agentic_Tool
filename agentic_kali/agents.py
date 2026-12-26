@@ -52,7 +52,8 @@ class Context:
     """Shared services for all agents (single store, single supervisor)."""
 
     def __init__(self, *, settings, store, scope_manager, policy, supervisor,
-                 router, research, env_info):
+                 router, research, env_info, traffic=None, egress=None, governor=None,
+                 tool_manager=None, memory=None):
         self.settings = settings
         self.store = store
         self.scope_manager = scope_manager
@@ -62,6 +63,30 @@ class Context:
         self.research = research
         self.env_info = env_info
         self.manifests: dict[str, tools_registry.ToolManifest] = {}
+        # Phase 4 services: scope-derived egress, pacing, traffic capture. Built
+        # lazily here so every runtime (CLI, GUI, chat, audits) gets them.
+        from .egress_guard import EgressGuard, NoiseGovernor
+        from .traffic import TrafficStore
+        if egress is None:
+            egress = EgressGuard(
+                scope_manager,
+                on_denial=lambda host, port, why: store.audit(
+                    "egress", "denied", f"{host}:{port or 0} {why}"[:500]))
+        self.egress = egress
+        if governor is None:
+            rate = float(getattr(getattr(scope_manager, "scope", None),
+                                 "rate_limit_per_sec", 0) or 0) or \
+                float(getattr(settings, "scan_rate", 8.0) or 8.0)
+            governor = NoiseGovernor(rate_per_sec=max(0.2, min(rate, 20.0)),
+                                     concurrency_per_host=2, jitter_s=0.0)
+        self.governor = governor
+        if traffic is None:
+            traffic = TrafficStore(store, settings.db_path.parent / "blobs")
+        self.traffic = traffic
+        self.tool_manager = tool_manager
+        self.memory = memory
+        self.planner = None
+        self.on_event = None
 
 
 async def agent_environment(task, ctx: Context) -> dict:
@@ -91,10 +116,24 @@ async def agent_tool_discovery(task, ctx: Context) -> dict:
                     on_event("install_plan", detail)
         except Exception:
             pass
-    return {"installed": [m.to_dict() for m in manifests if m.installed],
-            "missing": [{"name": m.name, "package": m.distro_package,
-                         "capabilities": m.capabilities} for m in missing],
-            "install_plans": plans}
+    result = {"installed": [m.to_dict() for m in manifests if m.installed],
+              "missing": [{"name": m.name, "package": m.distro_package,
+                           "capabilities": m.capabilities} for m in missing],
+              "install_plans": plans}
+    tm = getattr(ctx, "tool_manager", None)
+    if tm is not None:
+        try:
+            portable = tm.search("")
+            result["portable"] = portable
+            result["portable_installed"] = [p for p in portable if p.get("installed_portable")]
+            result["manifest_sha256"] = tm.manifest_hash()
+            result["portable_installable"] = [p["name"] for p in portable if p.get("installable")]
+        except Exception:
+            result["portable"] = []
+            result["portable_installed"] = []
+            result["manifest_sha256"] = ""
+            result["portable_installable"] = []
+    return result
 
 
 async def agent_research(task, ctx: Context) -> dict:
@@ -106,13 +145,43 @@ async def agent_research(task, ctx: Context) -> dict:
             "context": ctx.research.context_for_model(notes)}
 
 
-async def _run_scoped(ctx: Context, task, argv: list[str], target: str, timeout: float = 90.0):
+def _capture_evidence_for_finding(ctx: Context, aid: str, finding: dict, proof: str = "") -> str:
+    """Return an evidence id backed by a captured HTTP exchange (trace + raw bytes)."""
+    traffic = getattr(ctx, "traffic", None)
+    if not traffic or not aid:
+        return ""
+    try:
+        detail = finding.get("detail") or {}
+        hint = str(detail.get("url") or finding.get("asset") or "")
+        ex_id = traffic.best_exchange_for_finding(aid, hint, proof or "")
+        if not ex_id:
+            return ""
+        return traffic.evidence_from_exchange(ex_id)
+    except Exception:
+        return ""
+
+
+async def _run_scoped(ctx: Context, task, argv: list[str], target: str, timeout: float = 90.0,
+                      tool_names: list[str] | None = None):
     ctx.policy.check_target(target)
     decision = ctx.policy.check_argv(argv)
     if not decision.allowed:
         raise PermissionError(f"policy denied {argv[0]}: {decision.reason}")
     ctx.store.audit(task.agent_type, "exec", " ".join(argv))
-    return await ctx.supervisor.run(argv, timeout=timeout)
+    aid = ""
+    payload = getattr(task, "payload", {}) or {}
+    aid = payload.get("assessment_id", "") or ""
+    trace = {
+        "aid": aid, "task_id": getattr(task, "task_id", "") or "",
+        "worker": getattr(task, "agent_type", "worker") or "worker",
+        "kind": "tool", "tool": argv[0], "target": target,
+        "intent_id": payload.get("intent_id", ""),
+        "parent_trace_id": payload.get("parent_trace_id", ""),
+    }
+    names = tool_names if tool_names is not None else ([argv[0]] if payload.get("tools") is None
+                                                       else list(payload.get("tools") or []))
+    return await ctx.supervisor.run(argv, timeout=timeout, network=True, trace=trace,
+                                    tool_names=names)
 
 
 async def agent_recon(task, ctx: Context) -> dict:
@@ -148,6 +217,7 @@ async def agent_web(task, ctx: Context) -> dict:
     ctx.policy.check_target(url)
     on_event = getattr(ctx, "on_event", None)
     engine = WebSecEngine(ctx, emit=(lambda ev, d: on_event(ev, f"{url}: {d}")) if on_event else None)
+    engine.task_id = getattr(task, "task_id", "") or ""
     res = await engine.run(url, aid)
     scan_ev = ""
     if aid:
@@ -164,8 +234,11 @@ async def agent_web(task, ctx: Context) -> dict:
             f["detail"] = dict(f.get("detail") or {})
         ev = ""
         if aid:
-            ev = ctx.store.add_evidence(aid, "websec-proof", str(f.get("asset") or url)[:300],
-                                        wrap_untrusted("tool", proof or f.get("title", "")))
+            # Prefer evidence backed by the captured request/response (trace + blob).
+            ev = _capture_evidence_for_finding(ctx, aid, f, proof)
+            if not ev:
+                ev = ctx.store.add_evidence(aid, "websec-proof", str(f.get("asset") or url)[:300],
+                                            wrap_untrusted("tool", proof or f.get("title", "")))
         f["evidence_reference"] = ev or scan_ev
         if f.get("validation_status") not in ("potential", "needs-review"):
             f["validation_status"] = "validated"
@@ -224,8 +297,10 @@ async def _persist_engine_result(ctx, aid: str, res: dict, ref: str) -> tuple[li
         f.setdefault("source_tool", "engine")
         ev = ""
         if aid:
-            ev = ctx.store.add_evidence(aid, "proof", str(f.get("asset") or ref)[:300],
-                                        wrap_untrusted("tool", proof or f.get("title", "")))
+            ev = _capture_evidence_for_finding(ctx, aid, f, proof)
+            if not ev:
+                ev = ctx.store.add_evidence(aid, "proof", str(f.get("asset") or ref)[:300],
+                                            wrap_untrusted("tool", proof or f.get("title", "")))
         f["evidence_reference"] = ev or scan_ev
         if f.get("validation_status") not in ("potential", "needs-review"):
             f["validation_status"] = "validated"

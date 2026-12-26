@@ -11,6 +11,36 @@ import json
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _SEV_LABEL = {"critical": "CRITICAL", "high": "HIGH", "medium": "MEDIUM",
               "low": "LOW", "info": "INFO"}
+# A finding reaches the report by default only after the fail-closed lifecycle
+# has verified it with replayable evidence (or a retest has classified it).
+VERIFIED_STATUSES = ("verified", "reported", "retested", "fixed", "still_present", "regressed")
+SUSPECTED_STATUSES = ("suspected", "confirmed")
+
+
+def _finding_status(f: dict) -> str:
+    """Normalise lifecycle status for legacy and lifecycle-aware finding rows."""
+    st = str(f.get("status") or f.get("lifecycle_status") or "").strip().lower()
+    if st:
+        return st
+    if f.get("verified"):
+        return "verified"
+    vs = str(f.get("validation_status") or "").strip().lower()
+    if vs in ("validated", "verified"):
+        return "verified"
+    return "suspected"
+
+
+def _enrich_finding(f: dict) -> dict:
+    out = dict(f)
+    st = _finding_status(f)
+    out["status"] = st
+    out["lifecycle_status"] = st
+    links = f.get("evidence_links") or []
+    if links:
+        out.setdefault("evidence_ids", [str(e.get("id") or e.get("evidence_id") or "")
+                                        for e in links if (e.get("id") or e.get("evidence_id"))])
+        out.setdefault("trace_ids", sorted({str(e.get("trace_id")) for e in links if e.get("trace_id")}))
+    return out
 
 
 def _summary_from_evidence(evidence: list[dict]) -> tuple[str, list[str]]:
@@ -40,15 +70,31 @@ def _metrics_from_tasks(tasks: list[dict]) -> list[dict]:
     return rows
 
 
-def build_report(assessment: dict, findings: list[dict], evidence: list[dict], tasks: list[dict]) -> dict:
+def build_report(assessment: dict, findings: list[dict], evidence: list[dict], tasks: list[dict],
+                 *, include_suspected: bool = False, include_all: bool = False) -> dict:
+    """Build an evidence-backed report.
+
+    Defaults to lifecycle-verified findings only; ``include_suspected=True``
+    opts into suspected/confirmed observations and ``include_all=True`` keeps
+    every row regardless of lifecycle state.
+    """
     summary, next_steps = _summary_from_evidence(evidence)
-    findings = sorted(findings or [], key=lambda f: (
+    all_findings = [_enrich_finding(f) for f in (findings or []) if isinstance(f, dict)]
+    if include_all or include_suspected:
+        kept = all_findings
+    else:
+        kept = [f for f in all_findings if f.get("status") in VERIFIED_STATUSES]
+    excluded = len(all_findings) - len(kept)
+    findings = sorted(kept, key=lambda f: (
         _SEV_ORDER.get(str(f.get("severity", "info")).lower(), 9), -float(f.get("confidence", 0) or 0),
         str(f.get("title", ""))))
     sev_counts: dict[str, int] = {}
+    lifecycle_counts: dict[str, int] = {}
     for f in findings:
         s = str(f.get("severity", "info")).lower()
         sev_counts[s] = sev_counts.get(s, 0) + 1
+        lst = str(f.get("status") or "suspected")
+        lifecycle_counts[lst] = lifecycle_counts.get(lst, 0) + 1
     metrics = _metrics_from_tasks(tasks)
     return {
         "assessment": assessment,
@@ -56,11 +102,15 @@ def build_report(assessment: dict, findings: list[dict], evidence: list[dict], t
         "next_steps": next_steps,
         "findings": findings,
         "severity_counts": sev_counts,
+        "lifecycle_counts": lifecycle_counts,
+        "include_suspected": bool(include_suspected or include_all),
+        "excluded_suspected": excluded,
+        "total_findings_considered": len(all_findings),
         "metrics": metrics,
         "evidence_count": len(evidence or []),
         "task_summary": {s: sum(1 for t in (tasks or []) if t.get("status") == s)
-                         for s in ("completed", "failed", "blocked", "cancelled", "pending")},
-        "tasks": [{"id": t.get("id"), "agent": t.get("agent_type"),
+                         for s in ("completed", "failed", "blocked", "cancelled", "pending", "paused", "running")},
+        "tasks": [{"id": t.get("id") or t.get("task_id"), "agent": t.get("agent_type"),
                    "status": t.get("status"), "objective": t.get("objective")} for t in (tasks or [])],
     }
 
@@ -84,10 +134,19 @@ def to_markdown(report: dict) -> str:
              f"- **Objective:** {a.get('objective', '')}",
              f"- **Status:** {a.get('status', '')}",
              f"- **Findings:** {len(findings)}"]
+    scope_note = "verified findings only"
+    if report.get("include_suspected"):
+        scope_note = "includes suspected/confirmed observations"
+    lines.append(f"- **Report scope:** {scope_note}"
+                 + (f" ({report.get('excluded_suspected')} unverified row(s) excluded)"
+                    if report.get("excluded_suspected") else ""))
     counts = report.get("severity_counts") or {}
     if counts:
         order = ["critical", "high", "medium", "low", "info"]
         lines.append("- **Breakdown:** " + ", ".join(f"{counts[s]} {s}" for s in order if counts.get(s)))
+    lc = report.get("lifecycle_counts") or {}
+    if lc:
+        lines.append("- **Lifecycle:** " + ", ".join(f"{k}: {v}" for k, v in sorted(lc.items())))
     lines += ["", "## Executive Summary", ""]
     lines.append(report.get("summary") or "_No summary was generated._")
     if report.get("next_steps"):
@@ -104,6 +163,14 @@ def to_markdown(report: dict) -> str:
         lines.append("")
         lines.append(f"- **Confidence:** {int(round(float(f.get('confidence', 0)) * 100))}% "
                      f"({f.get('validation_status', 'pending')})")
+        lines.append(f"- **Lifecycle:** {f.get('lifecycle_status') or f.get('status') or 'verified'}"
+                     + (f" · retest: {f.get('retest_state')}" if f.get("retest_state") else ""))
+        if f.get("evidence_ids"):
+            lines.append(f"- **Evidence IDs:** {', '.join(str(x) for x in f.get('evidence_ids')[:6])}")
+        if f.get("trace_ids"):
+            lines.append(f"- **Trace IDs:** {', '.join(str(x) for x in f.get('trace_ids')[:6])}")
+        if f.get("evidence_reference"):
+            lines.append(f"- **Evidence reference:** `{f.get('evidence_reference')}`")
         if f.get("asset"):
             lines.append(f"- **Asset:** `{f.get('asset')}`")
         loc = _finding_location(f)
@@ -169,19 +236,27 @@ def to_html(report: dict) -> str:
     rows = []
     for f in report.get("findings") or []:
         d = f.get("detail") or {}
+        lifecycle = str(f.get("lifecycle_status") or f.get("status") or "verified")
+        if f.get("retest_state"):
+            lifecycle += f" / retest: {f.get('retest_state')}"
+        ev_refs = ", ".join(
+            [str(x) for x in (f.get("evidence_ids") or [])[:4]]
+            + [f"trace:{x}" for x in (f.get("trace_ids") or [])[:4]])
         rows.append(
             "<tr>"
             f"<td>{html.escape(str(f.get('title', '')))}</td>"
             f"<td>{html.escape(str(f.get('severity', '')))}</td>"
             f"<td>{html.escape(str(f.get('confidence', '')))}</td>"
             f"<td>{html.escape(str(f.get('validation_status', '')))}</td>"
+            f"<td>{html.escape(lifecycle)}</td>"
             f"<td>{html.escape(str(f.get('asset', '')))}</td>"
             "</tr>"
-            f"<tr><td colspan=5><b>What:</b> {html.escape(str(f.get('explanation', '')))}<br>"
+            f"<tr><td colspan=6><b>What:</b> {html.escape(str(f.get('explanation', '')))}<br>"
             f"<b>Impact:</b> {html.escape(str(f.get('impact', '')))}<br>"
             f"<b>Fix:</b> {html.escape(str(f.get('remediation', '')))}<br>"
+            f"<b>Evidence refs:</b> {html.escape(ev_refs or str(f.get('evidence_reference', '')))}<br>"
             f"<b>Evidence:</b><pre>{html.escape(str(d.get('evidence', ''))[:1200])}</pre></td></tr>")
-    rows_html = "".join(rows) or "<tr><td colspan=5>(no findings)</td></tr>"
+    rows_html = "".join(rows) or "<tr><td colspan=6>(no findings)</td></tr>"
     steps = "".join(f"<li>{html.escape(s)}</li>" for s in (report.get("next_steps") or []))
     return ("<!doctype html><html><head><meta charset='utf-8'><title>Assessment Report</title>"
             "<style>body{font-family:system-ui,sans-serif;max-width:1000px;margin:2rem auto;padding:0 1rem}"
@@ -192,7 +267,8 @@ def to_html(report: dict) -> str:
             f"<h2>Executive Summary</h2><p>{html.escape(str(report.get('summary', '')))}</p>"
             + (f"<ol>{steps}</ol>" if steps else "") +
             f"<h2>Findings ({len(report.get('findings') or [])})</h2>"
-            f"<table><tr><th>Title</th><th>Severity</th><th>Confidence</th><th>Validation</th><th>Asset</th></tr>"
+            f"<table><tr><th>Title</th><th>Severity</th><th>Confidence</th><th>Validation</th>"
+            f"<th>Lifecycle</th><th>Asset</th></tr>"
             f"{rows_html}</table>"
             f"<p>Evidence records: {report.get('evidence_count', 0)}</p></body></html>")
 
@@ -220,7 +296,9 @@ def to_bounty(report: dict) -> str:
                   f"**Severity:** {str(f.get('severity', 'info')).upper()}  ",
                   f"**Affected asset:** `{f.get('asset', '')}`  ",
                   f"**Classification:** {f.get('cwe', '')} / {f.get('owasp', '')}  ",
-                  f"**Validation:** {f.get('validation_status', '')} (confidence {f.get('confidence', '')})", "",
+                  f"**Validation:** {f.get('validation_status', '')} (confidence {f.get('confidence', '')})  ",
+                  f"**Lifecycle:** {f.get('lifecycle_status') or f.get('status') or 'verified'}"
+                  + (f" (retest: {f.get('retest_state')})" if f.get("retest_state") else ""), "",
                   "### Summary", "", f.get("explanation") or f.get("title", ""), "",
                   "### Steps to Reproduce / Proof of Concept", ""]
         n = 1
@@ -238,6 +316,8 @@ def to_bounty(report: dict) -> str:
                   "### Remediation", "", f.get("remediation") or "See finding details.", "",
                   "### Evidence & References", "",
                   f"- Assessment: `{a.get('id', '')}`; stored evidence record reference: `{f.get('evidence_reference', '') or 'see report'}`",
+                  f"- Evidence IDs: {', '.join(str(x) for x in (f.get('evidence_ids') or [])[:6]) or '(see evidence reference)'}; "
+                  f"Trace IDs: {', '.join(str(x) for x in (f.get('trace_ids') or [])[:6]) or '(see evidence reference)'}",
                   f"- {f.get('cwe', '')}; {f.get('owasp', '')}",
                   "- Before submitting: verify current program scope, reproduce manually, attach minimal redacted evidence, "
                   "and check for duplicates.", ""]

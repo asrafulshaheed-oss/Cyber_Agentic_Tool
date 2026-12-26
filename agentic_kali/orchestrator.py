@@ -83,9 +83,31 @@ class Orchestrator:
         aid = task.payload.get("assessment_id", "")
         if aid and result.get("findings") and task.agent_type != "validation":
             for f in result["findings"]:
-                self.ctx.store.add_finding(aid, f)
+                self._persist_finding(aid, f)
         self.ctx.store.put_task(aid, task.to_dict() | {"result": result})
         return result
+
+    def _persist_finding(self, aid: str, f: dict) -> str:
+        """Upsert finding, bind its evidence and auto-verify only when the
+        evidence is replayable (trace-bound capture or raw blob)."""
+        st = self.ctx.store
+        fid = st.add_finding(aid, f)
+        ev_id = str(f.get("evidence_reference") or "")
+        ev = st.get_evidence(ev_id) if ev_id else None
+        if not ev:
+            return fid
+        try:
+            st.bind_finding_evidence(fid, ev_id, role="proof")
+        except Exception:
+            return fid
+        replayable = bool(ev.get("trace_id") or (ev.get("sha256") and ev.get("path")))
+        if replayable and f.get("validation_status") == "validated":
+            try:
+                from .traffic import advance_finding
+                advance_finding(st, fid, "verified", ev_id, note="auto-verified: replayable evidence bound")
+            except Exception:
+                pass
+        return fid
 
     async def _final_summary(self, aid: str, objective: str, targets: list[str],
                              graph: TaskGraph) -> tuple[str, list[str]]:
@@ -157,7 +179,27 @@ class Orchestrator:
                        + (f" ({parts})" if parts else "") + ". Review the findings below for evidence and fixes.")
         return summary, next_steps
 
-    async def run_assessment(self, objective: str, targets: list[str]) -> dict:
+    async def run_assessment(self, objective: str, targets: list[str], *, legacy: bool = False,
+                             loop_options: dict | None = None, **loop_kwargs) -> dict:
+        """Run the closed-loop autonomous planner (default).
+
+        The previous fixed-DAG pipeline remains available via ``legacy=True``
+        or ``AGENTIC_KALI_PLANNER=legacy`` for comparison and rollback.
+        """
+        import os
+        if legacy or str(os.environ.get("AGENTIC_KALI_PLANNER", "")).strip().lower() == "legacy":
+            return await self.run_legacy_assessment(objective, targets)
+        from .planner_loop import AutonomousLoop
+        loop = AutonomousLoop(self.ctx, max_parallel=self.max_parallel,
+                              on_event=self.on_event,
+                              summary_fn=self._final_summary,
+                              **(loop_options or {}))
+        self.last_loop = loop
+        res = await loop.run(objective, targets, **loop_kwargs)
+        self.last_graph = res.get("graph")
+        return res
+
+    async def run_legacy_assessment(self, objective: str, targets: list[str]) -> dict:
         from .scheduler import Scheduler
         aid = self.ctx.store.create_assessment(objective, {"targets": targets})
         graph = self.plan(objective, targets, scope_id=aid)

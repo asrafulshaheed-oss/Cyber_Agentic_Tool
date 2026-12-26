@@ -246,7 +246,7 @@ class ServerEngine:
             if shutil.which("dig"):
                 for rtype in ("A", "AAAA", "MX", "NS", "TXT"):
                     try:
-                        r = await self.ctx.supervisor.run(["dig", "+short", rtype, host], timeout=8)
+                        r = await self.ctx.supervisor.run(["dig", "+short", rtype, host], timeout=8, network=True)
                         vals = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
                         if vals:
                             rec[rtype] = vals[:6]
@@ -273,7 +273,7 @@ class ServerEngine:
                 try:
                     decision = self.ctx.policy.check_argv(argv)
                     if decision.allowed:
-                        r = await self.ctx.supervisor.run(argv, timeout=90)
+                        r = await self.ctx.supervisor.run(argv, timeout=90, network=True)
                         from .agents import parse_nmap_ports
                         nmap_ports = parse_nmap_ports(r.stdout)
                 except Exception:
