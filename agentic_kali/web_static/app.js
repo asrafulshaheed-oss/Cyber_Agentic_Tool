@@ -87,6 +87,8 @@ const S = {
   traffic: [],
   extensions: null,
   pending: null,
+  soc: null,
+  socIncident: null,
 };
 
 function toast(msg, isError = false) {
@@ -2321,7 +2323,7 @@ async function runToolLadder() {
 }
 
 /* ------------------------------ navigation ------------------------------ */
-const VIEWS = ['chat', 'tasks', 'findings', 'sessions', 'models', 'tools', 'autonomy', 'traces', 'extensions', 'stats'];
+const VIEWS = ['chat', 'tasks', 'findings', 'sessions', 'models', 'tools', 'autonomy', 'soc', 'traces', 'extensions', 'stats'];
 function setView(view, replace = false) {
   if (!VIEWS.includes(view)) view = 'chat';
   S.route = view;
@@ -2336,6 +2338,7 @@ function setView(view, replace = false) {
   if (view === 'models') loadModels(false);
   if (view === 'tools') loadToolsPage();
   if (view === 'autonomy') loadAutonomyList();
+  if (view === 'soc') loadSoc();
   if (view === 'traces') loadTraces();
   if (view === 'extensions') loadExtensions();
   if (view === 'stats') loadStats();
@@ -2843,6 +2846,212 @@ async function doShell() {
   }
 }
 
+/* ------------------------------ SOC / blue team ------------------------------ */
+async function loadSoc() {
+  try {
+    const [overview, alerts, incidents, actions, rules, coverage, audit] = await Promise.all([
+      api('/api/soc/overview'), api('/api/soc/alerts?limit=100'),
+      api('/api/soc/incidents?limit=100'), api('/api/soc/actions?limit=100'),
+      api('/api/soc/rules'), api('/api/soc/coverage'), api('/api/soc/audit?limit=60'),
+    ]);
+    S.soc = {overview, alerts: alerts.alerts || [], alertCounts: alerts.counts || {},
+      incidents: incidents.incidents || [], actions: actions.actions || [],
+      rules: rules.rules || [], coverage, audit};
+    renderSoc();
+  } catch (e) { toast('Could not load SOC: ' + e.message, true); }
+}
+
+function renderSoc() {
+  const d = S.soc;
+  if (!d) return;
+  const ov = d.overview || {};
+  const nc = $('#nav-soc-count');
+  if (nc) nc.textContent = (ov.alerts && ov.alerts.total) ? String(ov.alerts.total) : '';
+  const cards = $('#soc-cards');
+  if (cards) {
+    const ev = ov.events || {};
+    const cov = ov.coverage || {};
+    cards.innerHTML = [
+      ['Alerts', (ov.alerts || {}).total || 0],
+      ['Open incidents', (ov.incidents || {}).total || 0],
+      ['Events', ev.total || 0],
+      ['Detection rules', ov.rules || 0],
+      ['Purple tested', cov.tested_techniques || 0],
+      ['Purple detected', cov.detected_techniques || 0],
+    ].map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(k)}</div><div class="stat-value">${esc(v)}</div></div>`).join('');
+  }
+  const ks = $('#soc-kill-state');
+  if (ks) ks.textContent = ov.kill_switch ? 'KILL SWITCH ENGAGED (observe-only)' : 'kill switch off';
+  const tel = $('#soc-telemetry');
+  if (tel) {
+    const t = ov.telemetry || {};
+    const srcs = t.sources || [];
+    tel.innerHTML = `<div class="muted">sources: ${srcs.length} · events: ${esc(t.events_total || 0)} · out-of-scope alerts: ${esc(t.out_of_scope_alerts || 0)}</div>` +
+      srcs.slice(0, 8).map((s) => `<div><code>${esc(s.id)}</code> [${esc(s.health || 'ok')}] events=${esc(s.events_count || 0)} lag=${esc(s.lag_s == null ? '-' : s.lag_s)}s</div>`).join('');
+  }
+  const ab = $('#soc-alerts-body');
+  if (ab) {
+    ab.innerHTML = d.alerts.length ? d.alerts.map((a) => `<tr>
+      <td><code>${esc(a.id)}</code><div class="muted small">${esc((a.title || '').slice(0, 90))}</div></td>
+      <td>${esc(a.priority)}</td><td>${sevBadge(a.severity)}</td><td><code>${esc(a.mitre_technique || '-')}</code></td>
+      <td>${esc(a.asset || '')}</td><td>${esc(Number(a.confidence || 0).toFixed(2))}</td><td>${esc(a.status || '')}</td>
+      <td><button class="btn btn-sm" data-soc-action="defend" data-alert-id="${esc(a.id)}">Defend</button>
+      ${a.incident_id ? `<button class="btn btn-sm" data-soc-action="show-incident" data-incident-id="${esc(a.incident_id)}">Incident</button>` : ''}</td></tr>`).join('')
+      : '<tr><td colspan="8" class="muted small">No alerts yet — ingest telemetry above or run an assessment.</td></tr>';
+  }
+  const ac = $('#soc-alert-count');
+  if (ac) ac.textContent = `(${d.alerts.length})`;
+  const ib = $('#soc-incidents-body');
+  if (ib) {
+    ib.innerHTML = d.incidents.length ? d.incidents.map((i) => `<tr>
+      <td><code>${esc(i.id)}</code></td><td>${esc(i.status || '')}</td><td>${sevBadge(i.severity)}</td>
+      <td>${esc(i.asset || '')}</td><td>${esc((i.title || '').slice(0, 90))}</td>
+      <td><button class="btn btn-sm" data-soc-action="show-incident" data-incident-id="${esc(i.id)}">Show</button>
+      <button class="btn btn-sm" data-soc-action="incident" data-incident-id="${esc(i.id)}" data-op="triage">Triage</button>
+      <button class="btn btn-sm" data-soc-action="incident" data-incident-id="${esc(i.id)}" data-op="investigate">Investigate</button>
+      <button class="btn btn-sm" data-soc-action="incident" data-incident-id="${esc(i.id)}" data-op="contain">Contain</button>
+      <button class="btn btn-sm" data-soc-action="incident" data-incident-id="${esc(i.id)}" data-op="close">Close</button></td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted small">No incidents yet.</td></tr>';
+  }
+  const ic = $('#soc-incident-count');
+  if (ic) ic.textContent = `(${d.incidents.length})`;
+  const actEl = $('#soc-actions');
+  if (actEl) {
+    actEl.innerHTML = d.actions.length ? d.actions.map((r) => `<div class="small" style="border-bottom:1px solid var(--border);padding:4px 0">
+      <code>${esc(r.id)}</code> <b>${esc(r.action)}</b> on ${esc(r.target)} · tier <b>${esc(r.risk_class)}</b> · outcome <b>${esc(r.outcome)}</b> · verified=${esc(r.verified)} · approval=${esc(r.approval_id || '-')}
+      ${r.outcome === 'awaiting_approval' && r.approval_id ? `<button class="btn btn-sm" data-soc-action="approve" data-approval-id="${esc(r.approval_id)}">Approve</button><button class="btn btn-sm" data-soc-action="deny" data-approval-id="${esc(r.approval_id)}">Deny</button>` : ''}
+      ${['executed', 'verified'].includes(r.outcome) ? `<button class="btn btn-sm" data-soc-action="rollback" data-action-id="${esc(r.id)}">Rollback</button>` : ''}
+      <div class="muted">${esc((r.reasoning || '').slice(0, 160))}${r.rollback_ref ? ' · rollback: ' + esc(r.rollback_ref) : ''}</div></div>`).join('')
+      : '<div class="muted small">No response actions yet.</div>';
+  }
+  const actC = $('#soc-action-count');
+  if (actC) actC.textContent = `(${d.actions.length})`;
+  const rl = $('#soc-rules');
+  if (rl) {
+    rl.innerHTML = d.rules.map((r) => `<div class="small"><code>${esc(r.id)}</code> [${esc(r.severity || '')}] <code>${esc(r.technique || r.mitre_technique || '-')}</code> ${r.enabled ? 'on' : 'off'}${r.auto_generated ? ' auto' : ''} — ${esc(r.title || '')}
+      <button class="btn btn-sm" data-soc-action="toggle-rule" data-rule-id="${esc(r.id)}" data-enabled="${r.enabled ? '0' : '1'}">${r.enabled ? 'Disable' : 'Enable'}</button></div>`).join('');
+  }
+  const rc = $('#soc-rule-count');
+  if (rc) rc.textContent = `(${d.rules.length})`;
+  const covEl = $('#soc-coverage');
+  if (covEl) {
+    const c = d.coverage || {};
+    const rows = c.techniques || [];
+    covEl.innerHTML = `<div class="muted small">${esc(JSON.stringify(c.summary || {}))}</div>` + rows.slice(0, 40).map((t) =>
+      `<div class="small"><code>${esc(t.technique)}</code> ${esc(t.name)} · rule=${t.has_rule ? 'yes' : 'no'} · tests=${esc(t.tests)} · detected=${esc(t.detected)} · <b>${esc(t.gap)}</b></div>`).join('');
+  }
+  const aud = $('#soc-audit');
+  if (aud) {
+    const chain = (d.audit || {}).chain || {};
+    const entries = (d.audit || {}).entries || [];
+    aud.innerHTML = `<div class="muted">append-only chain: ${chain.ok ? 'VALID' : 'BROKEN'} (${esc(chain.entries || 0)} entries)</div>` +
+      entries.slice(0, 25).map((e) => `<div><code>${esc(e.action)}</code> ${esc(e.target || '')} — ${esc((e.reasoning || '').slice(0, 100))} <span class="muted">${esc(e.actor || '')}</span></div>`).join('');
+  }
+}
+
+async function loadSocIncident(id) {
+  try {
+    const inc = await api('/api/soc/incidents/' + encodeURIComponent(id));
+    S.socIncident = inc;
+    const el = $('#soc-incident-detail');
+    if (!el) return;
+    el.hidden = false;
+    const comp = inc.compliance || {};
+    const fw = comp.frameworks || {};
+    el.innerHTML = `<h3>Incident ${esc(inc.id)} — ${esc(inc.status)}</h3>
+      <div class="small">${esc(inc.summary || '')}${inc.root_cause ? '<br><b>Root cause:</b> ' + esc(inc.root_cause) : ''}</div>
+      <div class="two-col" style="margin-top:8px">
+        <div><h4>Attack timeline</h4>${(inc.timeline || []).map((t) => `<div class="small"><code>${esc(t.tier || '')}</code> ${esc(t.technique || '-')} ${esc(t.action || '')}${t.reversal ? ' <span class="muted">reversal: ' + esc(t.reversal) + '</span>' : ''}</div>`).join('') || '<div class="muted small">No timeline entries.</div>'}</div>
+        <div><h4>Recommended plan</h4>${(inc.available_actions || []).map((p) => `<div class="small"><b>${esc(p.action)}</b> [${esc((p.risk || {}).level)}] — ${esc(p.why || '')}</div>`).join('') || '<div class="muted small">No plan.</div>'}
+        <h4>Compliance mapping</h4>${Object.keys(fw).map((k) => `<div class="small"><b>${esc(k)}</b>: ${esc((fw[k] || []).join('; '))}</div>`).join('')}
+        <div class="muted small">${esc(comp.disclaimer || '')}</div></div>
+      </div>`;
+  } catch (e) { toast(e.message, true); }
+}
+
+function bindSocUI() {
+  const root = $('#view-soc');
+  if (!root) return;
+  root.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-soc-action]');
+    if (!btn) return;
+    const act = btn.dataset.socAction;
+    try {
+      if (act === 'defend') {
+        toast('Running defensive planner loop…');
+        const res = await api('/api/soc/defend', {method: 'POST', body: {alert_id: btn.dataset.alertId, no_llm: true}});
+        toast(res.ok ? `Defensive loop: ${res.summary}` : (res.message || res.error || 'failed'), !res.ok);
+        await loadSoc();
+      } else if (act === 'show-incident') {
+        await loadSocIncident(btn.dataset.incidentId);
+      } else if (act === 'incident') {
+        const res = await api('/api/soc/incidents/' + encodeURIComponent(btn.dataset.incidentId) + '/transition', {method: 'POST', body: {action: btn.dataset.op}});
+        toast(`Incident ${btn.dataset.op}: ${res.status || res.error || 'ok'}`, !!res.error);
+        await loadSoc();
+        await loadSocIncident(btn.dataset.incidentId);
+      } else if (act === 'approve' || act === 'deny') {
+        const res = await api('/api/soc/response/approve', {method: 'POST', body: {approval_id: btn.dataset.approvalId, decision: act === 'approve' ? 'approved' : 'denied'}});
+        toast(`Response ${act}: ${res.ok ? 'ok' : (res.error || 'done')}`);
+        await loadSoc();
+      } else if (act === 'rollback') {
+        const res = await api('/api/soc/response/rollback', {method: 'POST', body: {action_id: btn.dataset.actionId}});
+        toast(`Rollback: ${res.outcome || res.error}`, !res.ok);
+        await loadSoc();
+      } else if (act === 'toggle-rule') {
+        await api('/api/soc/rules', {method: 'POST', body: {rule_id: btn.dataset.ruleId, enabled: btn.dataset.enabled === '1'}});
+        await loadSoc();
+      }
+    } catch (e) { toast(e.message, true); }
+  });
+  const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+  bind('#btn-refresh-soc', () => loadSoc());
+  bind('#btn-soc-policy', async () => {
+    try {
+      await api('/api/soc/policy', {method: 'POST', body: {level: $('#soc-policy-level').value, confidence_threshold: Number($('#soc-policy-threshold').value || 0.8)}});
+      toast('Autonomy policy updated'); await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-kill-engage', async () => {
+    try { await api('/api/soc/killswitch', {method: 'POST', body: {engaged: true}}); toast('Kill switch engaged'); await loadSoc(); }
+    catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-kill-release', async () => {
+    try { await api('/api/soc/killswitch', {method: 'POST', body: {engaged: false}}); toast('Kill switch released'); await loadSoc(); }
+    catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-ingest', async () => {
+    try {
+      const res = await api('/api/soc/ingest', {method: 'POST', body: {
+        kind: $('#soc-ingest-kind').value, source: $('#soc-ingest-source').value,
+        host: $('#soc-ingest-host').value, text: $('#soc-ingest-text').value}});
+      const out = $('#soc-ingest-result');
+      if (out) out.textContent = `${res.events} event(s), in-scope ${res.in_scope}, out-of-scope ${(res.out_of_scope || []).length}, alerts ${(res.alerts || []).length}, incidents ${(res.incidents || []).length}`;
+      await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-rule-add', async () => {
+    try {
+      const res = await api('/api/soc/rules', {method: 'POST', body: {text: $('#soc-rule-text').value}});
+      const out = $('#soc-rule-result'); if (out) out.textContent = `added ${res.rule_id} (${res.technique || 'unmapped'})`;
+      await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-rule-test', async () => {
+    try {
+      const res = await api('/api/soc/rules', {method: 'POST', body: {action: 'test', text: $('#soc-rule-text').value}});
+      const out = $('#soc-rule-result'); if (out) out.textContent = `matched ${res.matched} event(s)`;
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-soc-simulate', async () => {
+    try {
+      const res = await api('/api/soc/purple/simulate', {method: 'POST', body: {technique: $('#soc-sim-technique').value, asset: $('#soc-sim-asset').value}});
+      const out = $('#soc-sim-result');
+      if (out) out.textContent = res.out_of_scope ? (res.message || 'out of scope') : `detected=${res.detected} observed=${res.observed} alerts=${(res.alert_ids || []).join(',')}`;
+      await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+}
+
 /* ------------------------------ init ------------------------------ */
 async function loadState() {
   const st = await api('/api/state' + (S.sessionId ? '?session_id=' + encodeURIComponent(S.sessionId) : ''));
@@ -2864,6 +3073,7 @@ async function init() {
   bindActivityToggles();
   bindProfileUI();
   bindProviderUI();
+  bindSocUI();
   try {
     await loadState();
   } catch (e) {

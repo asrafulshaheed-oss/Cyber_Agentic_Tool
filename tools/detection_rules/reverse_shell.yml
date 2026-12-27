@@ -1,0 +1,21 @@
+title: Reverse Shell or Suspicious Shell Execution
+id: sigma-reverse-shell-001
+description: Detects common reverse-shell command patterns.
+level: critical
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    message|contains:
+      - "bash -i"
+      - "/dev/tcp/"
+      - "nc -e"
+      - "ncat -e"
+      - "socat exec"
+      - "python -c"
+      - "python3 -c"
+  condition: selection
+tags:
+  - attack.execution
+  - attack.t1059.004

@@ -77,6 +77,16 @@ def build_runtime(settings: Settings, scope: Scope | None = None):
                                          runner=sup.sandbox, store=store)
     except Exception:
         pass
+    # Blue-team / SIEM / incident-response services (shared store + asset graph).
+    try:
+        from .detect.engine import DetectionEngine
+        from .respond.actions import ResponseExecutor
+        from .respond.incident import IncidentManager
+        ctx.detection_engine = DetectionEngine(store, ctx)
+        ctx.response_executor = ResponseExecutor(store, ctx)
+        ctx.incident_manager = IncidentManager(store, ctx, executor=ctx.response_executor)
+    except Exception:
+        pass
     return ctx
 
 
@@ -1416,6 +1426,583 @@ def cmd_config(args) -> int:
     return 0
 
 
+# ===========================================================================
+# Blue-team / SIEM / incident response CLI
+# ===========================================================================
+def _add_blue_scope_args(p) -> None:
+    p.add_argument("--allow-ip", action="append", default=[])
+    p.add_argument("--allow-domain", action="append", default=[])
+    p.add_argument("--allow-target", action="append", default=[])
+    p.add_argument("--scope-file", default="")
+    p.add_argument("--no-localhost", action="store_true")
+
+
+def _blue_runtime(args):
+    settings = Settings()
+    scope = Scope(allow_localhost=not bool(getattr(args, "no_localhost", False)))
+    for ip in getattr(args, "allow_ip", []) or []:
+        scope.allowed_ips.append(ip)
+    for d in getattr(args, "allow_domain", []) or []:
+        scope.allowed_domains.append(d)
+    for t in getattr(args, "allow_target", []) or []:
+        if t.startswith(("http://", "https://")):
+            scope.allowed_urls.append(t)
+        else:
+            scope.allowed_domains.append(t)
+    sf = str(getattr(args, "scope_file", "") or "")
+    if sf:
+        scope = scope_from_file(sf, allow_localhost=scope.allow_localhost)
+    ctx = build_runtime(settings, scope)
+    return ctx
+
+
+def cmd_siem(args) -> int:
+    from .detect.connectors import (fetch_wazuh_alerts, ingest_file, ingest_lines,
+                                    ingest_traffic)
+    ctx = _blue_runtime(args)
+    engine = ctx.detection_engine
+    st = ctx.store
+    sub = getattr(args, "siem_cmd", None) or "stats"
+    try:
+        if sub == "ingest":
+            sid = str(getattr(args, "source", "") or "")
+            kind = str(getattr(args, "kind", "") or "auto")
+            if getattr(args, "traffic", False):
+                res = ingest_traffic(st, getattr(ctx, "traffic", None), engine=engine,
+                                     limit=int(getattr(args, "limit", 500) or 500))
+            elif getattr(args, "line", None):
+                res = ingest_lines(st, args.line, kind=kind, source_id=sid or kind or "cli",
+                                   engine=engine, host=str(getattr(args, "host", "") or ""))
+            elif getattr(args, "wazuh_url", ""):
+                alerts = fetch_wazuh_alerts(args.wazuh_url, str(getattr(args, "wazuh_user", "") or ""),
+                                            str(getattr(args, "wazuh_password", "") or ""),
+                                            limit=int(getattr(args, "limit", 100) or 100))
+                res = ingest_lines(st, alerts, kind="wazuh", source_id=sid or "wazuh",
+                                   engine=engine)
+            elif getattr(args, "file", ""):
+                res = ingest_file(st, args.file, kind=kind, source_id=sid, engine=engine,
+                                  host=str(getattr(args, "host", "") or ""))
+            else:
+                print("provide a file, --line, --traffic or --wazuh-url", file=sys.stderr)
+                return 2
+            summary = {"events": res.get("events"), "in_scope": res.get("in_scope"),
+                       "out_of_scope": len(res.get("out_of_scope") or []),
+                       "detections": len(res.get("detections") or []),
+                       "alerts": len(res.get("alerts") or []),
+                       "incidents": len(res.get("incidents") or [])}
+            if getattr(args, "json", False):
+                _print({"summary": summary, "result": res})
+            else:
+                print(f"ingested {summary['events']} event(s), in-scope {summary['in_scope']}, "
+                      f"out-of-scope {summary['out_of_scope']}, detections {summary['detections']}, "
+                      f"alerts {summary['alerts']}, incidents {summary['incidents']}")
+                for a in res.get("alerts") or []:
+                    print(f"  ALERT {a.get('id')} [{a.get('severity')}] conf={a.get('confidence')} "
+                          f"{a.get('mitre_technique')} {a.get('title')}")
+                for o in res.get("out_of_scope") or []:
+                    print(f"  OUT-OF-SCOPE {o.get('asset')}: {o.get('message')}")
+            return 0
+        if sub == "events":
+            rows = st.list_events(asset=str(getattr(args, "asset", "") or ""),
+                                  source=str(getattr(args, "source", "") or ""),
+                                  category=str(getattr(args, "category", "") or ""),
+                                  severity=str(getattr(args, "severity", "") or ""),
+                                  technique=str(getattr(args, "technique", "") or ""),
+                                  host=str(getattr(args, "host", "") or ""),
+                                  user=str(getattr(args, "user", "") or ""),
+                                  query=str(getattr(args, "query", "") or ""),
+                                  limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for e in rows:
+                    print(f"{e.get('id')} {e.get('ts'):.0f} [{e.get('severity')}] "
+                          f"{e.get('category')}/{e.get('action')} asset={e.get('asset')} "
+                          f"user={e.get('user')} tech={e.get('technique')} {str(e.get('message') or '')[:80]}")
+            return 0
+        if sub == "sources":
+            rows = st.list_sources(limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for s in rows:
+                    print(f"{s.get('id'):<22} {s.get('kind'):<12} events={s.get('events_count')} "
+                          f"status={s.get('status')} last_seen={s.get('last_seen')}")
+            return 0
+        if sub == "health":
+            h = engine.telemetry_health()
+            if getattr(args, "json", False):
+                _print(h)
+            else:
+                print(f"events={h['events_total']} rules={h['rules']} "
+                      f"alerts={h['alerts']} incidents={h['incidents']}")
+                for s in h["sources"]:
+                    print(f"  source {s.get('id')} health={s.get('health')} lag={s.get('lag_s')}s "
+                          f"events={s.get('events_count')} error={s.get('error') or '-'}")
+            return 0
+        if sub == "stats":
+            data = {"events": st.event_stats(), "alerts": st.alert_counts(),
+                    "incidents": st.incident_counts(), "sources": len(st.list_sources())}
+            if getattr(args, "json", False):
+                _print(data)
+            else:
+                ev = data["events"]
+                print(f"events={ev['total']} severity={ev['by_severity']}")
+                print(f"alerts={data['alerts']['total']} by_status={data['alerts']['by_status']}")
+                print(f"incidents={data['incidents']['total']} by_status={data['incidents']['by_status']}")
+                print(f"top techniques={dict(list(ev['by_technique'].items())[:10])}")
+                print(f"top assets={dict(list(ev['by_asset'].items())[:10])}")
+            return 0
+        print("unknown siem command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_detect(args) -> int:
+    from .detect.sigma import parse_sigma_yaml
+    ctx = _blue_runtime(args)
+    engine = ctx.detection_engine
+    st = ctx.store
+    sub = getattr(args, "detect_cmd", None) or "rules"
+    sub2 = getattr(args, "detect_sub", None) or ""
+    try:
+        if sub == "rules":
+            if sub2 == "list" or not sub2:
+                rules = engine.list_rules()
+                if getattr(args, "json", False):
+                    _print(rules)
+                else:
+                    for r in rules:
+                        print(f"{r.get('id'):<28} [{r.get('severity'):<8}] "
+                              f"{str(r.get('technique') or '-'):<10} "
+                              f"{'auto' if r.get('auto_generated') else 'rule':<4} "
+                              f"{'on ' if r.get('enabled') else 'off'} {r.get('title')}")
+                return 0
+            if sub2 == "test":
+                text = ""
+                if getattr(args, "file", ""):
+                    text = Path(args.file).read_text(errors="replace")
+                elif getattr(args, "text", ""):
+                    text = args.text
+                if not text:
+                    print("provide --file or --text", file=sys.stderr)
+                    return 2
+                events = []
+                if getattr(args, "events_file", ""):
+                    raw = Path(args.events_file).read_text(errors="replace")
+                    try:
+                        obj = json.loads(raw)
+                        events = obj if isinstance(obj, list) else [obj]
+                    except Exception:
+                        from .detect.connectors import parse_record
+                        for line in raw.splitlines():
+                            if line.strip():
+                                events.extend(parse_record(line, str(getattr(args, "kind", "auto") or "auto"),
+                                                           source_id="test"))
+                else:
+                    events = st.list_events(limit=int(getattr(args, "limit", 100) or 100))
+                res = engine.test_rule(text, events)
+                _print(res)
+                return 0
+            if sub2 == "add":
+                text = Path(args.file).read_text(errors="replace") if getattr(args, "file", "") \
+                    else str(getattr(args, "text", "") or "")
+                if not text:
+                    print("provide --file or --text", file=sys.stderr)
+                    return 2
+                res = engine.add_rule(text, source="operator")
+                _print(res)
+                return 0
+            if sub2 in ("enable", "disable"):
+                ok = st.set_rule_enabled(args.rule_id, sub2 == "enable")
+                engine.load_rules()
+                _print({"rule_id": args.rule_id, "enabled": sub2 == "enable", "updated": ok})
+                return 0 if ok else 1
+        if sub == "run":
+            events = st.list_events(limit=int(getattr(args, "limit", 1000) or 1000))
+            res = engine.evaluate(events)
+            out = {"detections": res.get("detections"), "alerts": res.get("alerts"),
+                   "incidents": res.get("incidents"), "signals": res.get("signals")}
+            if getattr(args, "json", False):
+                _print(out)
+            else:
+                print(f"evaluated {len(events)} event(s): {len(res.get('detections') or [])} detection(s), "
+                      f"{len(res.get('alerts') or [])} alert(s), {len(res.get('incidents') or [])} incident(s)")
+                for a in res.get("alerts") or []:
+                    print(f"  ALERT {a.get('id')} [{a.get('severity')}] conf={a.get('confidence')} "
+                          f"{a.get('mitre_technique')} {a.get('title')}")
+            return 0
+        if sub == "alerts":
+            rows = st.list_alerts(status=str(getattr(args, "status", "") or ""),
+                                  asset=str(getattr(args, "asset", "") or ""),
+                                  limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for a in rows:
+                    print(f"{a.get('id')} prio={a.get('priority')} [{a.get('severity')}] "
+                          f"conf={a.get('confidence')} {a.get('status')} "
+                          f"{a.get('mitre_technique')} {a.get('asset')} {a.get('title')}")
+            return 0
+        if sub == "coverage":
+            from .respond.purple import coverage_matrix
+            cov = coverage_matrix(st, engine)
+            if getattr(args, "json", False):
+                _print(cov)
+            else:
+                print(f"rules={len(engine.rules)} covered_techniques={len(cov['summary']['gaps']) and '' or ''}"
+                      f"summary={cov['summary']}")
+                for t in cov["techniques"]:
+                    print(f"  {t['technique']:<10} rule={'yes' if t['has_rule'] else 'no ':<3} "
+                          f"tests={t['tests']} detected={t['detected']} status={t['gap']}")
+            return 0
+        if sub == "rule-from-finding":
+            f = st.get_finding(args.finding_id)
+            if not f:
+                print(f"finding not found: {args.finding_id}", file=sys.stderr)
+                return 1
+            _print(engine.rule_from_finding(f))
+            return 0
+        print("unknown detect command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_incident(args) -> int:
+    ctx = _blue_runtime(args)
+    mgr = ctx.incident_manager
+    st = ctx.store
+    sub = getattr(args, "incident_cmd", None) or "list"
+    try:
+        if sub == "list":
+            rows = st.list_incidents(status=str(getattr(args, "status", "") or ""),
+                                     asset=str(getattr(args, "asset", "") or ""),
+                                     limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for i in rows:
+                    print(f"{i.get('id')} [{i.get('status'):<15}] [{i.get('severity')}] "
+                          f"conf={i.get('confidence')} {i.get('asset')} {i.get('title')}")
+            return 0
+        if sub == "show":
+            inc = st.get_incident(args.incident_id)
+            if not inc:
+                print(f"incident not found: {args.incident_id}", file=sys.stderr)
+                return 1
+            inc["compliance"] = mgr.compliance(args.incident_id)
+            if getattr(args, "json", False):
+                _print(inc)
+            else:
+                print(f"{inc['id']} [{inc['status']}] [{inc['severity']}] {inc['title']} "
+                      f"asset={inc.get('asset')} confidence={inc.get('confidence')}")
+                print(f"summary: {inc.get('summary')}")
+                if inc.get("root_cause"):
+                    print(f"root cause: {inc.get('root_cause')}")
+                print(f"evidence: {inc.get('evidence_ids')}")
+                for t in inc.get("timeline") or []:
+                    print(f"  TL {t.get('ts'):.0f} [{t.get('tier')}] {t.get('technique') or '-':<8} "
+                          f"{t.get('action')}  reversal={t.get('reversal') or '-'}")
+                for a in inc.get("response_actions") or []:
+                    print(f"  ACTION {a.get('id')} {a.get('action')} target={a.get('target')} "
+                          f"tier={a.get('risk_class')} outcome={a.get('outcome')} "
+                          f"rollback={a.get('rollback_ref') or '-'}")
+            return 0
+        if sub == "board":
+            _print(mgr.board())
+            return 0
+        if sub == "open":
+            inc = mgr.open_manual(target=args.target, title=args.title, severity=args.severity,
+                                  summary=args.summary or "", observed=args.summary or "")
+            _print({"incident_id": inc["id"], "status": inc["status"]})
+            return 0
+        if sub == "triage":
+            _print(mgr.triage(args.incident_id))
+            return 0
+        if sub == "investigate":
+            _print(mgr.investigate(args.incident_id))
+            return 0
+        if sub == "snapshot":
+            _print(mgr.snapshot(args.incident_id))
+            return 0
+        if sub == "contain":
+            res = mgr.contain(args.incident_id, confidence=float(getattr(args, "confidence", 0.9) or 0.9))
+            _print({k: v for k, v in res.items() if k != "results"})
+            for r in res.get("results") or []:
+                print(f"  {r.get('action')} -> {r.get('outcome')} ok={r.get('ok')} "
+                      f"risk={((r.get('risk') or {}).get('level'))} "
+                      f"approval={r.get('approval_id') or '-'} err={r.get('error') or '-'}")
+            return 0
+        if sub == "approve":
+            res = mgr.approve_response(args.approval_id,
+                                       decision="denied" if getattr(args, "deny", False) else "approved")
+            _print({k: v for k, v in res.items() if k != "results"})
+            for r in res.get("results") or []:
+                print(f"  {r.get('action')} -> {r.get('outcome')} ok={r.get('ok')} err={r.get('error') or '-'}")
+            return 0
+        if sub == "timeline":
+            rows = mgr.timeline(args.incident_id)
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for t in rows:
+                    print(f"{t.get('ts'):.0f} [{t.get('tier')}] {t.get('technique') or '-':<8} "
+                          f"{t.get('action')} reversal={t.get('reversal') or '-'}")
+            return 0
+        if sub == "compliance":
+            _print(mgr.compliance(args.incident_id))
+            return 0
+        note = str(getattr(args, "note", "") or "")
+        if sub == "eradicate":
+            _print(mgr.eradicate(args.incident_id, note=note or "root cause eradicated"))
+            return 0
+        if sub == "recover":
+            _print(mgr.recover(args.incident_id, note=note or "service restored and verified"))
+            return 0
+        if sub == "close":
+            _print(mgr.close(args.incident_id, note=note or "post-incident review complete"))
+            return 0
+        if sub in ("false-positive", "false_positive"):
+            _print(mgr.mark_false_positive(args.incident_id, note=note or "reviewed as false positive"))
+            return 0
+        print("unknown incident command", file=sys.stderr)
+        return 2
+    except (KeyError, PermissionError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        st.close()
+
+
+def cmd_respond(args) -> int:
+    from .respond.risk import catalog
+    ctx = _blue_runtime(args)
+    ex = ctx.response_executor
+    st = ctx.store
+    sub = getattr(args, "respond_cmd", None) or "catalog"
+    try:
+        if sub == "catalog":
+            _print(catalog())
+            return 0
+        if sub == "plan":
+            alert = st.get_alert(args.alert) if getattr(args, "alert", "") else None
+            inc = st.get_incident(args.incident) if getattr(args, "incident", "") else None
+            if getattr(args, "alert", "") and not alert:
+                print(f"alert not found: {args.alert}", file=sys.stderr)
+                return 1
+            if getattr(args, "incident", "") and not inc:
+                print(f"incident not found: {args.incident}", file=sys.stderr)
+                return 1
+            plan = ex.propose_plan(alert=alert, incident=inc)
+            if getattr(args, "json", False):
+                _print(plan)
+            else:
+                for p in plan:
+                    print(f"  {p['action']:<20} target={p['target']} risk={p['risk']['level']:<11} "
+                          f"params={json.dumps(p['params'])[:80]} — {p['why']}")
+            return 0
+        if sub == "execute":
+            params = {}
+            if getattr(args, "params", ""):
+                params = json.loads(args.params)
+            res = ex.execute(args.action, incident_id=str(getattr(args, "incident", "") or ""),
+                             target=args.target, params=params,
+                             confidence=float(getattr(args, "confidence", 1.0) or 1.0),
+                             reasoning=str(getattr(args, "reasoning", "") or ""),
+                             approval_id=str(getattr(args, "approval_id", "") or ""),
+                             actor="operator-cli")
+            _print({k: v for k, v in res.items() if k != "action_record"})
+            return 0 if res.get("ok") else 1
+        if sub == "approve":
+            res = ex.approve(args.approval_id, decision="denied" if getattr(args, "deny", False) else "approved")
+            _print(res)
+            return 0
+        if sub == "rollback":
+            res = ex.rollback(args.action_id)
+            _print(res)
+            return 0 if res.get("ok") else 1
+        if sub == "actions":
+            rows = st.list_response_actions(incident_id=str(getattr(args, "incident", "") or ""),
+                                            outcome=str(getattr(args, "outcome", "") or ""),
+                                            limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"{r.get('id')} {r.get('outcome'):<17} [{r.get('risk_class')}] "
+                          f"{r.get('action')} target={r.get('target')} "
+                          f"verified={r.get('verified')} rollback={r.get('rollback_ref') or '-'}")
+            return 0
+        if sub == "policy":
+            pol = ex.policy
+            if getattr(args, "set", ""):
+                p = pol.set_policy(args.set, asset_class=str(getattr(args, "asset_class", "default") or "default"),
+                                   confidence_threshold=getattr(args, "threshold", None),
+                                   blast_radius=getattr(args, "blast_radius", None),
+                                   rapid_containment=(True if getattr(args, "rapid_containment", False) else None))
+                _print(p)
+            else:
+                _print(st.list_autonomy_policies())
+            return 0
+        if sub == "killswitch":
+            if getattr(args, "engage", False):
+                _print(ex.policy.engage_kill_switch(reason="operator CLI engage"))
+            elif getattr(args, "release", False):
+                _print(ex.policy.release_kill_switch(reason="operator CLI release"))
+            else:
+                _print({"engaged": ex.policy.kill_switch_engaged()})
+            return 0
+        if sub == "audit":
+            rows = st.list_audit_log(limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print({"chain": st.verify_audit_chain(), "entries": rows})
+            else:
+                print(f"audit chain: {st.verify_audit_chain()}")
+                for r in rows:
+                    print(f"  {r.get('ts'):.0f} {r.get('actor')} {r.get('action')} {r.get('target')} "
+                          f"reason={str(r.get('reasoning') or '')[:80]}")
+            return 0
+        print("unknown respond command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_purple(args) -> int:
+    from .respond.purple import (coverage_matrix, defense_coverage_markdown,
+                                 run_red_finding_scenario, simulate_attack)
+    ctx = _blue_runtime(args)
+    engine = ctx.detection_engine
+    st = ctx.store
+    sub = getattr(args, "purple_cmd", None) or "coverage"
+    try:
+        if sub == "simulate":
+            res = simulate_attack(st, engine, technique=args.technique, asset=args.asset)
+            if getattr(args, "json", False):
+                _print(res)
+            else:
+                print(f"{res.get('technique')} @ {res.get('asset')}: detected={res.get('detected')} "
+                      f"observed={res.get('observed')} alerts={res.get('alert_ids')} "
+                      f"evidence={res.get('evidence_id')}")
+                if res.get("out_of_scope"):
+                    print(res.get("message"))
+            return 0
+        if sub == "scenario":
+            f = st.get_finding(args.finding_id)
+            if not f:
+                print(f"finding not found: {args.finding_id}", file=sys.stderr)
+                return 1
+            res = run_red_finding_scenario(st, engine, f, asset=str(getattr(args, "asset", "") or "") or None)
+            if getattr(args, "json", False):
+                _print(res)
+            else:
+                print(f"rule={res.get('rule_id')} detected={res.get('detected')} "
+                      f"observed={res.get('observed')} alerts={res.get('alert_ids')}")
+            return 0
+        if sub == "coverage":
+            if getattr(args, "markdown", False):
+                md = defense_coverage_markdown(st, engine)
+                if getattr(args, "out", ""):
+                    Path(args.out).write_text(md)
+                    print(f"wrote {args.out}")
+                else:
+                    print(md)
+                return 0
+            cov = coverage_matrix(st, engine)
+            if getattr(args, "json", False):
+                _print(cov)
+            else:
+                print(f"summary: {cov['summary']}")
+                for t in cov["techniques"]:
+                    print(f"  {t['technique']:<10} rule={'yes' if t['has_rule'] else 'no ':<3} "
+                          f"tests={t['tests']} detected={t['detected']} gap={t['gap']}")
+            return 0
+        if sub == "write-doc":
+            out = str(getattr(args, "out", "") or "docs/DEFENSE_COVERAGE.md")
+            Path(out).write_text(defense_coverage_markdown(st, engine))
+            print(f"wrote {out}")
+            return 0
+        print("unknown purple command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_patch(args) -> int:
+    from .respond.remediation import (apply_to_staging, list_patch_suggestions, suggest_patch,
+                                      tag_finding_cve)
+    ctx = _blue_runtime(args)
+    st = ctx.store
+    sub = getattr(args, "patch_cmd", None) or "list"
+    try:
+        if sub == "suggest":
+            f = st.get_finding(args.finding_id)
+            if not f:
+                print(f"finding not found: {args.finding_id}", file=sys.stderr)
+                return 1
+            res = suggest_patch(st, f, engine=ctx.detection_engine)
+            if getattr(args, "json", False):
+                _print(res)
+            else:
+                print(f"patch {res.get('patch_id')} for {res.get('finding_id')} "
+                      f"({res.get('change_type')}, cve={res.get('cve') or '-'}, "
+                      f"cvss={res.get('cvss', {}).get('score')})")
+                print(f"root cause: {res.get('root_cause')}")
+                print(res.get("diff") or "")
+                print(f"auto_applied={res.get('auto_applied')} production_touched={res.get('production_touched')}")
+            return 0
+        if sub == "list":
+            rows = list_patch_suggestions(st, limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for p in rows:
+                    print(f"{p.get('patch_id')} finding={p.get('finding_id')} "
+                          f"type={p.get('change_type')} cve={p.get('cve') or '-'} "
+                          f"cvss={((p.get('cvss') or {}).get('score'))} {p.get('title')}")
+            return 0
+        if sub == "apply-staging":
+            res = apply_to_staging(st, args.patch_id, staging_dir=args.staging_dir,
+                                   test_cmd=args.test_cmd or None,
+                                   allow_production=bool(getattr(args, "allow_production", False)))
+            _print(res)
+            return 0 if res.get("applied") else 1
+        if sub == "tag":
+            res = tag_finding_cve(st, args.finding_id, cve=str(getattr(args, "cve", "") or ""))
+            _print(res)
+            return 0
+        print("unknown patch command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_defend(args) -> int:
+    from .defender_planner import DefenderLoop
+    ctx = _blue_runtime(args)
+    loop = DefenderLoop(
+        ctx.store, ctx, engine=ctx.detection_engine, executor=ctx.response_executor,
+        manager=ctx.incident_manager,
+        on_event=(lambda ev, d: print(f"[{ev}] {d}", flush=True)) if not getattr(args, "quiet", False) else None,
+        max_turns=int(getattr(args, "max_turns", 8) or 8))
+    try:
+        res = asyncio.run(loop.run(args.objective, alert_id=str(getattr(args, "alert", "") or ""),
+                                   incident_id=str(getattr(args, "incident", "") or ""),
+                                   use_llm=not bool(getattr(args, "no_llm", False))))
+        if getattr(args, "json", False):
+            _print(res)
+        else:
+            print(f"status={res.get('status')} incident={res.get('incident_id') or '-'} "
+                  f"ok={res.get('ok')} | {res.get('summary')}")
+            if res.get("out_of_scope"):
+                print(res.get("message"))
+        return 0 if res.get("ok") else 1
+    finally:
+        ctx.store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cyber-agent",
@@ -1727,6 +2314,141 @@ def build_parser() -> argparse.ArgumentParser:
     plgsub = plg.add_subparsers(dest="plugins_cmd", required=True)
     plgl = plgsub.add_parser("list"); plgl.add_argument("--json", action="store_true"); plgl.set_defaults(fn=cmd_plugins)
     plg.set_defaults(fn=cmd_plugins, plugins_cmd="list", json=False)
+
+    # ---- blue-team / SIEM / incident response CLI -----------------------
+    si = sub.add_parser("siem", help="SIEM telemetry ingestion / events / health")
+    sisub = si.add_subparsers(dest="siem_cmd", required=True)
+    si_ing = sisub.add_parser("ingest", help="ingest a log file, inline lines, traffic capture or Wazuh API")
+    si_ing.add_argument("file", nargs="?", default="")
+    si_ing.add_argument("--kind", default="auto",
+                        help="auto|auth|syslog|auditd|journald|osquery|suricata|zeek|cef|leef|json|wazuh|elastic|cloudtrail|traffic")
+    si_ing.add_argument("--source", default=""); si_ing.add_argument("--host", default="")
+    si_ing.add_argument("--line", action="append", default=[])
+    si_ing.add_argument("--traffic", action="store_true")
+    si_ing.add_argument("--wazuh-url", default=""); si_ing.add_argument("--wazuh-user", default="")
+    si_ing.add_argument("--wazuh-password", default="")
+    si_ing.add_argument("--limit", type=int, default=200); si_ing.add_argument("--json", action="store_true")
+    _add_blue_scope_args(si_ing); si_ing.set_defaults(fn=cmd_siem)
+    si_ev = sisub.add_parser("events", help="list/search normalized events")
+    si_ev.add_argument("--asset", default=""); si_ev.add_argument("--source", default="")
+    si_ev.add_argument("--category", default=""); si_ev.add_argument("--severity", default="")
+    si_ev.add_argument("--technique", default=""); si_ev.add_argument("--host", default="")
+    si_ev.add_argument("--user", default=""); si_ev.add_argument("--query", default="")
+    si_ev.add_argument("--limit", type=int, default=100); si_ev.add_argument("--json", action="store_true")
+    _add_blue_scope_args(si_ev); si_ev.set_defaults(fn=cmd_siem)
+    si_src = sisub.add_parser("sources"); si_src.add_argument("--limit", type=int, default=100)
+    si_src.add_argument("--json", action="store_true"); _add_blue_scope_args(si_src); si_src.set_defaults(fn=cmd_siem)
+    si_h = sisub.add_parser("health"); si_h.add_argument("--json", action="store_true")
+    _add_blue_scope_args(si_h); si_h.set_defaults(fn=cmd_siem)
+    si_st = sisub.add_parser("stats"); si_st.add_argument("--json", action="store_true")
+    _add_blue_scope_args(si_st); si_st.set_defaults(fn=cmd_siem)
+
+    de = sub.add_parser("detect", help="Sigma detection rules, alerts, coverage")
+    desub = de.add_subparsers(dest="detect_cmd", required=True)
+    de_rules = desub.add_parser("rules")
+    de_rsub = de_rules.add_subparsers(dest="detect_sub", required=True)
+    drl = de_rsub.add_parser("list"); drl.add_argument("--json", action="store_true")
+    _add_blue_scope_args(drl); drl.set_defaults(fn=cmd_detect)
+    drt = de_rsub.add_parser("test"); drt.add_argument("--file", default=""); drt.add_argument("--text", default="")
+    drt.add_argument("--events-file", default=""); drt.add_argument("--kind", default="auto")
+    drt.add_argument("--limit", type=int, default=100); drt.add_argument("--json", action="store_true")
+    _add_blue_scope_args(drt); drt.set_defaults(fn=cmd_detect)
+    dra = de_rsub.add_parser("add"); dra.add_argument("--file", default=""); dra.add_argument("--text", default="")
+    _add_blue_scope_args(dra); dra.set_defaults(fn=cmd_detect)
+    dre = de_rsub.add_parser("enable"); dre.add_argument("rule_id"); _add_blue_scope_args(dre); dre.set_defaults(fn=cmd_detect)
+    drd = de_rsub.add_parser("disable"); drd.add_argument("rule_id"); _add_blue_scope_args(drd); drd.set_defaults(fn=cmd_detect)
+    der = desub.add_parser("run"); der.add_argument("--limit", type=int, default=1000)
+    der.add_argument("--json", action="store_true"); _add_blue_scope_args(der); der.set_defaults(fn=cmd_detect)
+    dea = desub.add_parser("alerts"); dea.add_argument("--status", default=""); dea.add_argument("--asset", default="")
+    dea.add_argument("--limit", type=int, default=100); dea.add_argument("--json", action="store_true")
+    _add_blue_scope_args(dea); dea.set_defaults(fn=cmd_detect)
+    dec = desub.add_parser("coverage"); dec.add_argument("--json", action="store_true")
+    _add_blue_scope_args(dec); dec.set_defaults(fn=cmd_detect)
+    def_ = desub.add_parser("rule-from-finding"); def_.add_argument("finding_id")
+    _add_blue_scope_args(def_); def_.set_defaults(fn=cmd_detect)
+
+    inc = sub.add_parser("incident", help="incident lifecycle, blue agents, timeline, compliance")
+    incsub = inc.add_subparsers(dest="incident_cmd", required=True)
+    inl = incsub.add_parser("list"); inl.add_argument("--status", default=""); inl.add_argument("--asset", default="")
+    inl.add_argument("--limit", type=int, default=100); inl.add_argument("--json", action="store_true")
+    _add_blue_scope_args(inl); inl.set_defaults(fn=cmd_incident)
+    ins = incsub.add_parser("show"); ins.add_argument("incident_id"); ins.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ins); ins.set_defaults(fn=cmd_incident)
+    inb = incsub.add_parser("board"); _add_blue_scope_args(inb); inb.set_defaults(fn=cmd_incident)
+    ino = incsub.add_parser("open"); ino.add_argument("--target", required=True); ino.add_argument("--title", default="Manual incident")
+    ino.add_argument("--severity", default="medium"); ino.add_argument("--summary", default="")
+    _add_blue_scope_args(ino); ino.set_defaults(fn=cmd_incident)
+    for name in ("triage", "investigate", "snapshot"):
+        p_ = incsub.add_parser(name); p_.add_argument("incident_id"); p_.add_argument("--json", action="store_true")
+        _add_blue_scope_args(p_); p_.set_defaults(fn=cmd_incident)
+    inc_c = incsub.add_parser("contain"); inc_c.add_argument("incident_id")
+    inc_c.add_argument("--confidence", type=float, default=0.9); _add_blue_scope_args(inc_c); inc_c.set_defaults(fn=cmd_incident)
+    inc_a = incsub.add_parser("approve"); inc_a.add_argument("approval_id"); inc_a.add_argument("--deny", action="store_true")
+    _add_blue_scope_args(inc_a); inc_a.set_defaults(fn=cmd_incident)
+    inc_t = incsub.add_parser("timeline"); inc_t.add_argument("incident_id"); inc_t.add_argument("--json", action="store_true")
+    _add_blue_scope_args(inc_t); inc_t.set_defaults(fn=cmd_incident)
+    inc_comp = incsub.add_parser("compliance"); inc_comp.add_argument("incident_id")
+    _add_blue_scope_args(inc_comp); inc_comp.set_defaults(fn=cmd_incident)
+    for name in ("eradicate", "recover", "close", "false-positive"):
+        p_ = incsub.add_parser(name); p_.add_argument("incident_id"); p_.add_argument("--note", default="")
+        _add_blue_scope_args(p_); p_.set_defaults(fn=cmd_incident)
+
+    resp = sub.add_parser("respond", help="governed response actions, approvals, rollback, policy, kill switch")
+    respsub = resp.add_subparsers(dest="respond_cmd", required=True)
+    rc = respsub.add_parser("catalog"); _add_blue_scope_args(rc); rc.set_defaults(fn=cmd_respond)
+    rp = respsub.add_parser("plan"); rp.add_argument("--alert", default=""); rp.add_argument("--incident", default="")
+    rp.add_argument("--json", action="store_true"); _add_blue_scope_args(rp); rp.set_defaults(fn=cmd_respond)
+    rex = respsub.add_parser("execute"); rex.add_argument("action"); rex.add_argument("--target", required=True)
+    rex.add_argument("--incident", default=""); rex.add_argument("--params", default="{}")
+    rex.add_argument("--confidence", type=float, default=1.0); rex.add_argument("--reasoning", default="")
+    rex.add_argument("--approval-id", default=""); rex.add_argument("--json", action="store_true")
+    _add_blue_scope_args(rex); rex.set_defaults(fn=cmd_respond)
+    rap = respsub.add_parser("approve"); rap.add_argument("approval_id"); rap.add_argument("--deny", action="store_true")
+    _add_blue_scope_args(rap); rap.set_defaults(fn=cmd_respond)
+    rrb = respsub.add_parser("rollback"); rrb.add_argument("action_id")
+    _add_blue_scope_args(rrb); rrb.set_defaults(fn=cmd_respond)
+    rac = respsub.add_parser("actions"); rac.add_argument("--incident", default=""); rac.add_argument("--outcome", default="")
+    rac.add_argument("--limit", type=int, default=100); rac.add_argument("--json", action="store_true")
+    _add_blue_scope_args(rac); rac.set_defaults(fn=cmd_respond)
+    rpol = respsub.add_parser("policy"); rpol.add_argument("--set", default="")
+    rpol.add_argument("--asset-class", default="default"); rpol.add_argument("--threshold", type=float, default=None)
+    rpol.add_argument("--blast-radius", type=int, default=None); rpol.add_argument("--rapid-containment", action="store_true")
+    _add_blue_scope_args(rpol); rpol.set_defaults(fn=cmd_respond)
+    rks = respsub.add_parser("killswitch"); rks.add_argument("--engage", action="store_true")
+    rks.add_argument("--release", action="store_true"); _add_blue_scope_args(rks); rks.set_defaults(fn=cmd_respond)
+    rau = respsub.add_parser("audit"); rau.add_argument("--limit", type=int, default=100)
+    rau.add_argument("--json", action="store_true"); _add_blue_scope_args(rau); rau.set_defaults(fn=cmd_respond)
+
+    pur = sub.add_parser("purple", help="purple-team simulation, red-finding scenario, MITRE coverage")
+    pursub = pur.add_subparsers(dest="purple_cmd", required=True)
+    pus = pursub.add_parser("simulate"); pus.add_argument("technique"); pus.add_argument("--asset", required=True)
+    pus.add_argument("--json", action="store_true"); _add_blue_scope_args(pus); pus.set_defaults(fn=cmd_purple)
+    pusc = pursub.add_parser("scenario"); pusc.add_argument("finding_id"); pusc.add_argument("--asset", default="")
+    pusc.add_argument("--json", action="store_true"); _add_blue_scope_args(pusc); pusc.set_defaults(fn=cmd_purple)
+    puc = pursub.add_parser("coverage"); puc.add_argument("--markdown", action="store_true")
+    puc.add_argument("--out", default=""); puc.add_argument("--json", action="store_true")
+    _add_blue_scope_args(puc); puc.set_defaults(fn=cmd_purple)
+    puw = pursub.add_parser("write-doc"); puw.add_argument("--out", default="docs/DEFENSE_COVERAGE.md")
+    _add_blue_scope_args(puw); puw.set_defaults(fn=cmd_purple)
+
+    pat = sub.add_parser("patch", help="remediation / patch suggestions (never auto-applied)")
+    patsub = pat.add_subparsers(dest="patch_cmd", required=True)
+    pas = patsub.add_parser("suggest"); pas.add_argument("finding_id"); pas.add_argument("--json", action="store_true")
+    _add_blue_scope_args(pas); pas.set_defaults(fn=cmd_patch)
+    pal = patsub.add_parser("list"); pal.add_argument("--limit", type=int, default=100); pal.add_argument("--json", action="store_true")
+    _add_blue_scope_args(pal); pal.set_defaults(fn=cmd_patch)
+    paa = patsub.add_parser("apply-staging"); paa.add_argument("patch_id"); paa.add_argument("--staging-dir", required=True)
+    paa.add_argument("--test-cmd", nargs=argparse.REMAINDER, default=[]); paa.add_argument("--allow-production", action="store_true")
+    _add_blue_scope_args(paa); paa.set_defaults(fn=cmd_patch)
+    patg = patsub.add_parser("tag"); patg.add_argument("finding_id"); patg.add_argument("--cve", default="")
+    _add_blue_scope_args(patg); patg.set_defaults(fn=cmd_patch)
+
+    dfn = sub.add_parser("defend", help="run the defensive planner loop (triage/investigate/respond)")
+    dfn.add_argument("objective", nargs="?", default="triage this alert")
+    dfn.add_argument("--alert", default=""); dfn.add_argument("--incident", default="")
+    dfn.add_argument("--max-turns", type=int, default=8); dfn.add_argument("--no-llm", action="store_true")
+    dfn.add_argument("--quiet", action="store_true"); dfn.add_argument("--json", action="store_true")
+    _add_blue_scope_args(dfn); dfn.set_defaults(fn=cmd_defend)
 
     db = sub.add_parser("dashboard")
     db.add_argument("--host", default="127.0.0.1"); db.add_argument("--port", type=int, default=8765)

@@ -107,6 +107,11 @@ class Orchestrator:
                 advance_finding(st, fid, "verified", ev_id, note="auto-verified: replayable evidence bound")
             except Exception:
                 pass
+        try:
+            from .detect.engine import link_finding_to_blue
+            link_finding_to_blue(st, st.get_finding(fid) or f)
+        except Exception:
+            pass
         return fid
 
     async def _final_summary(self, aid: str, objective: str, targets: list[str],

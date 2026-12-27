@@ -58,3 +58,18 @@ isolation, and outcome metrics. Remaining limitations are environmental/document
 cgroup for cgroup limits, unpinned manifest entries until verified pins are supplied) and
 deliberate divergences (SQLite, no Docker/PostgreSQL, native tool ladder and sudo gate
 that ARTEX does not have). See `docs/ARTEX_PARITY_MATRIX.md` and `docs/PARITY.md`.
+
+## Blue-team / SOC extension (Cyber-only; ARTEX has no blue-team side)
+
+| Axis | ARTEX | Cyber_Agentic_Tool | Status | Notes |
+|---|---|---|---|---|
+| Telemetry ingestion | — | `detect/connectors.py`: auth/syslog/auditd/journald/osquery/Suricata/Zeek/CEF/LEEF/Wazuh/ECS/CloudTrail/traffic | **Better (Cyber design)** | Canonical OCSF-style schema, idempotent ids |
+| Detection rules | — | Sigma-style YAML parser/evaluator + 14 starter rules + auto rules from verified findings | **Better (Cyber design)** | Subset of Sigma; ATT&CK mapped |
+| Behavioral + correlation + fusion | — | Baselines, 7 correlation chains, noisy-OR fusion (single weak signal never alerts) | **Better (Cyber design)** | Deterministic, evidence-bound |
+| Incident lifecycle + blue agents | — | Evidence-required state machine, timeline with tier + reversal, triage/investigation/TI/forensics/response/compliance agents | **Better (Cyber design)** | |
+| Governed response | — | SAFE/CAUTION/DESTRUCTIVE classifier, observe-only default, approval queue, rollback, kill switch, hash-chained audit | **Better (Cyber design)** | No-downgrade by urgency; DESTRUCTIVE human-only |
+| Scope invariant | — | `detect/scope.py` on every event/action; out-of-scope logged, no bypass | **Better (Cyber design)** | Section 0 invariant |
+| Purple team + coverage | — | Safe simulations, red-finding→rule→detect scenario, `docs/DEFENSE_COVERAGE.md` | **Better (Cyber design)** | Backed by stored evidence |
+| Remediation / patch pipeline | — | Diffs (SQLi/XSS/traversal/redirect/SSRF/headers/deps), CVE/CVSS, never auto-apply, staging-only apply+test | **Better (Cyber design)** | |
+| SOC UI / CLI | — | SOC / Blue Team GUI view + `/api/soc/*` + `siem/detect/incident/respond/purple/patch/defend` CLI | **Better (Cyber design)** | |
+| MCP defensive servers / live cloud APIs / scheduler UI | — | Existing approval-gated MCP client can attach them; read-only CloudTrail parser only | Partial | Documented limitation |

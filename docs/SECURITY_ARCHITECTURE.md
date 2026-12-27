@@ -81,3 +81,63 @@ network target outside confirmed scope.
   validation/fallback, progress accounting, HTTPS MITM, cookie/CDP auth, independent
   evidence validation, dual-graph anchors, memory isolation/expiry, GPG verification,
   outcome metrics.
+
+## 6. Blue-team enforcement: scope invariant, response risk tiers, autonomy, audit
+
+### 6.1 Non-negotiable scope invariant (Section 0)
+Every detection source and every response action resolves its asset through `detect/scope.py`
+(`ScopeResolver`) against (1) the confirmed engagement scope (`ScopeManager`) and (2) the persistent
+asset graph (`assets` table). If it does not resolve, the event/action is logged, surfaced to the
+operator as **`out of scope, no action taken`**, and stopped. There is **no bypass flag**, and urgency /
+emergency framing never changes this check. Enforced in `DetectionEngine.ingest`,
+`ResponseExecutor.execute`, `IncidentManager.open_from_alert` / `open_manual`, and `DefenderLoop.run`.
+
+### 6.2 Response-action risk-tier table (`respond/risk.py`)
+Deterministic, independent of the LLM; reuses the three-tier pattern of `privilege_gate.py`.
+
+| Tier | Action | Reversible | Preconditions / hard rules |
+|---|---|---|---|
+| SAFE | `block_ip`, `block_domain` | yes (TTL + rollback) | explicit `indicator` required; enforced at egress guard; persisted in `defensive_denies` |
+| SAFE | `rate_limit_source` | yes | explicit `indicator`; existing `rate_limit_hook`/WAF config/governor only (never a new WAF) |
+| SAFE | `snapshot_evidence` | n/a (append-only evidence) | captures asset events, timeline, `ps`/`ss` state before containment |
+| SAFE | `notify_user` | n/a | notifier callback + audit record |
+| SAFE | `raise_priority`, `open_incident`, `increase_logging`, `enrich_ioc` | yes / n/a | logged + verified |
+| CAUTION | `isolate_host` | yes (one rollback command recorded before acting) | blast radius must be exactly 1 confirmed asset; nftables/iptables plan with loopback + optional `management_ip` allow; privileged backend required |
+| CAUTION | `kill_process` | no (restart procedure recorded) | numeric PID + full 64-hex sha256 match; re-checked immediately before SIGTERM; pattern/name kills are DESTRUCTIVE |
+| CAUTION | `disable_account` | yes (`usermod -U`) | explicit `user`; `root`/system is DESTRUCTIVE; disable not delete |
+| CAUTION | `quarantine_file` | yes (move back) | explicit `path`; raw and symlink-resolved realpath must not be a protected system path |
+| CAUTION | `rotate_credential` | via mechanism | requires existing rotation hook (`ctx.rotation_hooks`); fails closed otherwise |
+| CAUTION | `pause_container` | yes | requires operator-configured container runtime hook; fails closed otherwise |
+| DESTRUCTIVE | `wipe_host`, `reimage_host`, `restore_from_backup`, `take_production_offline`, `delete_data`, `cluster_wide_credential_rotation`, `delete_account`, `disable_account_permanent`, `broadcast_kill_processes`, unknown action, blast radius > 1 | no | **never automated**; surfaced as a human-only recommendation; `allowed=False`, `needs_approval=False` |
+
+**No-downgrade rule:** `context` keys `urgent`, `emergency`, `override`, `skip_approval` are ignored for
+classification. DESTRUCTIVE remains refused; CAUTION still requires explicit approval. Approval records
+are bound to `(action, target)` and cannot be reused for another action or asset.
+
+### 6.3 Autonomy policy, confidence and blast radius (`respond/policy.py`)
+- Levels: `observe_only` (default) → `approve_each` → `autonomous_low_risk`.
+- SAFE actions execute autonomously only under `autonomous_low_risk`, confidence ≥ per-asset-class
+  threshold, target count ≤ blast radius, kill switch off.
+- CAUTION always requires explicit approval (optionally pre-approved SAFE rapid containment only).
+- Simulation context (`simulation=True`) never triggers real containment (red/blue separation).
+- **Kill switch** (`system_flags.kill_switch`, independent of the LLM): pauses all state-changing
+  actions; only read-only observability actions remain allowed; audit entry written on engage/release.
+
+### 6.4 Audit ledger (`blue_state.py`)
+`audit_log` is append-only and hash-chained: `hash = sha256(prev_hash|ts|actor|action|target|reasoning|
+evidence_id|detail_json)`. SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers raise `ABORT`; dropping a
+trigger and editing history is detected by `verify_audit_chain()` (recomputed chain mismatch). Every
+detection, alert, policy decision, response action, refusal, rollback, incident transition and kill-switch
+change writes an audit row.
+
+### 6.5 Incident lifecycle evidence gate
+`new → triaging → investigating → contained → eradicated → recovered → closed | false_positive`.
+`transition_incident` fails closed unless a valid evidence row is supplied; every timeline row carries
+observed/technique/action/tier/reversal/evidence_id.
+
+### 6.6 Blue-team test coverage
+`tests/test_detect.py` (connectors, Sigma, baselines, correlation, fusion, scope invariant, red-blue
+graph), `tests/test_respond.py` (must-refuse/must-allow classifier, urgency bypass, out-of-scope,
+approval gate, rollback, kill switch, audit tamper, incident lifecycle), `tests/test_purple.py`,
+`tests/test_remediation.py`, `tests/test_defender.py`, `tests/test_blue_cli.py`,
+`tests/test_webui.py::test_gui_soc_blue_team_surfaces`.

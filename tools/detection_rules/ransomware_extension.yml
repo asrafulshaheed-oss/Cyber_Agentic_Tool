@@ -1,0 +1,18 @@
+title: Ransomware Encryption File Extension
+id: sigma-ransomware-001
+description: File event with a known ransomware-style encrypted extension.
+level: critical
+logsource:
+  category: file
+detection:
+  selection:
+    category: file
+    message|endswith:
+      - ".encrypted"
+      - ".locked"
+      - ".crypt"
+      - ".ransom"
+  condition: selection
+tags:
+  - attack.impact
+  - attack.t1486

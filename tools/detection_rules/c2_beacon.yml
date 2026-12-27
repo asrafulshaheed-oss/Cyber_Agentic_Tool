@@ -1,0 +1,19 @@
+title: Command and Control Beacon or DNS Tunneling Signal
+id: sigma-c2-beacon-001
+description: IDS/NSM alert describing C2 beaconing, DNS tunneling or command-and-control traffic.
+level: high
+logsource:
+  category: ids_alert
+detection:
+  selection:
+    category: ids_alert
+    message|contains:
+      - "c2"
+      - "beacon"
+      - "command and control"
+      - "dns tunnel"
+      - "tunneling"
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.t1071

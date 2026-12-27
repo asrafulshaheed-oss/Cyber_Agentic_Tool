@@ -125,3 +125,35 @@ providers are the OpenCode-style system in `agentic_kali/research.py`; Crash Clu
   anchors + prior-asset reuse.
 - **Ecosystem**: optional GPG signature verification for portable tools, memory provenance/
   confidence/expiry/dedupe/target isolation, outcome metrics, adversarial test suite in CI.
+
+## Blue-team / SIEM / SOC pass (2026-12-27)
+
+Cyber is now full-spectrum **red + blue + purple**; ARTEX remains pentest-only and has no equivalent of:
+
+- **Telemetry ingestion**: host (auth.log, syslog, auditd, journald, osquery), network (Suricata EVE, Zeek,
+  Cyber traffic capture), SIEM (Wazuh JSON/REST, CEF, LEEF, Elastic ECS, CloudTrail read-only) → one
+  OCSF-style canonical event schema with MITRE ATT&CK tagging (`detect/`).
+- **Detection engine**: Sigma-style YAML rules (14 starter rules), behavioral baselines, correlation chains
+  (brute→success→sudo→outbound, port scan, DNS tunnel, C2 beacon, exfil, multi-source login, file-write
+  burst), noisy-OR confidence fusion, auto-generated rules from verified red findings.
+- **Shared red+blue graph**: alerts/detections/incidents live in the same SQLite store and asset graph as
+  red findings; verified findings raise alert priority and vice versa.
+- **Section 0 scope invariant**: every event/response resolves to confirmed scope/asset graph; out-of-scope
+  is logged as "out of scope, no action taken"; no bypass flag; urgency cannot bypass it.
+- **Governed response**: deterministic SAFE/CAUTION/DESTRUCTIVE classifier, observe-only default policy,
+  approve-each / autonomous-low-risk, confidence thresholds, blast-radius guard, kill switch, approval
+  queue bound to (action, target), rollback recorded before execution, verification, append-only
+  hash-chained audit ledger, structured incident timeline.
+- **Incident lifecycle + blue agents**: evidence-required transitions, triage/investigation/threat-intel/
+  forensics/response/compliance agents, compliance mapping (guidance only).
+- **Defender planner**: same validated-intent pipeline as the red planner with scope checks, bypass-key
+  stripping, deterministic fallback and durable intents.
+- **Purple team + remediation**: safe synthetic adversary emulation, red-finding scenario verification,
+  MITRE coverage matrix (`docs/DEFENSE_COVERAGE.md`), patch/config/dependency diffs with CVE/CVSS and
+  staging-only apply (never auto-applied to production).
+- **SOC UI + CLI**: WebUI SOC / Blue Team view + `/api/soc/*`; CLI `siem`, `detect`, `incident`, `respond`,
+  `purple`, `patch`, `defend`.
+
+Deliberate limitations (documented in `docs/BLUE_TEAM.md` §10): Sigma subset, lightweight baselines,
+coarse governor fallback for rate limiting when no hook/WAF config is supplied, hook-dependent actions,
+local SQLite event store, guidance-only compliance mapping. See `docs/PARITY.md` §9 for the full matrix.

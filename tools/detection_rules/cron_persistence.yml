@@ -1,0 +1,14 @@
+title: Cron Scheduled Command
+id: sigma-cron-001
+description: A cron job executed a command (possible persistence).
+level: low
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: cron
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1053.003

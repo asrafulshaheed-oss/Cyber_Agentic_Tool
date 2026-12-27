@@ -1,0 +1,15 @@
+title: DNS Tunneling - Long Encoded Subdomains
+id: sigma-dns-tunnel-001
+description: Repeated DNS queries with long encoded labels (tunneling/exfil).
+level: high
+logsource:
+  category: dns
+detection:
+  selection:
+    category: dns
+    query|re: "^[a-z0-9_-]{28,}\."
+  timeframe: 120
+  condition: selection | count(selection) by host >= 3
+tags:
+  - attack.command_and_control
+  - attack.t1071.004

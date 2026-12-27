@@ -1,0 +1,19 @@
+title: SSH Brute Force - Repeated Failed Logins
+id: sigma-ssh-bruteforce-001
+status: stable
+description: Detects repeated failed SSH authentication attempts from one source IP.
+author: Cyber_Agentic_Tool
+level: high
+logsource:
+  category: authentication
+  product: linux
+detection:
+  selection:
+    category: authentication
+    action: ssh_failed
+    outcome: failure
+  timeframe: 60
+  condition: selection | count(selection) by src_ip >= 5
+tags:
+  - attack.credential_access
+  - attack.t1110

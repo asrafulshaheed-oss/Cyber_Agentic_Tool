@@ -1,0 +1,20 @@
+title: Suspicious Cloud Control-Plane Activity
+id: sigma-cloudtrail-001
+description: CloudTrail events that disable logging or create persistent access.
+level: high
+logsource:
+  category: cloud
+detection:
+  selection:
+    category: cloud
+    action|contains:
+      - "stoplogging"
+      - "deletetrail"
+      - "createaccesskey"
+      - "attachuserpolicy"
+      - "attachrolepolicy"
+      - "putuserpolicy"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.t1562

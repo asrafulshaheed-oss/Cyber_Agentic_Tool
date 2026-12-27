@@ -1,0 +1,785 @@
+"""Blue-team / SIEM / incident-response persistence (SQLite schema v4 mixin).
+
+One shared database and one shared asset graph serve both the red-team and the
+blue-team sides:
+
+    telemetry_sources -> events -> detections -> alerts -> incidents
+    incidents -> incident_events / incident_timeline / response_actions
+    audit_log is an append-only, hash-chained ledger (DB triggers block UPDATE).
+
+Every detection/alert/response row is keyed by an asset that must resolve to
+the confirmed scope/asset graph (enforced in ``detect``/``respond``; the store
+records the ``in_scope`` flag so out-of-scope rows are auditable but inert).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+
+_INCIDENT_STATES = ("new", "triaging", "investigating", "contained",
+                    "eradicated", "recovered", "closed", "false_positive")
+_INCIDENT_TRANSITIONS = {
+    "new": {"triaging", "false_positive"},
+    "triaging": {"investigating", "contained", "false_positive"},
+    "investigating": {"contained", "false_positive", "eradicated"},
+    "contained": {"eradicated", "recovered", "investigating"},
+    "eradicated": {"recovered"},
+    "recovered": {"closed"},
+    "closed": set(),
+    "false_positive": set(),
+}
+_RESPONSE_OUTCOMES = ("proposed", "awaiting_approval", "approved", "denied", "executed",
+                      "verified", "rolled_back", "failed", "refused")
+
+
+def _bnow() -> float:
+    return time.time()
+
+
+def _bjson(raw, default=None):
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+class BlueStoreMixin:
+    """Defensive tables + methods mixed into ``store.Store``."""
+
+    # ======================================================================
+    # telemetry sources + events
+    # ======================================================================
+    def upsert_source(self, source_id: str, kind: str, name: str = "", config: dict | None = None,
+                      status: str = "active", error: str = "") -> str:
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO telemetry_sources(id, kind, name, config_json, status, last_seen, created, "
+                "events_count, error) VALUES (?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, name=excluded.name, "
+                "config_json=excluded.config_json, status=excluded.status, error=excluded.error",
+                (source_id, kind or "", name or source_id, json.dumps(config or {}, default=str),
+                 status or "active", now, now, 0, error or ""))
+            self.conn.commit()
+        return source_id
+
+    def get_source(self, source_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM telemetry_sources WHERE id=?", (source_id,)).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["config"] = _bjson(d.pop("config_json", "{}"), {})
+        return d
+
+    def list_sources(self, limit: int = 200) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM telemetry_sources ORDER BY last_seen DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["config"] = _bjson(d.pop("config_json", "{}"), {})
+            out.append(d)
+        return out
+
+    def touch_source(self, source_id: str, *, added: int = 0, error: str = "",
+                     status: str | None = None) -> None:
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE telemetry_sources SET last_seen=?, events_count=events_count+?, "
+                "error=CASE WHEN ? != '' THEN ? ELSE error END, "
+                "status=CASE WHEN ? IS NOT NULL THEN ? ELSE status END WHERE id=?",
+                (now, int(added), error or "", (error or "")[:500], status, status, source_id))
+            self.conn.commit()
+
+    def add_event(self, event: dict) -> str:
+        eid = str(event.get("id") or ("E-" + uuid.uuid4().hex[:14]))
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO events(id, source_id, ts, ingest_ts, severity, category, host, user_name, "
+                "process, process_hash, src_ip, dst_ip, src_port, dst_port, protocol, technique, asset, "
+                "raw_ref, normalized_json, confidence, tenant, provenance, in_scope, raw_preview) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO NOTHING",
+                (eid, str(event.get("source_id") or ""), float(event.get("ts") or now), now,
+                 str(event.get("severity") or "info"), str(event.get("category") or ""),
+                 str(event.get("host") or ""), str(event.get("user") or event.get("user_name") or ""),
+                 str(event.get("process") or ""), str(event.get("process_hash") or ""),
+                 str(event.get("src_ip") or ""), str(event.get("dst_ip") or ""),
+                 int(event.get("src_port") or 0), int(event.get("dst_port") or 0),
+                 str(event.get("protocol") or ""), str(event.get("technique") or ""),
+                 str(event.get("asset") or ""), str(event.get("raw_ref") or ""),
+                 json.dumps(event, default=str), float(event.get("confidence", 0.5) or 0.0),
+                 str(event.get("tenant") or ""), str(event.get("provenance") or ""),
+                 int(bool(event.get("in_scope", True))), str(event.get("raw_preview") or "")[:2000]))
+            self.conn.commit()
+        return eid
+
+    def add_events(self, events: list[dict]) -> list[str]:
+        """Batch insert (one transaction) for high-throughput ingestion."""
+        ids: list[str] = []
+        now = _bnow()
+        rows = []
+        for event in events or []:
+            eid = str(event.get("id") or ("E-" + uuid.uuid4().hex[:14]))
+            ids.append(eid)
+            rows.append((
+                eid, str(event.get("source_id") or ""), float(event.get("ts") or now), now,
+                str(event.get("severity") or "info"), str(event.get("category") or ""),
+                str(event.get("host") or ""), str(event.get("user") or event.get("user_name") or ""),
+                str(event.get("process") or ""), str(event.get("process_hash") or ""),
+                str(event.get("src_ip") or ""), str(event.get("dst_ip") or ""),
+                int(event.get("src_port") or 0), int(event.get("dst_port") or 0),
+                str(event.get("protocol") or ""), str(event.get("technique") or ""),
+                str(event.get("asset") or ""), str(event.get("raw_ref") or ""),
+                json.dumps(event, default=str), float(event.get("confidence", 0.5) or 0.0),
+                str(event.get("tenant") or ""), str(event.get("provenance") or ""),
+                int(bool(event.get("in_scope", True))), str(event.get("raw_preview") or "")[:2000]))
+        if not rows:
+            return ids
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO events(id, source_id, ts, ingest_ts, severity, category, host, "
+                "user_name, process, process_hash, src_ip, dst_ip, src_port, dst_port, protocol, "
+                "technique, asset, raw_ref, normalized_json, confidence, tenant, provenance, in_scope, "
+                "raw_preview) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            self.conn.commit()
+        return ids
+
+    def _event_row(self, row) -> dict:
+        d = dict(row)
+        norm = _bjson(d.pop("normalized_json", "{}"), {}) or {}
+        d["normalized"] = norm
+        d["user"] = d.get("user_name") or norm.get("user") or ""
+        return d
+
+    def get_event(self, event_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        return self._event_row(r) if r else None
+
+    def list_events(self, *, asset: str = "", source: str = "", category: str = "",
+                    severity: str = "", technique: str = "", host: str = "", user: str = "",
+                    src_ip: str = "", query: str = "", since: float = 0.0, until: float = 0.0,
+                    limit: int = 200, offset: int = 0) -> list[dict]:
+        clauses, params = [], []
+        if asset:
+            clauses.append("asset=?"); params.append(asset)
+        if source:
+            clauses.append("source_id=?"); params.append(source)
+        if category:
+            clauses.append("category=?"); params.append(category)
+        if severity:
+            clauses.append("severity=?"); params.append(severity)
+        if technique:
+            clauses.append("technique LIKE ?"); params.append(f"%{technique}%")
+        if host:
+            clauses.append("host=?"); params.append(host)
+        if user:
+            clauses.append("user_name=?"); params.append(user)
+        if src_ip:
+            clauses.append("src_ip=?"); params.append(src_ip)
+        if since:
+            clauses.append("ts>=?"); params.append(float(since))
+        if until:
+            clauses.append("ts<=?"); params.append(float(until))
+        if query:
+            like = f"%{query}%"
+            clauses.append("(normalized_json LIKE ? OR raw_preview LIKE ? OR host LIKE ? OR "
+                           "user_name LIKE ? OR process LIKE ? OR src_ip LIKE ? OR dst_ip LIKE ?)")
+            params.extend([like] * 7)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM events {where} ORDER BY ts DESC LIMIT ? OFFSET ?",
+            (*params, int(limit), int(offset))).fetchall()
+        return [self._event_row(r) for r in rows]
+
+    def events_by_ids(self, ids: list[str]) -> list[dict]:
+        ids = [str(x) for x in (ids or []) if x]
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        rows = self.conn.execute(f"SELECT * FROM events WHERE id IN ({marks}) ORDER BY ts", ids).fetchall()
+        return [self._event_row(r) for r in rows]
+
+    def event_count(self, **filters) -> int:
+        asset = filters.get("asset", "")
+        if asset:
+            r = self.conn.execute("SELECT COUNT(*) FROM events WHERE asset=?", (asset,)).fetchone()
+        else:
+            r = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()
+        return int(r[0] if r else 0)
+
+    def event_stats(self) -> dict:
+        by_sev = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT severity, COUNT(*) FROM events GROUP BY severity").fetchall()}
+        by_cat = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT category, COUNT(*) FROM events GROUP BY category ORDER BY COUNT(*) DESC LIMIT 20").fetchall()}
+        by_asset = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT asset, COUNT(*) FROM events WHERE asset!='' GROUP BY asset ORDER BY COUNT(*) DESC LIMIT 50").fetchall()}
+        by_tech = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT technique, COUNT(*) FROM events WHERE technique!='' GROUP BY technique "
+            "ORDER BY COUNT(*) DESC LIMIT 50").fetchall()}
+        total = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        return {"total": total, "by_severity": by_sev, "by_category": by_cat,
+                "by_asset": by_asset, "by_technique": by_tech}
+
+    # ======================================================================
+    # detections + alerts
+    # ======================================================================
+    def add_detection(self, detection: dict) -> str:
+        did = str(detection.get("id") or ("D-" + uuid.uuid4().hex[:12]))
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO detections(id, rule_id, title, event_ids_json, asset, confidence, "
+                "mitre_technique, status, severity, created, kind, detail_json, assessment_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (did, str(detection.get("rule_id") or ""), str(detection.get("title") or ""),
+                 json.dumps(detection.get("event_ids") or [], default=str),
+                 str(detection.get("asset") or ""), float(detection.get("confidence", 0.0) or 0.0),
+                 str(detection.get("mitre_technique") or ""), str(detection.get("status") or "new"),
+                 str(detection.get("severity") or "medium"), float(detection.get("created") or now),
+                 str(detection.get("kind") or "signature"),
+                 json.dumps(detection.get("detail") or {}, default=str),
+                 str(detection.get("assessment_id") or "")))
+            self.conn.commit()
+        return did
+
+    def list_detections(self, *, status: str = "", asset: str = "", limit: int = 200) -> list[dict]:
+        clauses, params = [], []
+        if status:
+            clauses.append("status=?"); params.append(status)
+        if asset:
+            clauses.append("asset=?"); params.append(asset)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM detections {where} ORDER BY created DESC LIMIT ?",
+            (*params, int(limit))).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["event_ids"] = _bjson(d.pop("event_ids_json", "[]"), [])
+            d["detail"] = _bjson(d.pop("detail_json", "{}"), {})
+            out.append(d)
+        return out
+
+    def get_detection(self, detection_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM detections WHERE id=?", (detection_id,)).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["event_ids"] = _bjson(d.pop("event_ids_json", "[]"), [])
+        d["detail"] = _bjson(d.pop("detail_json", "{}"), {})
+        return d
+
+    def add_alert(self, alert: dict) -> str:
+        aid = str(alert.get("id") or ("AL-" + uuid.uuid4().hex[:12]))
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO alerts(id, detection_id, rule_id, title, asset, severity, priority, status, "
+                "confidence, mitre_technique, in_scope, incident_id, event_ids_json, evidence_json, "
+                "detail_json, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET title=excluded.title, severity=excluded.severity, "
+                "priority=MAX(alerts.priority, excluded.priority), confidence=excluded.confidence, "
+                "mitre_technique=excluded.mitre_technique, in_scope=excluded.in_scope, "
+                "event_ids_json=excluded.event_ids_json, detail_json=excluded.detail_json, "
+                "updated=excluded.updated",
+                (aid, str(alert.get("detection_id") or ""), str(alert.get("rule_id") or ""),
+                 str(alert.get("title") or ""), str(alert.get("asset") or ""),
+                 str(alert.get("severity") or "medium"), int(alert.get("priority", 5) or 5),
+                 str(alert.get("status") or "new"), float(alert.get("confidence", 0.0) or 0.0),
+                 str(alert.get("mitre_technique") or ""), int(bool(alert.get("in_scope", True))),
+                 str(alert.get("incident_id") or ""),
+                 json.dumps(alert.get("event_ids") or [], default=str),
+                 json.dumps(alert.get("evidence") or {}, default=str),
+                 json.dumps(alert.get("detail") or {}, default=str), now, now))
+            self.conn.commit()
+        return aid
+
+    def _alert_row(self, row) -> dict:
+        d = dict(row)
+        d["event_ids"] = _bjson(d.pop("event_ids_json", "[]"), [])
+        d["evidence"] = _bjson(d.pop("evidence_json", "{}"), {})
+        d["detail"] = _bjson(d.pop("detail_json", "{}"), {})
+        return d
+
+    def get_alert(self, alert_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM alerts WHERE id=?", (alert_id,)).fetchone()
+        return self._alert_row(r) if r else None
+
+    def list_alerts(self, *, status: str = "", asset: str = "", incident_id: str = "",
+                    in_scope: int | None = None, limit: int = 200) -> list[dict]:
+        clauses, params = [], []
+        if status:
+            clauses.append("status=?"); params.append(status)
+        if asset:
+            clauses.append("asset=?"); params.append(asset)
+        if incident_id:
+            clauses.append("incident_id=?"); params.append(incident_id)
+        if in_scope is not None:
+            clauses.append("in_scope=?"); params.append(int(bool(in_scope)))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM alerts {where} ORDER BY priority ASC, created DESC LIMIT ?",
+            (*params, int(limit))).fetchall()
+        return [self._alert_row(r) for r in rows]
+
+    def update_alert(self, alert_id: str, **fields) -> dict:
+        allowed = {"status", "priority", "incident_id", "severity", "evidence_json", "detail_json"}
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k in ("evidence_json", "detail_json") and not isinstance(v, str):
+                v = json.dumps(v, default=str)
+            sets.append(f"{k}=?")
+            params.append(v)
+        if not sets:
+            return self.get_alert(alert_id) or {}
+        sets.append("updated=?")
+        params.append(_bnow())
+        params.append(alert_id)
+        with self._lock:
+            self.conn.execute(f"UPDATE alerts SET {', '.join(sets)} WHERE id=?", params)
+            self.conn.commit()
+        return self.get_alert(alert_id) or {}
+
+    def alert_counts(self) -> dict:
+        by_status = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT status, COUNT(*) FROM alerts GROUP BY status").fetchall()}
+        by_sev = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT severity, COUNT(*) FROM alerts GROUP BY severity").fetchall()}
+        out_of_scope = int(self.conn.execute(
+            "SELECT COUNT(*) FROM alerts WHERE in_scope=0").fetchone()[0])
+        return {"total": int(self.conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]),
+                "by_status": by_status, "by_severity": by_sev, "out_of_scope": out_of_scope}
+
+    # ======================================================================
+    # detection rules
+    # ======================================================================
+    def upsert_rule(self, rule: dict) -> str:
+        rid = str(rule.get("id") or "")
+        if not rid:
+            basis = f"{rule.get('source', 'local')}|{rule.get('title', '')}|{rule.get('rule_text', '')[:400]}"
+            rid = "R-" + hashlib.sha1(basis.encode("utf-8", errors="replace")).hexdigest()[:12]
+        now = _bnow()
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT version, created FROM detection_rules WHERE id=?", (rid,)).fetchone()
+            ver = int(rule.get("version") or ((existing["version"] + 1) if existing else 1))
+            created = float(existing["created"]) if existing else now
+            self.conn.execute(
+                "INSERT INTO detection_rules(id, source, rule_text, language, enabled, version, "
+                "mitre_technique, severity, description, title, auto_generated, created, updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET source=excluded.source, rule_text=excluded.rule_text, "
+                "language=excluded.language, enabled=excluded.enabled, version=excluded.version, "
+                "mitre_technique=excluded.mitre_technique, severity=excluded.severity, "
+                "description=excluded.description, title=excluded.title, "
+                "auto_generated=excluded.auto_generated, updated=excluded.updated",
+                (rid, str(rule.get("source") or "local"), str(rule.get("rule_text") or ""),
+                 str(rule.get("language") or "sigma"), int(bool(rule.get("enabled", True))), ver,
+                 str(rule.get("mitre_technique") or ""), str(rule.get("severity") or "medium"),
+                 str(rule.get("description") or ""), str(rule.get("title") or ""),
+                 int(bool(rule.get("auto_generated", False))), created, now))
+            self.conn.commit()
+        return rid
+
+    def _table_exists(self, name: str) -> bool:
+        r = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        return bool(r)
+
+    def list_rules(self, *, enabled: bool | None = None, limit: int = 500) -> list[dict]:
+        if enabled is None:
+            rows = self.conn.execute(
+                "SELECT * FROM detection_rules ORDER BY created LIMIT ?", (int(limit),)).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM detection_rules WHERE enabled=? ORDER BY created LIMIT ?",
+                (int(bool(enabled)), int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_rule(self, rule_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM detection_rules WHERE id=?", (rule_id,)).fetchone()
+        return dict(r) if r else None
+
+    def set_rule_enabled(self, rule_id: str, enabled: bool) -> bool:
+        with self._lock:
+            cur = self.conn.execute("UPDATE detection_rules SET enabled=?, updated=? WHERE id=?",
+                                    (int(bool(enabled)), _bnow(), rule_id))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # ======================================================================
+    # incidents + timeline
+    # ======================================================================
+    def create_incident(self, incident: dict) -> str:
+        iid = str(incident.get("id") or ("INC-" + uuid.uuid4().hex[:10]))
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO incidents(id, title, severity, status, confidence, asset, owner_agent, "
+                "summary, root_cause, impact_json, created_at, updated_at, closed_at, "
+                "evidence_ids_json, related_alerts_json, compliance_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (iid, str(incident.get("title") or ""), str(incident.get("severity") or "medium"),
+                 str(incident.get("status") or "new"), float(incident.get("confidence", 0.0) or 0.0),
+                 str(incident.get("asset") or ""), str(incident.get("owner_agent") or "defender"),
+                 str(incident.get("summary") or ""), str(incident.get("root_cause") or ""),
+                 json.dumps(incident.get("impact") or {}, default=str), now, now, 0.0,
+                 json.dumps(incident.get("evidence_ids") or [], default=str),
+                 json.dumps(incident.get("related_alerts") or [], default=str),
+                 json.dumps(incident.get("compliance") or {}, default=str)))
+            self.conn.commit()
+        return iid
+
+    def _incident_row(self, row) -> dict:
+        d = dict(row)
+        for k, dst in (("impact_json", "impact"), ("evidence_ids_json", "evidence_ids"),
+                       ("related_alerts_json", "related_alerts"), ("compliance_json", "compliance")):
+            d[dst] = _bjson(d.pop(k, None), [] if "ids" in k or "alerts" in k else {})
+        return d
+
+    def get_incident(self, incident_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        if not r:
+            return None
+        out = self._incident_row(r)
+        out["timeline"] = self.list_timeline(incident_id)
+        out["events"] = self.list_incident_events(incident_id)
+        out["response_actions"] = self.list_response_actions(incident_id=incident_id)
+        return out
+
+    def list_incidents(self, *, status: str = "", asset: str = "", limit: int = 200) -> list[dict]:
+        clauses, params = [], []
+        if status:
+            clauses.append("status=?"); params.append(status)
+        if asset:
+            clauses.append("asset=?"); params.append(asset)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM incidents {where} ORDER BY updated_at DESC LIMIT ?",
+            (*params, int(limit))).fetchall()
+        return [self._incident_row(r) for r in rows]
+
+    def update_incident(self, incident_id: str, **fields) -> dict:
+        allowed = {"title", "severity", "confidence", "asset", "owner_agent", "summary",
+                   "root_cause", "impact_json", "evidence_ids_json", "related_alerts_json",
+                   "compliance_json", "closed_at"}
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k.endswith("_json") and not isinstance(v, str):
+                v = json.dumps(v, default=str)
+            sets.append(f"{k}=?")
+            params.append(v)
+        if not sets:
+            return self.get_incident(incident_id) or {}
+        sets.append("updated_at=?")
+        params.append(_bnow())
+        params.append(incident_id)
+        with self._lock:
+            self.conn.execute(f"UPDATE incidents SET {', '.join(sets)} WHERE id=?", params)
+            self.conn.commit()
+        return self.get_incident(incident_id) or {}
+
+    def transition_incident(self, incident_id: str, status: str, *,
+                            evidence_id: str = "", note: str = "") -> dict:
+        """Move an incident through its lifecycle. Fail closed: every transition
+        requires an evidence row (append-only) so the state change is auditable."""
+        if status not in _INCIDENT_STATES:
+            raise ValueError(f"unknown incident status: {status}")
+        if not evidence_id:
+            raise PermissionError(f"incident transition to {status} requires evidence")
+        ev = self.conn.execute("SELECT 1 FROM evidence WHERE id=?", (evidence_id,)).fetchone()
+        if not ev:
+            raise PermissionError(f"evidence not found: {evidence_id}")
+        with self._lock:
+            row = self.conn.execute("SELECT status, evidence_ids_json FROM incidents WHERE id=?",
+                                    (incident_id,)).fetchone()
+            if not row:
+                raise KeyError(f"incident not found: {incident_id}")
+            cur = row["status"] or "new"
+            if cur == status:
+                return self.get_incident(incident_id) or {}
+            if status not in _INCIDENT_TRANSITIONS.get(cur, set()):
+                raise ValueError(f"invalid incident transition {cur} -> {status}")
+            eids = _bjson(row["evidence_ids_json"], []) or []
+            if evidence_id not in eids:
+                eids.append(evidence_id)
+            closed = _bnow() if status in ("closed", "false_positive") else 0.0
+            self.conn.execute(
+                "UPDATE incidents SET status=?, updated_at=?, closed_at=?, evidence_ids_json=? WHERE id=?",
+                (status, _bnow(), closed, json.dumps(eids), incident_id))
+            self.conn.commit()
+        return self.get_incident(incident_id) or {}
+
+    def link_incident_event(self, incident_id: str, event_id: str, role: str = "observed") -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO incident_events(incident_id, event_id, role, ts) VALUES (?,?,?,?)",
+                (incident_id, event_id, role or "observed", _bnow()))
+            self.conn.commit()
+
+    def list_incident_events(self, incident_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT ie.role, ie.ts AS linked_at, e.* FROM incident_events ie "
+            "JOIN events e ON e.id=ie.event_id WHERE ie.incident_id=? ORDER BY e.ts",
+            (incident_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = self._event_row(r)
+            out.append(d)
+        return out
+
+    def add_timeline(self, incident_id: str, *, observed: str = "", technique: str = "",
+                     action: str = "", tier: str = "", reversal: str = "",
+                     evidence_id: str = "", actor: str = "defender") -> int:
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO incident_timeline(incident_id, ts, observed, technique, action, tier, "
+                "reversal, evidence_id, actor) VALUES (?,?,?,?,?,?,?,?,?)",
+                (incident_id, _bnow(), observed[:2000], technique or "", action[:1000], tier or "",
+                 reversal[:2000], evidence_id or "", actor or "defender"))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def list_timeline(self, incident_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM incident_timeline WHERE incident_id=? ORDER BY id", (incident_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def incident_counts(self) -> dict:
+        by_status = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT status, COUNT(*) FROM incidents GROUP BY status").fetchall()}
+        by_sev = {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT severity, COUNT(*) FROM incidents GROUP BY severity").fetchall()}
+        return {"total": int(self.conn.execute("SELECT COUNT(*) FROM incidents").fetchone()[0]),
+                "by_status": by_status, "by_severity": by_sev}
+
+    # ======================================================================
+    # response actions
+    # ======================================================================
+    def add_response_action(self, action: dict) -> str:
+        rid = str(action.get("id") or ("RA-" + uuid.uuid4().hex[:12]))
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO response_actions(id, incident_id, action, target, argv_json, risk_class, "
+                "approval_id, executed_at, expires_at, reversible, rollback_ref, outcome, reasoning, "
+                "verified, evidence_id, detail_json, created, updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, str(action.get("incident_id") or ""), str(action.get("action") or ""),
+                 str(action.get("target") or ""), json.dumps(action.get("argv") or [], default=str),
+                 str(action.get("risk_class") or "SAFE"), str(action.get("approval_id") or ""),
+                 float(action.get("executed_at") or 0.0), float(action.get("expires_at") or 0.0),
+                 int(bool(action.get("reversible", True))), str(action.get("rollback_ref") or ""),
+                 str(action.get("outcome") or "proposed"), str(action.get("reasoning") or ""),
+                 int(bool(action.get("verified", False))), str(action.get("evidence_id") or ""),
+                 json.dumps(action.get("detail") or {}, default=str), now, now))
+            self.conn.commit()
+        return rid
+
+    def _response_row(self, row) -> dict:
+        d = dict(row)
+        d["argv"] = _bjson(d.pop("argv_json", "[]"), [])
+        d["detail"] = _bjson(d.pop("detail_json", "{}"), {})
+        d["reversible"] = bool(d.get("reversible"))
+        d["verified"] = bool(d.get("verified"))
+        return d
+
+    def get_response_action(self, action_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM response_actions WHERE id=?", (action_id,)).fetchone()
+        return self._response_row(r) if r else None
+
+    def update_response_action(self, action_id: str, **fields) -> dict:
+        allowed = {"approval_id", "executed_at", "expires_at", "rollback_ref", "outcome",
+                   "verified", "evidence_id", "detail_json", "reasoning", "risk_class", "target"}
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "detail_json" and not isinstance(v, str):
+                v = json.dumps(v, default=str)
+            if k in ("verified",):
+                v = int(bool(v))
+            sets.append(f"{k}=?")
+            params.append(v)
+        if not sets:
+            return self.get_response_action(action_id) or {}
+        sets.append("updated=?")
+        params.append(_bnow())
+        params.append(action_id)
+        with self._lock:
+            self.conn.execute(f"UPDATE response_actions SET {', '.join(sets)} WHERE id=?", params)
+            self.conn.commit()
+        return self.get_response_action(action_id) or {}
+
+    def list_response_actions(self, *, incident_id: str = "", outcome: str = "",
+                              limit: int = 200) -> list[dict]:
+        clauses, params = [], []
+        if incident_id:
+            clauses.append("incident_id=?"); params.append(incident_id)
+        if outcome:
+            clauses.append("outcome=?"); params.append(outcome)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM response_actions {where} ORDER BY created DESC LIMIT ?",
+            (*params, int(limit))).fetchall()
+        return [self._response_row(r) for r in rows]
+
+    # ======================================================================
+    # append-only, hash-chained audit ledger
+    # ======================================================================
+    def append_audit(self, actor: str, action: str, target: str = "", reasoning: str = "",
+                     evidence_id: str = "", detail: dict | None = None) -> dict:
+        now = _bnow()
+        detail_s = json.dumps(detail or {}, default=str, sort_keys=True)
+        with self._lock:
+            last = self.conn.execute(
+                "SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+            prev = str(last[0]) if last and last[0] else "GENESIS"
+            material = f"{prev}|{now}|{actor}|{action}|{target}|{reasoning}|{evidence_id}|{detail_s}"
+            h = hashlib.sha256(material.encode("utf-8", errors="replace")).hexdigest()
+            cur = self.conn.execute(
+                "INSERT INTO audit_log(ts, actor, action, target, reasoning, evidence_id, "
+                "prev_hash, hash, detail_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                (now, actor or "system", action or "", target or "", reasoning or "",
+                 evidence_id or "", prev, h, detail_s))
+            self.conn.commit()
+            return {"id": int(cur.lastrowid), "ts": now, "actor": actor, "action": action,
+                    "target": target, "reasoning": reasoning, "evidence_id": evidence_id,
+                    "prev_hash": prev, "hash": h, "detail": detail or {}}
+
+    def list_audit_log(self, *, limit: int = 200, action: str = "", target: str = "") -> list[dict]:
+        clauses, params = [], []
+        if action:
+            clauses.append("action=?"); params.append(action)
+        if target:
+            clauses.append("target=?"); params.append(target)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM audit_log {where} ORDER BY id DESC LIMIT ?", (*params, int(limit))).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["detail"] = _bjson(d.pop("detail_json", "{}"), {})
+            out.append(d)
+        return out
+
+    def verify_audit_chain(self) -> dict:
+        """Recompute the hash chain; any tamper/gap is reported (fail closed)."""
+        rows = self.conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
+        prev = "GENESIS"
+        bad: list[int] = []
+        for r in rows:
+            detail_s = json.dumps(_bjson(r["detail_json"], {}) or {}, default=str, sort_keys=True)
+            material = (f"{prev}|{r['ts']}|{r['actor']}|{r['action']}|{r['target']}|"
+                        f"{r['reasoning']}|{r['evidence_id']}|{detail_s}")
+            h = hashlib.sha256(material.encode("utf-8", errors="replace")).hexdigest()
+            if r["prev_hash"] != prev or r["hash"] != h:
+                bad.append(int(r["id"]))
+            prev = r["hash"]
+        return {"entries": len(rows), "ok": not bad, "bad_ids": bad}
+
+    # ======================================================================
+    # autonomy policy + system flags (kill switch)
+    # ======================================================================
+    def set_autonomy_policy(self, asset_class: str, level: str = "observe_only", *,
+                            confidence_threshold: float = 0.8, blast_radius: int = 1,
+                            rapid_containment: bool = False, actor: str = "operator") -> dict:
+        if level not in ("observe_only", "approve_each", "autonomous_low_risk"):
+            raise ValueError(f"unknown autonomy level: {level}")
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO autonomy_policies(asset_class, level, confidence_threshold, blast_radius, "
+                "rapid_containment, updated, actor) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(asset_class) DO UPDATE SET level=excluded.level, "
+                "confidence_threshold=excluded.confidence_threshold, blast_radius=excluded.blast_radius, "
+                "rapid_containment=excluded.rapid_containment, updated=excluded.updated, "
+                "actor=excluded.actor",
+                (asset_class or "default", level, float(confidence_threshold), int(blast_radius),
+                 int(bool(rapid_containment)), _bnow(), actor or "operator"))
+            self.conn.commit()
+        return self.get_autonomy_policy(asset_class)
+
+    def get_autonomy_policy(self, asset_class: str = "default") -> dict:
+        r = self.conn.execute("SELECT * FROM autonomy_policies WHERE asset_class=?",
+                              (asset_class or "default",)).fetchone()
+        if r:
+            return dict(r)
+        return {"asset_class": asset_class or "default", "level": "observe_only",
+                "confidence_threshold": 0.8, "blast_radius": 1, "rapid_containment": 0,
+                "updated": 0.0, "actor": ""}
+
+    def list_autonomy_policies(self) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM autonomy_policies ORDER BY asset_class").fetchall()
+        out = [dict(r) for r in rows]
+        if not any(p.get("asset_class") == "default" for p in out):
+            out.insert(0, self.get_autonomy_policy("default"))
+        return out
+
+    def set_flag(self, key: str, value) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO system_flags(key, value, updated) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+                (str(key), json.dumps(value, default=str), _bnow()))
+            self.conn.commit()
+
+    def get_flag(self, key: str, default=None):
+        r = self.conn.execute("SELECT value FROM system_flags WHERE key=?", (str(key),)).fetchone()
+        if not r:
+            return default
+        try:
+            return json.loads(r[0])
+        except Exception:
+            return r[0]
+
+    def set_kill_switch(self, engaged: bool, actor: str = "operator", reason: str = "") -> dict:
+        self.set_flag("kill_switch", bool(engaged))
+        self.append_audit(actor, "kill_switch", "autonomous_actions",
+                          reason or ("engaged" if engaged else "released"),
+                          detail={"engaged": bool(engaged)})
+        return {"engaged": bool(engaged), "updated": _bnow()}
+
+    def kill_switch_engaged(self) -> bool:
+        return bool(self.get_flag("kill_switch", False))
+
+    # ======================================================================
+    # persistent defensive deny-rules (egress blocklist with TTL)
+    # ======================================================================
+    def put_defensive_deny(self, host: str, expires: float, reason: str = "") -> None:
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO defensive_denies(host, expires, reason, created) VALUES (?,?,?,?) "
+                "ON CONFLICT(host) DO UPDATE SET expires=excluded.expires, "
+                "reason=excluded.reason, created=excluded.created",
+                (str(host), float(expires), str(reason or "")[:500], now))
+            self.conn.commit()
+
+    def list_defensive_denies(self) -> list[dict]:
+        now = _bnow()
+        rows = self.conn.execute(
+            "SELECT host, expires, reason, created FROM defensive_denies WHERE expires>?",
+            (now,)).fetchall()
+        with self._lock:
+            self.conn.execute("DELETE FROM defensive_denies WHERE expires<=?", (now,))
+            self.conn.commit()
+        return [dict(r) for r in rows]
+
+    def delete_defensive_deny(self, host: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM defensive_denies WHERE host=?", (str(host),))
+            self.conn.commit()
+            return cur.rowcount > 0

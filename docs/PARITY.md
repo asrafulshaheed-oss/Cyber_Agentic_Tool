@@ -120,3 +120,44 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 6. **Multi-node / distributed workers**: intentionally single-host (local-first constraint).
 7. **Privileged (sudo) execution containment tier**: unprivileged user-namespace backends cannot execute a setuid `sudo` binary, so the interactive sudo path uses `SandboxRunner.run_interactive` (rlimit tier: scrubbed env, private scratch cwd/HOME/TMPDIR, rlimits, new process group, timeout kill, TTY inherited, output never captured). All non-sudo tools still use the strongest namespace backend.
 8. **Password handling**: by design there is no application password-collection dialog and no `sudo -S`; authentication is owned entirely by the OS `sudo` prompt on the operator's terminal. Headless/API runs skip rung 3 (and package installs) and proceed to alternatives.
+
+## 9. Blue team / SIEM / XDR / SOAR — Cyber-only differentiation (ARTEX is pentest-only)
+
+ARTEX has no telemetry ingestion, detection engine, incident lifecycle, governed response or purple-team
+loop. The following capabilities are Cyber_Agentic_Tool's own design (local, stdlib-first, shared SQLite
+state and asset graph, no Docker / no new SIEM infrastructure).
+
+| Capability (l.md / m.md / n.md) | Cyber_Agentic_Tool implementation | Status |
+|---|---|---|
+| Detection ingestion: host (auth.log, syslog, auditd, journald, osquery) | `detect/connectors.py` parsers → canonical OCSF-style events (`events` table), deterministic ids, source health | ✅ |
+| Detection ingestion: network (Suricata EVE, Zeek, traffic capture) | `parse_suricata_eve`, `parse_zeek_log`, `parse_traffic_exchange` | ✅ |
+| SIEM integration (Wazuh REST, generic syslog/CEF/LEEF/webhook, Elastic ECS, CloudTrail read-only) | `fetch_wazuh_alerts` (HTTPS, TLS verification never disabled), `parse_cef_line`, `parse_leef_line`, `parse_elastic_ecs`, `parse_cloudtrail_record`, generic JSON | ✅ (connect, not replace) |
+| Canonical event schema + MITRE ATT&CK tagging | `detect/schema.py`, `detect/mitre.py` curated catalog + Sigma-rule→ATT&CK mapping | ✅ |
+| Same asset/exploration graph for red + blue | `alerts`/`detections`/`incidents` in `store.py` + persistent asset graph edges (`has_alert`, `blue_alert_raised_on_finding`) | ✅ |
+| Sigma-style YAML rules + starter pack | `detect/sigma.py` parser/evaluator (modifiers, conditions, aggregation) + 14 rules in `tools/detection_rules/` | ✅ (subset) |
+| Behavioral baselines + correlation + confidence fusion | login hours/new process/new destination/DGA/new sudo user; brute→success→sudo→outbound, port scan, DNS tunnel, C2 beacon, exfil volume, multi-source login, file-write burst; noisy-OR fusion (single weak signal never alerts) | ✅ |
+| Auto-generate detection rule from red-team finding | `DetectionEngine.rule_from_finding` (called on verify / patch suggest / purple scenario) | ✅ |
+| Scope invariant (Section 0) | `detect/scope.py` resolves every event/action against scope + asset graph; out-of-scope logged + "out of scope, no action taken"; no bypass flag; urgency cannot change it | ✅ |
+| Incident lifecycle with evidence-required transitions + timeline | `respond/incident.py` `IncidentManager` (new→triaging→investigating→contained→eradicated→recovered→closed/false_positive), `incident_timeline` with tier + reversal | ✅ |
+| Blue specialist agents | TriageAgent, InvestigationAgent, ThreatIntelAgent, ForensicsAgent, ResponseAgent, ComplianceAgent (deterministic, evidence-bound) | ✅ |
+| Response risk-tier classifier (SAFE/CAUTION/DESTRUCTIVE) | `respond/risk.py` deterministic catalog; urgency/emergency/override never downgrade; PID+hash kill rule; blast-radius guard; DESTRUCTIVE always human-only | ✅ |
+| SAFE response actions | egress TTL block (persistent), rate-limit existing hook/WAF/governor, forensic snapshot, notify, raise priority, open incident, increase logging, enrich IOC | ✅ |
+| CAUTION response actions (approval-gated, rollback recorded) | isolate_host (reversible nft/iptables), kill_process (PID+sha256), disable_account (lock/unlock), quarantine_file (move/restore), rotate_credential (existing hook), pause_container (hook) | ✅ |
+| DESTRUCTIVE actions refused, human-only recommendation | classifier refuses automation; timeline records recommendation | ✅ |
+| Autonomy policy (observe-only default → approve-each → autonomous-low-risk), confidence thresholds, blast radius, kill switch | `respond/policy.py`, `autonomy_policies`, `system_flags`, GUI/CLI kill switch | ✅ |
+| Append-only audit ledger | hash-chained `audit_log` + SQLite UPDATE/DELETE triggers + `verify_audit_chain` | ✅ |
+| Red/blue separation | simulation context never executes real containment; simulation events labelled provenance | ✅ |
+| Defender planner (same validated-intent pipeline + scope check + deterministic fallback) | `defender_planner.py` DefenderPlanner + DefenderLoop (durable intents, LLM advisory validation, bypass-key stripping) | ✅ |
+| Purple team: simulation, red-finding scenario, coverage matrix, DEFENSE_COVERAGE.md | `respond/purple.py`, `docs/DEFENSE_COVERAGE.md` | ✅ |
+| Patch/remediation pipeline (diffs, CVE/CVSS, never auto-apply, staging-only apply+test) | `respond/remediation.py`, `patch` CLI, SOC API | ✅ |
+| Compliance mapping (NIST CSF 2.0 / SP 800-61 / ISO 27001 / PCI-DSS / GDPR) | `respond/compliance.py` (guidance only, explicit disclaimer) | ✅ |
+| SOC UI (incident board, timeline, rule manager, response queue, telemetry health, coverage matrix, policy + kill switch, audit, compliance) | WebUI **SOC / Blue Team** view + `/api/soc/*` endpoints | ✅ |
+| CLI (`siem`, `detect`, `incident`, `respond`, `purple`, `patch`, `defend`) | `cli.py` | ✅ |
+| MCP defensive servers (Wazuh MCP, zeek-mcp) | Existing approval-gated MCP client (`extensibility.py`) can attach any MCP server; dedicated Wazuh/zeek MCP adapters not bundled | ◐ |
+| Cloud connectors (AWS/Azure/GCP live APIs, Kubernetes) | Read-only CloudTrail record parsing; live cloud API connectors not bundled | ◐ |
+| Scheduled assessments / attack-simulation scheduler | Purple simulation + red planner are on-demand; a cron scheduler UI is not bundled | ◐ |
+| Enterprise-scale event storage (PostgreSQL/OpenSearch/ClickHouse) | SQLite indexed event store for local single-host deployment | ◐ (intentional local-first) |
+| Multi-tenant / remote agents / distributed workers | Single-host local design | — (intentional) |
+
+Known blue-team limitations are listed in `docs/BLUE_TEAM.md` §10 (Sigma subset, coarse governor fallback
+for rate limiting, account lock scope, hook-dependent actions, guidance-only compliance mapping).

@@ -24,6 +24,18 @@ jobs:
         run: |
           python -c "import json; d=json.load(open('tools/manifest.json')); assert d['schema']==1 and d['tools']"
           python -c "import json; d=json.load(open('tools/capabilities.json')); assert len(d['capabilities'])>=15"
+      - name: Validate starter Sigma detection rules
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from agentic_kali.detect.sigma import SigmaRule
+          files = sorted(Path('tools/detection_rules').glob('*.yml'))
+          assert len(files) >= 14, files
+          for p in files:
+              r = SigmaRule.from_yaml(p.read_text(), source='starter')
+              assert r.id and r.title and r.technique, (p.name, r.id, r.technique)
+          print('validated', len(files), 'detection rules')
+          PY
 
   unit-tests:
     name: Unit tests (Python ${{ matrix.python-version }})
@@ -98,3 +110,11 @@ jobs:
           tests/test_adversarial.py tests/test_chief_planner.py tests/test_progress.py
           tests/test_evidence_intel.py tests/test_memory.py tests/test_gpg_tools.py
           tests/test_metrics.py
+      - name: Blue-team detection, response, purple-team, remediation and defender-loop checks
+        env:
+          AGENTIC_KALI_OFFLINE: "1"
+        run: >-
+          python -m pytest -q
+          tests/test_detect.py tests/test_respond.py tests/test_purple.py
+          tests/test_remediation.py tests/test_defender.py tests/test_blue_cli.py
+          tests/test_webui.py::test_gui_soc_blue_team_surfaces

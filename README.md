@@ -8,6 +8,7 @@ Runs on **any Linux distribution** — Kali, Debian, Ubuntu, Arch, Fedora, openS
 - **Evidence-driven findings** — masked content-addressed traffic capture, evidence bound to findings, replay, retest, fail-closed lifecycle (a finding cannot be `verified` without replayable proof).
 - **Governed autonomy** — scope-derived egress allowlist, DNS pinning, noise governor, HITL approval queue, per-task budgets; deterministic guards cannot be overridden by the model.
 - **Portable tool manager + extensibility** — manifest-driven verified downloads, per-task sandbox PATH, skills, shared memory, approval-gated MCP client, worker plugins.
+- **Blue team / SIEM / SOC (full-spectrum red + blue + purple)** — pluggable telemetry connectors (auth.log, syslog, auditd, journald, osquery, Suricata EVE, Zeek, CEF, LEEF, Wazuh, Elastic ECS, CloudTrail, traffic capture), Sigma-style YAML detections mapped to MITRE ATT&CK, behavioral baselines + correlation chains + confidence fusion, incident lifecycle with timeline, governed response actions (SAFE/CAUTION/DESTRUCTIVE, rollback, kill switch, append-only hash-chained audit), purple-team coverage, and patch/remediation suggestions.
 
 > *The LLM reasons. The system provides tools, knowledge, execution, verification, memory and safety.*
 > The model is never the authority on permission: a deterministic scope + privilege guard decides what may run.
@@ -502,6 +503,73 @@ JSON API (`/api/tools/resolve`, `/api/tools/package-search`, `/api/tools/capabil
 - **Worker plugins** — Python entry points (`agentic_kali.workers`), disabled by default, explicit env
   opt-in/allowlist; results still pass through the normal guards and budgets.
 
+### Blue team / SIEM / incident response (SOC)
+
+Cyber is now a full-spectrum **red + blue + purple** platform: the same SQLite state and asset graph
+serve offensive assessments and defensive operations. Full architecture: **`docs/BLUE_TEAM.md`**;
+MITRE coverage table: **`docs/DEFENSE_COVERAGE.md`**; response risk-tier table:
+**`docs/SECURITY_ARCHITECTURE.md`**.
+
+- **Non-negotiable scope invariant** — every detection source and every response action must resolve to
+  an asset already present in the confirmed scope or the persistent asset graph. Out-of-scope telemetry
+  is logged and surfaced as `out of scope, no action taken`; there is no emergency/urgency bypass.
+- **Telemetry ingestion (`agentic_kali/detect/`)** — pluggable connectors normalize to one OCSF-style
+  canonical event schema with MITRE ATT&CK technique IDs: Linux auth.log/secure (sshd, sudo, su,
+  useradd, cron, systemd), syslog, auditd (EXECVE/SYSCALL/USER_AUTH), journald JSON, osquery JSON,
+  Suricata EVE JSON (alert/flow/dns/http/tls/fileinfo/ssh), Zeek TSV (conn/dns/http/ssl/files/notice/ssh),
+  CEF, LEEF, Wazuh alerts (JSON + read-only HTTPS REST pull), Elastic ECS, AWS CloudTrail records, and
+  Cyber's own captured HTTP exchanges. Events are deduplicated and idempotent on re-ingest.
+- **Detection engine (`detect/engine.py`, `detect/sigma.py`)** — stdlib Sigma-style YAML parser/evaluator
+  (field modifiers `contains|startswith|endswith|re|exists|cidr|gt/gte/lt/lte|base64|all|windash`,
+  boolean conditions, `1 of`/`all of`, `count(...) by ... >= N` aggregation). 14 starter rules in
+  `tools/detection_rules/` cover brute force, valid accounts, sudo, reverse shell, credential access,
+  web exploitation, scanning, DNS tunneling, C2 beacon, account creation, cron persistence, log tampering,
+  ransomware extension and cloud control-plane abuse. Plus: per-host/per-user behavioral baselines
+  (login hours, new process/destination, DGA DNS, new sudo users), correlation chains
+  (brute force → success → sudo → outbound, port scan, DNS tunneling, C2 beacon regularity, exfil volume,
+  multi-source logins, file-write burst), noisy-OR **confidence fusion** (a single weak signal never
+  raises an alert) and local IOC matching.
+- **Shared red+blue graph** — alerts/detections/incidents are written into the same `store.py` database
+  and persistent asset graph as red-team findings. A verified finding on an asset raises the priority of
+  alerts later seen touching that asset, and a new alert raises priority when a finding is linked
+  (`detect.engine.link_finding_to_blue`). A verified red finding auto-generates a Sigma rule for the
+  exploitation behavior (purple-team loop).
+- **Incident lifecycle + blue specialist agents (`respond/incident.py`)** —
+  `new → triaging → investigating → contained → eradicated → recovered → closed | false_positive`;
+  every transition requires an append-only evidence row. Deterministic agents: triage, investigation
+  (pivot events/host/network/identity, ATT&CK timeline, facts vs hypotheses), threat-intel enrichment
+  (never auto-trusted), forensics snapshot, response planning, compliance mapping (NIST CSF 2.0,
+  NIST SP 800-61, ISO 27001:2022, PCI-DSS 4.0, GDPR — guidance only, not a certification claim).
+- **Governed response (`respond/risk.py`, `respond/policy.py`, `respond/actions.py`)** — deterministic
+  three-tier classifier reusing `privilege_gate.py`'s pattern; urgency/emergency/override can never
+  downgrade a tier:
+
+  | Tier | Actions | Behaviour |
+  |---|---|---|
+  | **SAFE** | block IP/domain at egress (TTL), rate-limit at existing proxy/WAF/governor, snapshot forensic evidence, notify, raise priority, open incident, increase logging, enrich IOC | autonomous only under `autonomous_low_risk` policy when confidence ≥ threshold and within blast radius; logged + timeline entry |
+  | **CAUTION** | isolate host (reversible nftables/iptables rule with rollback command), kill process by PID + full sha256 match, disable (not delete) account, quarantine file (move, reversible), rotate credential via existing hook, pause container | queued for explicit operator approval; never executes without approval; rollback path recorded before acting; outcome verified |
+  | **DESTRUCTIVE** | wipe/reimage, restore backup, take production offline, delete data, cluster-wide rotation, delete account, pattern-match kills, unknown actions, blast radius > 1 asset | always refused for automation; surfaced as a human-only recommendation in the incident report |
+
+- **Autonomy policy + kill switch** — per asset-class posture `observe_only` (default) → `approve_each`
+  → `autonomous_low_risk`, confidence thresholds, blast-radius guard, red/blue simulation separation
+  (simulated attacks never trigger real containment), and a single kill switch that pauses all
+  state-changing actions and reverts to observe-only. Every detection, decision, action and rollback is
+  written to an append-only, hash-chained `audit_log` (SQLite triggers block UPDATE/DELETE; chain
+  verification detects tampering).
+- **Defender planner (`defender_planner.py`)** — defensive objectives ("triage this alert") run through
+  the same validated-intent pipeline as offensive ones: typed intents (`triage, investigate, snapshot,
+  contain, eradicate, recover, close, false_positive, notify, patch_suggest, hunt, conclude`), durable
+  intents, optional advisory LLM with deterministic validation (scope check, known IDs only, bypass-key
+  stripping, priority clamp) and automatic fallback.
+- **Patch / remediation (`respond/remediation.py`)** — concrete diff/config/dependency suggestions for
+  SQLi (parameterized query), XSS (output encoding), path traversal, open redirect, SSRF, missing
+  security headers, vulnerable dependencies (CVE/CVSS tagging) and generic findings; validation steps,
+  rollback, detection rule and retest plan. **Never auto-applied**; optional staging-only apply + test
+  in an explicitly supplied staging directory, production is refused.
+- **Purple team (`respond/purple.py`)** — safe synthetic adversary emulation per MITRE technique,
+  red-finding → auto rule → simulated event → verify blue detection fired, and a coverage matrix backed
+  by stored `purple_test` evidence (`docs/DEFENSE_COVERAGE.md`).
+
 ### WebUI autonomy API (usable from scripts)
 Mutating calls require `X-Requested-With: agentic-kali`.
 | Method & path | Purpose |
@@ -515,6 +583,17 @@ Mutating calls require `X-Requested-With: agentic-kali`.
 | `GET /api/tools/portable`, `POST /api/tools/install|verify|remove` | Portable tool manager (install requires `approved: true`) |
 | `GET /api/tools/capabilities`, `GET /api/tools/package-search?q=`, `POST /api/tools/resolve` | Capability map, read-only package search, 5-rung tool-resolution ladder (install/sudo require explicit approval flags) |
 | `GET /api/extensions`, `POST /api/memory`, `POST /api/memory/compact` | Skills/MCP/plugins/memory |
+| `GET /api/soc/overview`, `/api/soc/events`, `/api/soc/alerts`, `/api/soc/incidents`, `/api/soc/incidents/<id>`, `/api/soc/board` | SOC overview, SIEM search, alerts, incident board/detail (timeline, plan, compliance) |
+| `GET /api/soc/rules`, `/api/soc/coverage`, `/api/soc/telemetry`, `/api/soc/policy`, `/api/soc/audit`, `/api/soc/actions`, `/api/soc/patches`, `/api/soc/response/plan` | Rules, purple coverage, telemetry health, autonomy policies, audit chain, response actions, patches, response plan |
+| `POST /api/soc/ingest`, `/api/soc/rules`, `/api/soc/incidents/<id>/transition`, `/api/soc/defend` | Ingest telemetry, add/test/toggle rules, incident lifecycle actions, run defender loop |
+| `POST /api/soc/response/execute`, `/api/soc/response/approve`, `/api/soc/response/rollback`, `/api/soc/policy`, `/api/soc/killswitch`, `/api/soc/purple/simulate`, `/api/soc/patch/suggest` | Governed response execute/approve/rollback, autonomy policy, kill switch, purple simulation, patch suggestion |
+
+### SOC / Blue Team GUI
+The sidebar **SOC / Blue Team** view exposes the live overview cards, autonomy policy selector and kill
+switch, telemetry ingestion box + source health, Sigma rule manager (list/add/test/toggle), alert list
+with **Defend** (runs the defender planner loop), incident board + detail (attack timeline, response plan,
+compliance mapping), response actions with Approve/Deny/Rollback, purple-team coverage + simulate form,
+and the append-only audit ledger.
 
 ## What the web assessment engine finds
 
@@ -566,6 +645,16 @@ python3 cyber-agent.py skills list [--json]
 python3 cyber-agent.py memory list|search|add|compact [...]
 python3 cyber-agent.py mcp servers|tools <server>|call <server> <tool> [--arguments JSON] [--approved]
 python3 cyber-agent.py plugins list [--json]
+
+# Blue team / SIEM / incident response (pass --allow-ip/--allow-domain/--allow-target/--scope-file to scope)
+python3 cyber-agent.py siem ingest <file>|--line L|--traffic|--wazuh-url URL [--kind auto|auth|syslog|auditd|journald|osquery|suricata|zeek|cef|leef|json|wazuh|elastic|cloudtrail] [--source id] [--host asset]
+python3 cyber-agent.py siem events|sources|stats|health [--asset A] [--query Q] [--json]
+python3 cyber-agent.py detect rules list|test|add|enable|disable [...] | detect run | detect alerts | detect coverage | detect rule-from-finding <fid>
+python3 cyber-agent.py incident list|show <id>|board|open --target A|triage <id>|investigate <id>|snapshot <id>|contain <id>|approve <approval-id>|timeline <id>|compliance <id>|eradicate <id>|recover <id>|close <id>|false-positive <id>
+python3 cyber-agent.py respond catalog|plan [--alert A|--incident I]|execute <action> --target A [--incident I] [--params JSON] [--approval-id AP]|approve <AP> [--deny]|rollback <action-id>|actions|policy [--set observe_only|approve_each|autonomous_low_risk]|killswitch [--engage|--release]|audit
+python3 cyber-agent.py purple simulate <Txxxx> --asset A | purple scenario <finding-id> | purple coverage [--markdown] | purple write-doc
+python3 cyber-agent.py patch suggest <finding-id> | patch list | patch apply-staging <patch-id> --staging-dir DIR [--test-cmd ...] | patch tag <finding-id>
+python3 cyber-agent.py defend "triage this alert" [--alert A|--incident I] [--no-llm] [--max-turns N]
 ```
 
 Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALLEL`, `AGENTIC_KALI_SCAN_RATE`,
@@ -586,9 +675,24 @@ models_gateway.py             mock/local/cloud/Colab providers (openai / respons
 research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
 security.py                   ScopeManager, PolicyEngine, PrivilegeGuard, secret redaction, untrusted frames
 search_tools.py               workspace read/write/edit/glob/grep (confined) + GUI editor + gated shell
-store.py                      SQLite WAL schema v3: assessments, tasks, findings (lifecycle), evidence + links,
+store.py                      SQLite WAL schema v4: assessments, tasks, findings (lifecycle), evidence + links,
                               graph_nodes/edges, assets, todolist, intents, traces (+FTS5), blobs, exchanges,
                               approvals, budgets, auth_sessions, memory, tools, research, sessions, usage, audit
+                              + blue_state.py mixin: telemetry_sources, events, detections, alerts,
+                              detection_rules, incidents, incident_events, incident_timeline, response_actions,
+                              append-only hash-chained audit_log, autonomy_policies, system_flags,
+                              defensive_denies
+detect/                       blue-team SIEM: canonical OCSF-style event schema, connectors (auth/syslog/
+                              auditd/journald/osquery/Suricata/Zeek/CEF/LEEF/Wazuh/ECS/CloudTrail/traffic),
+                              Sigma YAML parser+evaluator, MITRE ATT&CK mapping, DetectionEngine (signature,
+                              baseline, correlation, confidence fusion, scope invariant, red-blue bridge)
+respond/                      risk.py (SAFE/CAUTION/DESTRUCTIVE response classifier), policy.py (autonomy
+                              levels, kill switch), actions.py (ResponseExecutor + SystemEnforcer, approval
+                              queue, rollback, verification), incident.py (lifecycle + blue agents),
+                              compliance.py, remediation.py (patch suggestions, staging-only apply),
+                              purple.py (simulation + MITRE coverage)
+defender_planner.py           DefenderPlanner (advisory LLM + deterministic validation) + DefenderLoop
+tools/detection_rules/        14 starter Sigma-style detection rules mapped to MITRE ATT&CK
 reporting.py                  markdown / HTML / JSON evidence-backed reports (verified-by-default, opt-in suspected/all)
 tools_registry.py / execution.py / installer.py / envdetect.py   tool discovery, argv execution, install plans
 planner_loop.py               closed-loop AutonomousLoop: wake-ups, typed intents, durable todolist/graph/traces,
@@ -606,17 +710,22 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 282 tests, ~70 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics)
+python3 -m pytest tests -q                 # full offline suite: 350 tests, ~80 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics, blue-team/SIEM/response/purple/defender)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks
 ```
 
-CI: `.github/workflows/ci.yml` runs byte-compile/JS/manifest lint, the pytest matrix (Python 3.11–3.13),
+CI: `.github/workflows/ci.yml` runs byte-compile/JS/manifest/Sigma-rule lint, the pytest matrix (Python 3.11–3.13),
 and offline integration checks (planner lifecycle + crash resume, WebUI autonomy surfaces, adversarial
 sandbox/egress/scope/classifier/tool-tamper tests, LLM chief-planner validation/fallback, progress tracker,
-evidence intelligence, memory, GPG verification, metrics). Measured micro-benchmarks (median): cache 2000 ops 0.0076 s,
+evidence intelligence, memory, GPG verification, metrics, blue-team detection/response/purple/remediation/
+defender-loop/SOC-GUI checks). Measured micro-benchmarks (median): cache 2000 ops 0.0076 s,
 1000-task DAG 0.0147 s, 500 graph nodes+edges 0.0248 s, 500 todolist set+update 0.0157 s,
 500 traces + FTS5 search 0.0509 s, 100 masked traffic exchanges + evidence 0.0587 s.
+
+Blue-team docs: **`docs/BLUE_TEAM.md`** (architecture + operations), **`docs/DEFENSE_COVERAGE.md`**
+(MITRE ATT&CK coverage backed by purple-team tests), **`docs/SECURITY_ARCHITECTURE.md`** (response
+risk-tier table + enforcement layers).
 
 ARTEX parity matrix + honest limitations: **`docs/PARITY.md`** and **`docs/ARTEX_PARITY_MATRIX.md`**.
 Gap analysis: **`docs/ARTEX_ARCHITECTURE_GAP_ANALYSIS.md`** and **`docs/ARTEX_CAPABILITY_GAP_MATRIX.md`**.
@@ -653,3 +762,11 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
   (e.g. HTTPS interception requires `openssl`, cgroup v2 limits require a delegated writable cgroup,
   portable manifest entries ship unpinned until a verified pin is supplied, GPG verification requires
   manifest signature fields + `gpg`, browser cookie capture requires Chromium).
+- Blue-team posture is **observe-only by default**: response actions only execute autonomously after the
+  operator sets `autonomous_low_risk` (SAFE actions only, above the confidence threshold, within blast
+  radius, kill switch off). CAUTION actions always require explicit approval and `DESTRUCTIVE` actions are
+  never automated. Host isolation / account lock commands require a privileged backend (native-TTY sudo
+  gate or an injected runner); without one the action fails closed and is reported as failed. `kill_process`
+  requires PID + full sha256 match and is not reversible (restart procedure recorded). Compliance mapping is
+  guidance only and does not claim PCI-DSS/ISO/NIST/GDPR certification. A local WAF is never created —
+  `rate_limit_source` uses an operator-configured hook or existing governor/WAF config.

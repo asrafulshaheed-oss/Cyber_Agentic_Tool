@@ -86,7 +86,7 @@ class EgressGuard:
     """Scope-derived egress allowlist with hard metadata/link-local blocks."""
 
     def __init__(self, scope_manager, *, on_denial=None, resolve_timeout: float = 3.0,
-                 resolver=None):
+                 resolver=None, store=None):
         self.scope = scope_manager
         self.on_denial = on_denial
         self.resolve_timeout = float(resolve_timeout)
@@ -94,6 +94,77 @@ class EgressGuard:
         self._pins: OrderedDict[str, list[str]] = OrderedDict()
         self._max_pins = 1024
         self.denials = 0
+        # Defensive blocklist (blue-team response): host/ip -> {expires, reason}.
+        # Extended at the existing allow/deny enforcement point; TTL-limited.
+        self._defensive_denies: OrderedDict[str, dict] = OrderedDict()
+        self._max_defensive = 4096
+        self.store = store
+        if store is not None:
+            try:
+                for row in store.list_defensive_denies():
+                    self._defensive_denies[row["host"]] = {
+                        "host": row["host"], "expires": float(row["expires"]),
+                        "reason": row.get("reason") or "", "created": float(row.get("created") or 0)}
+            except Exception:
+                pass
+
+    # -- defensive deny-rules (SAFE response action, TTL-limited) ----------
+    def add_defensive_deny(self, host: str, *, ttl_s: float = 3600.0,
+                           reason: str = "defensive block") -> dict:
+        """Block a malicious IP/domain at the existing egress enforcement point."""
+        h = _clean_host(host)
+        if not h:
+            raise ValueError("defensive deny requires a host/IP/domain")
+        now = time.time()
+        entry = {"host": h, "expires": now + max(0.05, float(ttl_s)), "reason": str(reason or ""),
+                 "created": now}
+        self._defensive_denies[h] = entry
+        if len(self._defensive_denies) > self._max_defensive:
+            self._defensive_denies.popitem(last=False)
+        if self.store is not None:
+            try:
+                self.store.put_defensive_deny(h, entry["expires"], entry["reason"])
+            except Exception:
+                pass
+        return dict(entry)
+
+    def remove_defensive_deny(self, host: str) -> bool:
+        h = _clean_host(host)
+        removed = self._defensive_denies.pop(h, None) is not None
+        if self.store is not None:
+            try:
+                removed = bool(self.store.delete_defensive_deny(h)) or removed
+            except Exception:
+                pass
+        return removed
+
+    def is_defensively_denied(self, host: str) -> dict | None:
+        h = _clean_host(host)
+        entry = self._defensive_denies.get(h)
+        if not entry:
+            return None
+        if float(entry.get("expires") or 0) <= time.time():
+            self._defensive_denies.pop(h, None)
+            if self.store is not None:
+                try:
+                    self.store.delete_defensive_deny(h)
+                except Exception:
+                    pass
+            return None
+        return entry
+
+    def list_defensive_denies(self) -> list[dict]:
+        now = time.time()
+        expired = [h for h, v in self._defensive_denies.items()
+                   if float(v.get("expires") or 0) <= now]
+        for h in expired:
+            self._defensive_denies.pop(h, None)
+            if self.store is not None:
+                try:
+                    self.store.delete_defensive_deny(h)
+                except Exception:
+                    pass
+        return [dict(v) for v in self._defensive_denies.values()]
 
     # -- policy ------------------------------------------------------------
     def check_host(self, host: str, port: int = 0, *, resolve: bool = False,
@@ -101,6 +172,9 @@ class EgressGuard:
         h = _clean_host(host)
         if not h or any(c in h for c in (" ", "\t", "\n", "\r", "/", "@", "\\")):
             return self._deny(h, port, "malformed host")
+        blocked = self.is_defensively_denied(h)
+        if blocked:
+            return self._deny(h, port, f"defensive blocklist: {blocked.get('reason') or 'blocked'}")
         if h in _ALWAYS_DENY_HOSTS:
             # Cloud metadata names are never authorized, even if a scope lists them.
             return self._deny(h, port, "metadata/denied host")

@@ -1,0 +1,18 @@
+title: Security Log Tampering or Deletion
+id: sigma-log-tamper-001
+description: Attempts to clear, vacuum or delete security logs.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    message|contains:
+      - "journalctl --vacuum"
+      - "rm -rf /var/log"
+      - "shred"
+      - "> /var/log"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.t1070

@@ -3,6 +3,7 @@ previously I told my ai agent: /home/kali/Documents/Project_Security/Extra/updat
 
 now project is unfinished . 
 so finish the project, don't forget about rules and instructions.
+fix bugs and issues, make it powerful , best , all linux distros support 
 double check for any possible bugs or issues
 
 before update github repo , update README.md first , then put ( only copy not move ) Extra folder to /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory .  if Extra folder already there , then remove Extra folder from /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory  and then copy it again. 

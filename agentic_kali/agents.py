@@ -69,7 +69,7 @@ class Context:
         from .traffic import TrafficStore
         if egress is None:
             egress = EgressGuard(
-                scope_manager,
+                scope_manager, store=store,
                 on_denial=lambda host, port, why: store.audit(
                     "egress", "denied", f"{host}:{port or 0} {why}"[:500]))
         self.egress = egress

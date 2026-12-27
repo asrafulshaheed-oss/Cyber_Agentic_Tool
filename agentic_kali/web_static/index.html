@@ -48,6 +48,10 @@
         <svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6 8l5 8M18 8l-5 8"/></svg>
         <span>Autonomy</span>
       </button>
+      <button class="nav-item" data-view="soc">
+        <svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span>SOC / Blue Team</span><span class="nav-count" id="nav-soc-count"></span>
+      </button>
       <button class="nav-item" data-view="traces">
         <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
         <span>Traces &amp; Traffic</span>
@@ -426,6 +430,72 @@
           <div class="inline-form"><input class="input" id="mem-text" placeholder="Add a project/target note (stored as untrusted data)…"><input class="input compact" id="mem-scope" placeholder="scope" value="project"><input class="input compact" id="mem-key" placeholder="key"><button class="btn-dark" id="btn-mem-add">Add</button><button class="btn" id="btn-mem-compact">Compact</button></div>
           <div id="ext-memory"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- ============ SOC / BLUE TEAM ============ -->
+    <section class="view" id="view-soc">
+      <div class="page-head">
+        <div><h1>SOC &amp; Blue Team</h1><p class="subtitle">SIEM ingestion, Sigma detections, incident board, governed response queue, kill switch, purple-team coverage and audit ledger</p></div>
+        <div class="head-actions"><button class="btn" id="btn-refresh-soc">↻ Refresh</button></div>
+      </div>
+      <div class="stat-row" id="soc-cards"></div>
+      <div class="card">
+        <h3>Autonomy policy &amp; kill switch</h3>
+        <div class="inline-form">
+          <select class="input compact" id="soc-policy-level">
+            <option value="observe_only">observe_only (default)</option>
+            <option value="approve_each">approve_each</option>
+            <option value="autonomous_low_risk">autonomous_low_risk</option>
+          </select>
+          <input class="input compact" id="soc-policy-threshold" type="number" step="0.05" min="0" max="1" value="0.8" title="confidence threshold">
+          <button class="btn-dark" id="btn-soc-policy">Set policy</button>
+          <button class="btn" id="btn-soc-kill-engage">Engage kill switch</button>
+          <button class="btn" id="btn-soc-kill-release">Release kill switch</button>
+          <span class="muted small" id="soc-kill-state"></span>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="card">
+          <h3>Telemetry ingestion</h3>
+          <div class="inline-form">
+            <select class="input compact" id="soc-ingest-kind">
+              <option value="auto">auto</option><option value="auth">auth</option><option value="syslog">syslog</option>
+              <option value="auditd">auditd</option><option value="journald">journald</option><option value="osquery">osquery</option>
+              <option value="suricata">suricata</option><option value="zeek">zeek</option><option value="cef">cef</option>
+              <option value="leef">leef</option><option value="json">json</option><option value="wazuh">wazuh</option>
+              <option value="elastic">elastic</option><option value="cloudtrail">cloudtrail</option>
+            </select>
+            <input class="input compact" id="soc-ingest-source" placeholder="source id (e.g. auth)">
+            <input class="input compact" id="soc-ingest-host" placeholder="asset/host override (optional)">
+          </div>
+          <textarea class="input" id="soc-ingest-text" rows="4" placeholder="Paste log lines or JSON records (one per line)…"></textarea>
+          <div class="inline-form"><button class="btn-dark" id="btn-soc-ingest">Ingest &amp; detect</button><span class="muted small" id="soc-ingest-result"></span></div>
+          <div id="soc-telemetry" class="small"></div>
+        </div>
+        <div class="card"><h3>Detection rules <span class="muted small" id="soc-rule-count"></span></h3><div id="soc-rules"></div>
+          <textarea class="input" id="soc-rule-text" rows="3" placeholder="Paste a Sigma-style YAML rule…"></textarea>
+          <div class="inline-form"><button class="btn-dark" id="btn-soc-rule-add">Add rule</button><button class="btn" id="btn-soc-rule-test">Test against stored events</button><span class="muted small" id="soc-rule-result"></span></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Alerts <span class="muted small" id="soc-alert-count"></span></h3>
+        <div class="table-card flat"><table class="data-table"><thead><tr><th>Alert</th><th>Prio</th><th>Severity</th><th>Technique</th><th>Asset</th><th>Confidence</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody id="soc-alerts-body"></tbody></table></div>
+      </div>
+      <div class="card">
+        <h3>Incident board <span class="muted small" id="soc-incident-count"></span></h3>
+        <div class="table-card flat"><table class="data-table"><thead><tr><th>Incident</th><th>Status</th><th>Severity</th><th>Asset</th><th>Title</th><th>Actions</th></tr></thead>
+        <tbody id="soc-incidents-body"></tbody></table></div>
+        <div id="soc-incident-detail" hidden></div>
+      </div>
+      <div class="card"><h3>Response actions &amp; approvals <span class="muted small" id="soc-action-count"></span></h3><div id="soc-actions"></div></div>
+      <div class="two-col">
+        <div class="card"><h3>Purple-team coverage</h3><div id="soc-coverage"></div>
+          <div class="inline-form"><input class="input compact" id="soc-sim-technique" placeholder="T1110"><input class="input compact" id="soc-sim-asset" placeholder="in-scope asset"><button class="btn-dark" id="btn-soc-simulate">Simulate</button></div>
+          <div id="soc-sim-result" class="small"></div>
+        </div>
+        <div class="card"><h3>Audit ledger</h3><div id="soc-audit" class="small"></div></div>
       </div>
     </section>
 

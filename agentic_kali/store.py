@@ -19,7 +19,9 @@ import time
 import uuid
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+from .blue_state import BlueStoreMixin
+
+SCHEMA_VERSION = 4
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS assessments(id TEXT PRIMARY KEY, objective TEXT, scope_json TEXT, status TEXT, created REAL);
@@ -119,6 +121,77 @@ CREATE TABLE IF NOT EXISTS memory(id TEXT PRIMARY KEY, scope TEXT, mem_key TEXT,
 -- ---- compatibility views (exploration graph == per-assessment graph) ------
 CREATE VIEW IF NOT EXISTS exploration_nodes AS SELECT * FROM graph_nodes;
 CREATE VIEW IF NOT EXISTS exploration_edges AS SELECT * FROM graph_edges;
+
+-- ---- v4: blue-team / SIEM / detection / incident response ----------------
+CREATE TABLE IF NOT EXISTS telemetry_sources(id TEXT PRIMARY KEY, kind TEXT, name TEXT,
+  config_json TEXT DEFAULT '{}', status TEXT DEFAULT 'active', last_seen REAL DEFAULT 0,
+  created REAL, events_count INT DEFAULT 0, error TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, source_id TEXT DEFAULT '', ts REAL,
+  ingest_ts REAL, severity TEXT DEFAULT 'info', category TEXT DEFAULT '', host TEXT DEFAULT '',
+  user_name TEXT DEFAULT '', process TEXT DEFAULT '', process_hash TEXT DEFAULT '',
+  src_ip TEXT DEFAULT '', dst_ip TEXT DEFAULT '', src_port INT DEFAULT 0, dst_port INT DEFAULT 0,
+  protocol TEXT DEFAULT '', technique TEXT DEFAULT '', asset TEXT DEFAULT '', raw_ref TEXT DEFAULT '',
+  normalized_json TEXT DEFAULT '{}', confidence REAL DEFAULT 0.5, tenant TEXT DEFAULT '',
+  provenance TEXT DEFAULT '', in_scope INTEGER DEFAULT 1, raw_preview TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_asset ON events(asset, ts);
+CREATE INDEX IF NOT EXISTS idx_events_source ON events(source_id, ts);
+CREATE INDEX IF NOT EXISTS idx_events_technique ON events(technique);
+CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+CREATE INDEX IF NOT EXISTS idx_events_host ON events(host);
+CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_name);
+CREATE INDEX IF NOT EXISTS idx_events_srcip ON events(src_ip);
+CREATE TABLE IF NOT EXISTS detections(id TEXT PRIMARY KEY, rule_id TEXT DEFAULT '', title TEXT DEFAULT '',
+  event_ids_json TEXT DEFAULT '[]', asset TEXT DEFAULT '', confidence REAL DEFAULT 0.0,
+  mitre_technique TEXT DEFAULT '', status TEXT DEFAULT 'new', severity TEXT DEFAULT 'medium',
+  created REAL, kind TEXT DEFAULT 'signature', detail_json TEXT DEFAULT '{}', assessment_id TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_detections_asset ON detections(asset, created);
+CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, detection_id TEXT DEFAULT '', rule_id TEXT DEFAULT '',
+  title TEXT DEFAULT '', asset TEXT DEFAULT '', severity TEXT DEFAULT 'medium', priority INT DEFAULT 5,
+  status TEXT DEFAULT 'new', confidence REAL DEFAULT 0.0, mitre_technique TEXT DEFAULT '',
+  in_scope INTEGER DEFAULT 1, incident_id TEXT DEFAULT '', event_ids_json TEXT DEFAULT '[]',
+  evidence_json TEXT DEFAULT '{}', detail_json TEXT DEFAULT '{}', created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS idx_alerts_asset ON alerts(asset, created);
+CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, priority);
+CREATE TABLE IF NOT EXISTS detection_rules(id TEXT PRIMARY KEY, source TEXT DEFAULT 'local',
+  rule_text TEXT DEFAULT '', language TEXT DEFAULT 'sigma', enabled INTEGER DEFAULT 1,
+  version INT DEFAULT 1, mitre_technique TEXT DEFAULT '', severity TEXT DEFAULT 'medium',
+  description TEXT DEFAULT '', title TEXT DEFAULT '', auto_generated INTEGER DEFAULT 0,
+  created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, title TEXT DEFAULT '', severity TEXT DEFAULT 'medium',
+  status TEXT DEFAULT 'new', confidence REAL DEFAULT 0.0, asset TEXT DEFAULT '',
+  owner_agent TEXT DEFAULT 'defender', summary TEXT DEFAULT '', root_cause TEXT DEFAULT '',
+  impact_json TEXT DEFAULT '{}', created_at REAL, updated_at REAL, closed_at REAL DEFAULT 0,
+  evidence_ids_json TEXT DEFAULT '[]', related_alerts_json TEXT DEFAULT '[]',
+  compliance_json TEXT DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_asset ON incidents(asset);
+CREATE TABLE IF NOT EXISTS incident_events(incident_id TEXT, event_id TEXT, role TEXT DEFAULT 'observed',
+  ts REAL, PRIMARY KEY(incident_id, event_id, role));
+CREATE TABLE IF NOT EXISTS incident_timeline(id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id TEXT,
+  ts REAL, observed TEXT DEFAULT '', technique TEXT DEFAULT '', action TEXT DEFAULT '', tier TEXT DEFAULT '',
+  reversal TEXT DEFAULT '', evidence_id TEXT DEFAULT '', actor TEXT DEFAULT 'defender');
+CREATE INDEX IF NOT EXISTS idx_timeline_incident ON incident_timeline(incident_id, id);
+CREATE TABLE IF NOT EXISTS response_actions(id TEXT PRIMARY KEY, incident_id TEXT DEFAULT '',
+  action TEXT, target TEXT DEFAULT '', argv_json TEXT DEFAULT '[]', risk_class TEXT DEFAULT 'SAFE',
+  approval_id TEXT DEFAULT '', executed_at REAL DEFAULT 0, expires_at REAL DEFAULT 0,
+  reversible INTEGER DEFAULT 1, rollback_ref TEXT DEFAULT '', outcome TEXT DEFAULT 'proposed',
+  reasoning TEXT DEFAULT '', verified INTEGER DEFAULT 0, evidence_id TEXT DEFAULT '',
+  detail_json TEXT DEFAULT '{}', created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS idx_response_incident ON response_actions(incident_id, created);
+CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT DEFAULT '',
+  action TEXT DEFAULT '', target TEXT DEFAULT '', reasoning TEXT DEFAULT '', evidence_id TEXT DEFAULT '',
+  prev_hash TEXT DEFAULT '', hash TEXT DEFAULT '', detail_json TEXT DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS autonomy_policies(asset_class TEXT PRIMARY KEY, level TEXT DEFAULT 'observe_only',
+  confidence_threshold REAL DEFAULT 0.8, blast_radius INT DEFAULT 1, rapid_containment INTEGER DEFAULT 0,
+  updated REAL, actor TEXT DEFAULT 'operator');
+CREATE TABLE IF NOT EXISTS system_flags(key TEXT PRIMARY KEY, value TEXT DEFAULT '', updated REAL);
+CREATE TABLE IF NOT EXISTS defensive_denies(host TEXT PRIMARY KEY, expires REAL, reason TEXT DEFAULT '',
+  created REAL);
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
 _NEW_COLUMNS = {
@@ -178,7 +251,7 @@ def _sha(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-class Store:
+class Store(BlueStoreMixin):
     def __init__(self, db_path: str | Path):
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1504,6 +1577,10 @@ class Store:
     def counts(self) -> dict:
         out = {}
         for t in ("assessments", "tasks", "tools", "findings", "evidence", "research",
-                  "sessions", "traces", "intents", "exchanges", "approvals", "graph_nodes"):
-            out[t] = self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  "sessions", "traces", "intents", "exchanges", "approvals", "graph_nodes",
+                  "events", "alerts", "detections", "incidents", "response_actions"):
+            try:
+                out[t] = self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            except sqlite3.OperationalError:
+                out[t] = 0
         return out

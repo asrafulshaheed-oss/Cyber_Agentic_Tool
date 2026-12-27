@@ -1556,6 +1556,13 @@ class AutonomousLoop:
                 self._publish_finding_graph(aid, fid, store.get_finding(fid) or f, target_hint=default_target)
             except Exception:
                 pass
+            # Red -> blue bridge: existing alerts on the same asset get a
+            # priority boost and the finding is linked in the shared graph.
+            try:
+                from .detect.engine import link_finding_to_blue
+                link_finding_to_blue(store, store.get_finding(fid) or f)
+            except Exception:
+                pass
         return out
 
     def _publish_finding_graph(self, aid: str, fid: str, f: dict, *, target_hint: str = "") -> None:
@@ -1822,6 +1829,19 @@ class AutonomousLoop:
             return {"ok": False, "finding_id": fid, "verified": False,
                     "error": f"lifecycle transition failed: {type(e).__name__}: {e}"}
         final = store.get_finding(fid) or {}
+        # Purple-team loop: a verified finding emits a Sigma detection rule and
+        # links into the shared blue graph (best-effort; never blocks verify).
+        try:
+            from .detect.engine import DetectionEngine, link_finding_to_blue
+            eng = getattr(self, "_blue_engine", None)
+            if eng is None:
+                eng = DetectionEngine(store, self.ctx)
+                self._blue_engine = eng
+            link_finding_to_blue(store, final)
+            if final.get("status") == "verified":
+                eng.rule_from_finding(final)
+        except Exception:
+            pass
         return {"ok": bool(final.get("status") == "verified"), "finding_id": fid, "verified": True,
                 "status": final.get("status"), "reproduced": True,
                 "evidence_ids": new_eids[:3], "requests": len(replays),

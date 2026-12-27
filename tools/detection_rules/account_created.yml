@@ -1,0 +1,14 @@
+title: Local Account Created
+id: sigma-account-created-001
+description: A new local user account was created (useradd/adduser).
+level: high
+logsource:
+  category: authentication
+detection:
+  selection:
+    category: authentication
+    action: user_created
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1136

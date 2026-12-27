@@ -1,0 +1,16 @@
+title: Sudo Privilege Escalation Attempt
+id: sigma-sudo-use-001
+description: A user invoked sudo or su to elevate privileges.
+level: medium
+logsource:
+  category: authentication
+detection:
+  selection:
+    category: authentication
+    action|contains:
+      - sudo
+      - su
+  condition: selection
+tags:
+  - attack.privilege_escalation
+  - attack.t1548

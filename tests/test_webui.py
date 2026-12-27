@@ -562,3 +562,114 @@ def test_gui_autonomy_traces_traffic_evidence_tools_and_extensions(gui_server):
     assert code == 403
     code, err = _req(base, "POST", "/api/memory", {"text": "csrf"}, header=False)
     assert code == 403
+
+
+def test_gui_soc_blue_team_surfaces(gui_server):
+    """SOC / blue-team surfaces: SIEM ingest -> alerts -> incident board ->
+    defensive loop -> governed response execute/rollback -> kill switch ->
+    purple simulation -> rules -> coverage -> audit chain -> CSRF guards."""
+    base, aid, tmp_path, _ = gui_server
+    code, html = _req(base, "GET", "/")
+    assert code == 200 and "view-soc" in html and "SOC / Blue Team" in html
+
+    code, ov = _req(base, "GET", "/api/soc/overview")
+    assert code == 200 and "alerts" in ov and "telemetry" in ov
+    assert ov["rules"] >= 14 and ov["kill_switch"] is False
+    assert ov["audit_chain"]["ok"] is True
+
+    code, rules = _req(base, "GET", "/api/soc/rules")
+    assert code == 200 and len(rules["rules"]) >= 14
+
+    # CSRF guard on SOC mutations
+    code, _ = _req(base, "POST", "/api/soc/ingest", {"text": "x"}, header=False)
+    assert code == 403
+
+    # out-of-scope telemetry is surfaced and never alerted
+    code, oos = _req(base, "POST", "/api/soc/ingest", {
+        "kind": "auth", "source": "auth-gui",
+        "lines": ["Jan  1 10:00:00 h sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2"],
+        "host": "198.51.100.9"})
+    assert code == 200 and oos["in_scope"] == 0 and oos["alerts"] == []
+    assert len(oos["out_of_scope"]) == 1
+    assert oos["out_of_scope"][0]["message"] == "out of scope, no action taken"
+
+    # in-scope brute force -> alert + incident
+    lines = [f"Jan  1 10:00:{i:02d} local sshd[1]: Failed password for root from "
+             f"203.0.113.9 port {40000 + i} ssh2" for i in range(6)]
+    code, ing = _req(base, "POST", "/api/soc/ingest", {
+        "kind": "auth", "source": "auth-gui", "lines": lines, "host": "127.0.0.1"})
+    assert code == 200 and ing["in_scope"] == 6
+    assert ing["alerts"] and ing["incidents"]
+    alert_id = ing["alerts"][0]["id"]
+    inc_id = ing["incidents"][0]["id"]
+
+    code, alerts = _req(base, "GET", "/api/soc/alerts")
+    assert code == 200 and any(a["id"] == alert_id for a in alerts["alerts"])
+    code, incidents = _req(base, "GET", "/api/soc/incidents")
+    assert code == 200 and any(i["id"] == inc_id for i in incidents["incidents"])
+    code, inc = _req(base, "GET", "/api/soc/incidents/" + inc_id)
+    assert code == 200 and inc["timeline"] and inc["compliance"]["frameworks"]
+
+    # defensive planner loop on the alert (deterministic; observe-only default)
+    code, def_res = _req(base, "POST", "/api/soc/defend",
+                         {"alert_id": alert_id, "no_llm": True, "max_turns": 6})
+    assert code == 200 and def_res["ok"] is True
+    assert any(s["kind"] in ("investigate", "snapshot", "contain") for s in def_res["steps"])
+
+    # response plan for the alert
+    code, plan = _req(base, "GET", "/api/soc/response/plan?alert=" + alert_id)
+    assert code == 200 and any(p["action"] == "snapshot_evidence" for p in plan["plan"])
+
+    # policy: autonomous_low_risk -> SAFE block executes + verifies -> rollback
+    code, pol = _req(base, "POST", "/api/soc/policy",
+                     {"level": "autonomous_low_risk", "confidence_threshold": 0.5})
+    assert code == 200 and pol["policy"]["level"] == "autonomous_low_risk"
+    code, exec_res = _req(base, "POST", "/api/soc/response/execute", {
+        "action": "block_ip", "target": "127.0.0.1", "incident_id": inc_id,
+        "params": {"indicator": "203.0.113.9", "ttl_s": 60}, "confidence": 0.95})
+    assert code == 200 and exec_res["outcome"] == "verified" and exec_res["verified"] is True
+    action_id = exec_res["action_id"]
+    code, rb = _req(base, "POST", "/api/soc/response/rollback", {"action_id": action_id})
+    assert code == 200 and rb["outcome"] == "rolled_back"
+
+    # CAUTION action without approval only queues
+    code, iso = _req(base, "POST", "/api/soc/response/execute", {
+        "action": "isolate_host", "target": "127.0.0.1", "incident_id": inc_id,
+        "params": {}, "confidence": 0.99})
+    assert code == 200 and iso["outcome"] == "awaiting_approval" and iso["approval_id"]
+    code, deny = _req(base, "POST", "/api/soc/response/approve",
+                      {"approval_id": iso["approval_id"], "decision": "denied"})
+    assert code == 200 and deny["decision"] == "denied"
+
+    # kill switch on/off
+    code, ks = _req(base, "POST", "/api/soc/killswitch", {"engaged": True})
+    assert code == 200 and ks["engaged"] is True
+    code, ov2 = _req(base, "GET", "/api/soc/overview")
+    assert ov2["kill_switch"] is True
+    code, ks2 = _req(base, "POST", "/api/soc/killswitch", {"engaged": False})
+    assert code == 200 and ks2["engaged"] is False
+
+    # purple-team simulation + coverage
+    code, sim = _req(base, "POST", "/api/soc/purple/simulate",
+                     {"technique": "T1110", "asset": "127.0.0.1"})
+    assert code == 200 and sim["detected"] is True
+    code, cov = _req(base, "GET", "/api/soc/coverage")
+    assert code == 200 and cov["summary"]["purple_tests"] >= 1
+
+    # rule add + toggle
+    yaml_text = ("title: GUI Test Rule\nid: gui-test-rule\nlevel: low\nlogsource:\n"
+                 "  category: authentication\ndetection:\n  selection:\n"
+                 "    category: authentication\n    action: gui_marker\n"
+                 "  condition: selection\ntags:\n  - attack.t1078\n")
+    code, added = _req(base, "POST", "/api/soc/rules", {"text": yaml_text})
+    assert code == 200 and added["rule_id"] == "gui-test-rule"
+    code, tog = _req(base, "POST", "/api/soc/rules",
+                     {"rule_id": "gui-test-rule", "enabled": False})
+    assert code == 200 and tog["updated"] is True and tog["enabled"] is False
+
+    # audit ledger intact + entries present
+    code, audit = _req(base, "GET", "/api/soc/audit?limit=100")
+    assert code == 200 and audit["chain"]["ok"] is True
+    actions = {e["action"] for e in audit["entries"]}
+    assert {"alert_created", "response_verified", "response_rolled_back",
+            "kill_switch"} & actions

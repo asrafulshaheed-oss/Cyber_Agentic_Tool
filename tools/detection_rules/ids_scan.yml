@@ -1,0 +1,18 @@
+title: IDS Alert - Network Scan or Reconnaissance
+id: sigma-ids-scan-001
+description: Suricata/Wazuh/Zeek IDS alert describing scanning or reconnaissance.
+level: medium
+logsource:
+  category: ids_alert
+detection:
+  selection:
+    category: ids_alert
+    message|contains:
+      - "scan"
+      - "recon"
+      - "sweep"
+      - "probe"
+  condition: selection
+tags:
+  - attack.discovery
+  - attack.t1046

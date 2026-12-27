@@ -1288,6 +1288,244 @@ class WebUIService:
         from . import extensibility as ex
         return ex.compact_memory(self.store, keep_per_scope=max(1, int(keep_per_scope or 200)))
 
+    # ---- SOC / blue-team surfaces (SIEM, detections, incidents, response) ----
+    def _soc_engine(self):
+        eng = getattr(self.root_ctx, "detection_engine", None)
+        if eng is None:
+            from .detect.engine import DetectionEngine
+            eng = DetectionEngine(self.store, self.root_ctx)
+            self.root_ctx.detection_engine = eng
+        return eng
+
+    def _soc_executor(self):
+        ex = getattr(self.root_ctx, "response_executor", None)
+        if ex is None:
+            from .respond.actions import ResponseExecutor
+            ex = ResponseExecutor(self.store, self.root_ctx)
+            self.root_ctx.response_executor = ex
+        return ex
+
+    def _soc_manager(self):
+        mgr = getattr(self.root_ctx, "incident_manager", None)
+        if mgr is None:
+            from .respond.incident import IncidentManager
+            mgr = IncidentManager(self.store, self.root_ctx, executor=self._soc_executor())
+            self.root_ctx.incident_manager = mgr
+        return mgr
+
+    def soc_overview(self) -> dict:
+        eng = self._soc_engine()
+        ex = self._soc_executor()
+        from .respond.purple import coverage_matrix
+        cov = coverage_matrix(self.store, eng)
+        return {
+            "alerts": self.store.alert_counts(),
+            "incidents": self.store.incident_counts(),
+            "events": self.store.event_stats(),
+            "telemetry": eng.telemetry_health(),
+            "coverage": cov.get("summary") or {},
+            "rules": len(eng.rules),
+            "policy": self.store.list_autonomy_policies(),
+            "kill_switch": ex.policy.kill_switch_engaged(),
+            "audit_chain": self.store.verify_audit_chain(),
+            "response_actions": self.store.list_response_actions(limit=50),
+        }
+
+    def soc_events(self, **filters) -> list[dict]:
+        return self.store.list_events(
+            asset=str(filters.get("asset") or ""), source=str(filters.get("source") or ""),
+            category=str(filters.get("category") or ""), severity=str(filters.get("severity") or ""),
+            technique=str(filters.get("technique") or ""), host=str(filters.get("host") or ""),
+            user=str(filters.get("user") or ""), query=str(filters.get("query") or ""),
+            limit=max(1, min(1000, int(filters.get("limit") or 100))))
+
+    def soc_alerts(self, status: str = "", asset: str = "", limit: int = 100) -> list[dict]:
+        return self.store.list_alerts(status=status, asset=asset,
+                                      limit=max(1, min(1000, int(limit or 100))))
+
+    def soc_incidents(self, status: str = "", asset: str = "", limit: int = 100) -> list[dict]:
+        return self.store.list_incidents(status=status, asset=asset,
+                                         limit=max(1, min(1000, int(limit or 100))))
+
+    def soc_incident(self, incident_id: str) -> dict:
+        inc = self.store.get_incident(incident_id)
+        if not inc:
+            raise KeyError(f"incident not found: {incident_id}")
+        inc["compliance"] = self._soc_manager().compliance(incident_id)
+        inc["available_actions"] = self._soc_executor().propose_plan(incident=inc)
+        return inc
+
+    def soc_board(self) -> dict:
+        return self._soc_manager().board()
+
+    def soc_rules(self) -> list[dict]:
+        return self._soc_engine().list_rules()
+
+    def soc_rule_add(self, text: str, source: str = "operator") -> dict:
+        if not (text or "").strip():
+            raise ValueError("rule text must not be empty")
+        return self._soc_engine().add_rule(text, source=source)
+
+    def soc_rule_toggle(self, rule_id: str, enabled: bool) -> dict:
+        ok = self.store.set_rule_enabled(rule_id, bool(enabled))
+        self._soc_engine().load_rules()
+        return {"rule_id": rule_id, "enabled": bool(enabled), "updated": ok}
+
+    def soc_rule_test(self, text: str, events: list | None = None) -> dict:
+        if not (text or "").strip():
+            raise ValueError("rule text must not be empty")
+        evs = events if isinstance(events, list) else self.store.list_events(limit=100)
+        return self._soc_engine().test_rule(text, evs)
+
+    def soc_ingest(self, payload: dict) -> dict:
+        from .detect.connectors import ingest_lines, ingest_traffic
+        eng = self._soc_engine()
+        kind = str(payload.get("kind") or "auto")
+        source = str(payload.get("source") or kind or "webui")
+        host = str(payload.get("host") or "")
+        lines = payload.get("lines")
+        if lines is None and payload.get("text"):
+            lines = str(payload.get("text") or "").splitlines()
+        if lines:
+            res = ingest_lines(self.store, lines, kind=kind, source_id=source,
+                               engine=eng, host=host)
+        elif payload.get("traffic"):
+            res = ingest_traffic(self.store, getattr(self.root_ctx, "traffic", None), engine=eng,
+                                 limit=int(payload.get("limit") or 500))
+        else:
+            raise ValueError("provide lines/text or traffic=true")
+        return {"events": res.get("events"), "in_scope": res.get("in_scope"),
+                "out_of_scope": res.get("out_of_scope") or [],
+                "detections": res.get("detections") or [], "alerts": res.get("alerts") or [],
+                "incidents": res.get("incidents") or []}
+
+    def soc_incident_action(self, incident_id: str, action: str, payload: dict | None = None) -> dict:
+        payload = payload or {}
+        mgr = self._soc_manager()
+        act = str(action or "").strip().lower()
+        note = str(payload.get("note") or "")
+        if act == "triage":
+            return mgr.triage(incident_id)
+        if act == "investigate":
+            return mgr.investigate(incident_id)
+        if act == "snapshot":
+            return mgr.snapshot(incident_id)
+        if act == "contain":
+            return mgr.contain(incident_id, confidence=float(payload.get("confidence") or 0.9))
+        if act == "approve":
+            return mgr.approve_response(str(payload.get("approval_id") or ""),
+                                        decision=str(payload.get("decision") or "approved"))
+        if act == "eradicate":
+            return mgr.eradicate(incident_id, note=note or "root cause eradicated")
+        if act == "recover":
+            return mgr.recover(incident_id, note=note or "service restored and verified")
+        if act == "close":
+            return mgr.close(incident_id, note=note or "post-incident review complete")
+        if act in ("false_positive", "false-positive"):
+            return mgr.mark_false_positive(incident_id, note=note or "reviewed as false positive")
+        raise ValueError(f"unknown incident action: {action}")
+
+    def soc_response_plan(self, alert_id: str = "", incident_id: str = "") -> list[dict]:
+        alert = self.store.get_alert(alert_id) if alert_id else None
+        inc = self.store.get_incident(incident_id) if incident_id else None
+        if alert_id and not alert:
+            raise KeyError(f"alert not found: {alert_id}")
+        if incident_id and not inc:
+            raise KeyError(f"incident not found: {incident_id}")
+        return self._soc_executor().propose_plan(alert=alert, incident=inc)
+
+    def soc_response_execute(self, payload: dict) -> dict:
+        action = str(payload.get("action") or "").strip()
+        target = str(payload.get("target") or "").strip()
+        if not action or not target:
+            raise ValueError("action and target are required")
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        res = self._soc_executor().execute(
+            action, incident_id=str(payload.get("incident_id") or ""), target=target,
+            params=params, confidence=float(payload.get("confidence") or 1.0),
+            reasoning=str(payload.get("reasoning") or ""),
+            approval_id=str(payload.get("approval_id") or ""), actor="operator-gui")
+        return {k: v for k, v in res.items() if k != "action_record"}
+
+    def soc_response_approve(self, approval_id: str, decision: str = "approved") -> dict:
+        if not approval_id:
+            raise ValueError("approval_id is required")
+        return self._soc_manager().approve_response(approval_id, decision=decision, actor="operator-gui")
+
+    def soc_response_rollback(self, action_id: str) -> dict:
+        if not action_id:
+            raise ValueError("action_id is required")
+        return self._soc_executor().rollback(action_id, actor="operator-gui")
+
+    def soc_response_actions(self, incident_id: str = "", outcome: str = "",
+                             limit: int = 100) -> list[dict]:
+        return self.store.list_response_actions(incident_id=incident_id, outcome=outcome,
+                                                limit=max(1, min(1000, int(limit or 100))))
+
+    def soc_policy(self, payload: dict | None = None) -> dict:
+        ex = self._soc_executor()
+        payload = payload or {}
+        level = str(payload.get("level") or "").strip()
+        if level:
+            pol = ex.policy.set_policy(
+                level, asset_class=str(payload.get("asset_class") or "default"),
+                confidence_threshold=payload.get("confidence_threshold"),
+                blast_radius=payload.get("blast_radius"),
+                rapid_containment=(bool(payload.get("rapid_containment"))
+                                   if "rapid_containment" in payload else None),
+                actor="operator-gui")
+            return {"policy": pol, "policies": self.store.list_autonomy_policies()}
+        return {"policies": self.store.list_autonomy_policies()}
+
+    def soc_killswitch(self, engaged: bool) -> dict:
+        ex = self._soc_executor()
+        if engaged:
+            res = ex.policy.engage_kill_switch(actor="operator-gui", reason="GUI kill switch")
+        else:
+            res = ex.policy.release_kill_switch(actor="operator-gui", reason="GUI kill switch released")
+        return {"kill_switch": res, "engaged": ex.policy.kill_switch_engaged()}
+
+    def soc_audit(self, limit: int = 200) -> dict:
+        return {"entries": self.store.list_audit_log(limit=max(1, min(1000, int(limit or 200)))),
+                "chain": self.store.verify_audit_chain()}
+
+    def soc_coverage(self) -> dict:
+        eng = self._soc_engine()
+        from .respond.purple import coverage_matrix
+        cov = coverage_matrix(self.store, eng)
+        cov["rule_coverage"] = eng.coverage()
+        return cov
+
+    def soc_purple_simulate(self, technique: str, asset: str) -> dict:
+        if not technique or not asset:
+            raise ValueError("technique and asset are required")
+        from .respond.purple import simulate_attack
+        return simulate_attack(self.store, self._soc_engine(), technique=technique, asset=asset)
+
+    def soc_patch_suggest(self, finding_id: str) -> dict:
+        from .respond.remediation import suggest_patch
+        f = self.store.get_finding(finding_id)
+        if not f:
+            raise KeyError(f"finding not found: {finding_id}")
+        return suggest_patch(self.store, f, engine=self._soc_engine())
+
+    def soc_patches(self, limit: int = 100) -> list[dict]:
+        from .respond.remediation import list_patch_suggestions
+        return list_patch_suggestions(self.store, limit=limit)
+
+    def soc_defend(self, payload: dict | None = None) -> dict:
+        from .defender_planner import DefenderLoop
+        payload = payload or {}
+        loop = DefenderLoop(
+            self.store, self.root_ctx, engine=self._soc_engine(),
+            executor=self._soc_executor(), manager=self._soc_manager(),
+            max_turns=max(1, min(12, int(payload.get("max_turns") or 8))))
+        coro = loop.run(str(payload.get("objective") or "triage this alert"),
+                        alert_id=str(payload.get("alert_id") or ""),
+                        incident_id=str(payload.get("incident_id") or ""),
+                        use_llm=not bool(payload.get("no_llm")))
+        return self.run_async(coro, timeout=90)
+
     # -- tools / workspace / web / shell / stats ---------------------------
     async def _tools(self) -> list[dict]:
         from . import tools_registry
@@ -1542,6 +1780,45 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.package_search(q.get("q") or q.get("query") or ""))
             elif path == "/api/extensions":
                 self._json(200, svc.extensions())
+            elif path == "/api/soc/overview":
+                self._json(200, svc.soc_overview())
+            elif path == "/api/soc/events":
+                self._json(200, {"events": svc.soc_events(
+                    asset=q.get("asset") or "", source=q.get("source") or "",
+                    category=q.get("category") or "", severity=q.get("severity") or "",
+                    technique=q.get("technique") or "", host=q.get("host") or "",
+                    user=q.get("user") or "", query=q.get("q") or q.get("query") or "",
+                    limit=int(q.get("limit") or 100))})
+            elif path == "/api/soc/alerts":
+                self._json(200, {"alerts": svc.soc_alerts(
+                    q.get("status") or "", q.get("asset") or "", int(q.get("limit") or 100)),
+                    "counts": svc.store.alert_counts()})
+            elif path == "/api/soc/incidents":
+                self._json(200, {"incidents": svc.soc_incidents(
+                    q.get("status") or "", q.get("asset") or "", int(q.get("limit") or 100)),
+                    "counts": svc.store.incident_counts()})
+            elif path.startswith("/api/soc/incidents/"):
+                self._json(200, svc.soc_incident(path.split("/", 4)[4]))
+            elif path == "/api/soc/board":
+                self._json(200, svc.soc_board())
+            elif path == "/api/soc/rules":
+                self._json(200, {"rules": svc.soc_rules()})
+            elif path == "/api/soc/coverage":
+                self._json(200, svc.soc_coverage())
+            elif path == "/api/soc/audit":
+                self._json(200, svc.soc_audit(int(q.get("limit") or 200)))
+            elif path == "/api/soc/actions":
+                self._json(200, {"actions": svc.soc_response_actions(
+                    q.get("incident") or "", q.get("outcome") or "", int(q.get("limit") or 100))})
+            elif path == "/api/soc/patches":
+                self._json(200, {"patches": svc.soc_patches(int(q.get("limit") or 100))})
+            elif path == "/api/soc/policy":
+                self._json(200, svc.soc_policy())
+            elif path == "/api/soc/response/plan":
+                self._json(200, {"plan": svc.soc_response_plan(
+                    q.get("alert") or "", q.get("incident") or "")})
+            elif path == "/api/soc/telemetry":
+                self._json(200, svc._soc_engine().telemetry_health())
             elif path.startswith("/api/findings/") and path.endswith("/evidence"):
                 fid = path.split("/")[3]
                 self._json(200, svc.evidence_replay(fid))
@@ -1671,6 +1948,42 @@ class _Handler(BaseHTTPRequestHandler):
                     str(body.get("key") or "")))
             elif path == "/api/memory/compact":
                 self._json(200, svc.compact_memory(int(body.get("keep_per_scope") or 200)))
+            elif path == "/api/soc/ingest":
+                self._json(200, svc.soc_ingest(body))
+            elif path == "/api/soc/rules":
+                if str(body.get("action") or "") == "test":
+                    self._json(200, svc.soc_rule_test(
+                        str(body.get("text") or ""),
+                        body.get("events") if isinstance(body.get("events"), list) else None))
+                elif body.get("rule_id") and "enabled" in body:
+                    self._json(200, svc.soc_rule_toggle(str(body.get("rule_id")),
+                                                        bool(body.get("enabled"))))
+                else:
+                    self._json(200, svc.soc_rule_add(str(body.get("text") or "")))
+            elif path.startswith("/api/soc/incidents/") and path.endswith("/transition"):
+                iid = path.split("/")[4]
+                self._json(200, svc.soc_incident_action(
+                    iid, str(body.get("action") or ""), body))
+            elif path == "/api/soc/response/execute":
+                self._json(200, svc.soc_response_execute(body))
+            elif path == "/api/soc/response/approve":
+                self._json(200, svc.soc_response_approve(
+                    str(body.get("approval_id") or body.get("id") or ""),
+                    str(body.get("decision") or "approved")))
+            elif path == "/api/soc/response/rollback":
+                self._json(200, svc.soc_response_rollback(
+                    str(body.get("action_id") or body.get("id") or "")))
+            elif path == "/api/soc/policy":
+                self._json(200, svc.soc_policy(body))
+            elif path == "/api/soc/killswitch":
+                self._json(200, svc.soc_killswitch(bool(body.get("engaged"))))
+            elif path == "/api/soc/purple/simulate":
+                self._json(200, svc.soc_purple_simulate(
+                    str(body.get("technique") or ""), str(body.get("asset") or "")))
+            elif path == "/api/soc/patch/suggest":
+                self._json(200, svc.soc_patch_suggest(str(body.get("finding_id") or "")))
+            elif path == "/api/soc/defend":
+                self._json(200, svc.soc_defend(body))
             else:
                 self._error(404, "not found")
         except KeyError as e:

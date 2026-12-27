@@ -1,0 +1,16 @@
+title: Successful SSH Login
+id: sigma-ssh-accepted-001
+description: A successful SSH authentication (correlates with brute force and sudo).
+level: medium
+logsource:
+  category: authentication
+  product: linux
+detection:
+  selection:
+    category: authentication
+    action: ssh_accepted
+    outcome: success
+  condition: selection
+tags:
+  - attack.initial_access
+  - attack.t1078

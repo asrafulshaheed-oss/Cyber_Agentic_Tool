@@ -10,8 +10,8 @@ then analyze the whole directory  /home/kali/Documents/Project_Security/
 try to understand the both project Artex and Cyber_Agentic_Tool first 
 analyze everything of them and specially read : both README.md for both projects 
 and then work on . Improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/
-improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  according to reviews ( that I got from professional senior agentic ai tool specialist ) : '/home/kali/Documents/Project_Security/Extra/review1.md'  '/home/kali/Documents/Project_Security/Extra/review2.md' '/home/kali/Documents/Project_Security/Extra/review3.md'
-these are the reviews , try to understand what still need improvements and works on it. 
+improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  according to  ( that I got from professional senior agentic ai tool specialist ) : '/home/kali/Documents/Project_Security/Extra/ --> l.md , n.md , m.md
+these are the prompt , necessary folders are in working directory , try to understand what still need improvements and works on it. 
 don't forget to update progress at least every 5 to 10 minutes 
 double check for any bugs or possible issues  before final. 
 
