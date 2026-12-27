@@ -318,6 +318,15 @@ def _brief(context: dict) -> dict:
         "counts": counts,
         "memory_notes": [{"key": m.get("key"), "content": _safe_str(m.get("content"), 240)}
                          for m in (context.get("memory") or [])[:5]],
+        "prior_proofs": [
+            {"target": p.get("target"),
+             "proved_findings": [{"id": f.get("id"), "title": _safe_str(f.get("title"), 120),
+                                  "status": f.get("status")}
+                                 for f in (p.get("proved_findings") or [])[:10]],
+             "tested_params": [{"url": _safe_str(tp.get("url"), 160), "param": tp.get("param")}
+                               for tp in (p.get("tested_params") or [])[:20]],
+             "prior_attempts": len(p.get("prior_attempts") or [])}
+            for p in (context.get("prior_proofs") or [])[:10]],
     }
 
 
@@ -920,6 +929,175 @@ class UnifiedLoop:
                         pass
         return results
 
+    # -- durable hierarchy contracts -----------------------------------
+    def _ensure_subplan_intent(self, cid: str, sp: dict) -> str:
+        """Persist a Tier-1 sub-plan intent/result pair under the campaign.
+
+        Every sub-plan intent carries the hierarchy contract fields
+        ``{intent_id, parent_campaign, tier, domain, type, target, constraints,
+        budget, expected_evidence}`` so a crash can resume the exact hierarchy
+        state from SQLite.
+        """
+        step_id = str(sp.get("step_id") or "")
+        dedupe = f"{cid}:{step_id}"
+        try:
+            existing = [i for i in self.store.list_intents(task_id=cid, limit=500)
+                        if str(i.get("dedupe_key") or "") == dedupe]
+        except Exception:
+            existing = []
+        if existing:
+            iid = str(existing[0].get("id") or "")
+            if iid and existing[0].get("status") not in ("queued", "running"):
+                try:
+                    self.store.set_intent_status(iid, "queued")
+                except Exception:
+                    pass
+            return iid
+        domain = str(sp.get("domain") or "")
+        runner = str(sp.get("runner") or sp.get("planner") or "")
+        expected = (["trace", "evidence", "graph_update"] if domain in ("red", "purple")
+                    else ["incident", "response_action", "audit"])
+        payload = {
+            "tier": 1, "domain": domain, "parent_campaign": cid,
+            "subplan_id": step_id, "runner": sp.get("runner"),
+            "planner": sp.get("planner"),
+            "constraints": {"scope_checked": True, "approval_required": True,
+                            "kill_switch_respected": True,
+                            "shared_campaign_budget": cid},
+            "budget": {"shared_campaign_budget": cid},
+            "expected_evidence": expected,
+        }
+        target = str((sp.get("targets") or [""])[0] or "")
+        try:
+            iid = self.store.add_intent(
+                cid, "", f"{domain}:{runner}", target, str(sp.get("objective") or ""),
+                payload=payload, priority=int(sp.get("priority", 5) or 5),
+                dedupe_key=dedupe) or ""
+        except Exception:
+            iid = ""
+        if not iid:
+            try:
+                rows = [i for i in self.store.list_intents(task_id=cid, limit=500)
+                        if str(i.get("dedupe_key") or "") == dedupe]
+                iid = str(rows[0].get("id") or "") if rows else ""
+            except Exception:
+                iid = ""
+        return iid
+
+    async def _run_campaign_rounds(self, cid: str, objective: str, targets: list[str], *,
+                                   plan_mode: str, alert_id: str = "", incident_id: str = "",
+                                   use_llm: bool = True, rounds: int = 2,
+                                   cross_informed=None, plan_source: str = "deterministic") -> dict:
+        rounds_out: list[dict] = []
+        stop_reason = "completed"
+        for rnd in range(1, max(1, int(rounds or 1)) + 1):
+            camp = self.store.get_campaign(cid) or {}
+            cur_plan = dict(camp.get("plan") or {})
+            subplans = [s for s in (cur_plan.get("subplans") or [])
+                        if (s.get("status") or "pending") == "pending"]
+            if not subplans:
+                break
+            ex, why = self.store.budget_exhausted(cid)
+            if ex:
+                stop_reason = f"budget: {why}"
+                break
+            # Persist Tier-1 intents (status=running) BEFORE dispatch so a crash
+            # leaves a durable, resumable hierarchy state.
+            for sp in subplans:
+                iid = self._ensure_subplan_intent(cid, sp)
+                sp["intent_id"] = iid
+                sp["status"] = "running"
+                if iid:
+                    try:
+                        self.store.set_intent_status(iid, "running")
+                    except Exception:
+                        pass
+            cur_plan["subplans"] = cur_plan.get("subplans") or []
+            self.store.update_campaign(cid, plan=cur_plan)
+            results = await self._run_round(subplans, alert_id=alert_id,
+                                            incident_id=incident_id, use_llm=use_llm)
+            by_id = {r.get("subplan_id"): r for r in results}
+            for sp in subplans:
+                r = by_id.get(sp.get("step_id") or "")
+                if r is None:
+                    continue
+                sp["status"] = "done" if r.get("ok") else (
+                    "exhausted" if r.get("exhausted") else "failed")
+                sp["result"] = {k: v for k, v in r.items()
+                                if k not in ("raw", "findings")}
+                iid = str(sp.get("intent_id") or "")
+                if iid:
+                    status = "completed" if r.get("ok") else (
+                        "exhausted" if r.get("exhausted") else "failed")
+                    contract = {
+                        "intent_id": iid, "status": status, "domain": sp.get("domain"),
+                        "subplan_id": sp.get("step_id") or "", "ok": bool(r.get("ok")),
+                        "traces": [r.get("intent_trace_id")] if r.get("intent_trace_id") else [],
+                        "evidence": [r.get("evidence_id")] if r.get("evidence_id") else [],
+                        "graph_updates": [], "next_suggestions": [],
+                        "result": sp["result"],
+                    }
+                    try:
+                        self.store.finish_intent(
+                            iid, status, result=contract, error=str(r.get("error") or ""),
+                            worker=str(sp.get("runner") or sp.get("planner") or "unified"))
+                    except Exception:
+                        pass
+            cur_plan["subplans"] = cur_plan.get("subplans") or []
+            for sp in cur_plan["subplans"]:
+                upd = next((s for s in subplans if s.get("step_id") == sp.get("step_id")), None)
+                if upd is not None:
+                    sp.update(upd)
+            self.store.update_campaign(cid, plan=cur_plan)
+            rounds_out.append({"round": rnd, "results": results})
+            exhausted = [r for r in results if r.get("exhausted")]
+            if exhausted:
+                stop_reason = f"budget: {exhausted[0].get('error') or 'exhausted'}"
+                self._emit("campaign_budget", stop_reason)
+                break
+            # Closed-loop replan from fresh shared-graph state after each round.
+            if rnd < rounds:
+                refreshed = self.planner.replan(cid)
+                new_plan = refreshed.get("plan") or {}
+                pending_new = [s for s in (new_plan.get("subplans") or [])
+                               if (s.get("status") or "pending") == "pending"]
+                added = len([c for c in (new_plan.get("replan_changes") or [])])
+                self._emit("campaign_replan",
+                           f"round {rnd}: replan produced {len(pending_new)} pending sub-plan(s), "
+                           f"{added} cumulative change(s)")
+            self._emit("campaign_round", f"round {rnd} complete: {len(results)} sub-plan(s)")
+        camp = self.store.get_campaign(cid) or {}
+        final_plan = camp.get("plan") or {}
+        pending_left = [s for s in (final_plan.get("subplans") or [])
+                        if (s.get("status") or "pending") == "pending"]
+        if pending_left and stop_reason == "completed":
+            stop_reason = "max_rounds"
+        summary = {
+            "ok": True, "campaign_id": cid, "objective": objective, "mode": plan_mode,
+            "plan_source": plan_source, "rounds": rounds_out, "stop_reason": stop_reason,
+            "plan": final_plan, "budget": self.store.get_budget(cid) or {},
+            "pending_subplans": [s.get("step_id") for s in pending_left],
+            "cross_informed": list(cross_informed or []),
+        }
+        try:
+            from .metrics import collect_blue_kpis
+            summary["kpis"] = collect_blue_kpis(self.store)
+        except Exception:
+            pass
+        self.store.update_campaign(cid, status="completed" if stop_reason == "completed" else "paused",
+                                   result={k: v for k, v in summary.items() if k != "kpis"})
+        try:
+            self.store.append_audit(
+                "unified_planner", "campaign_completed", ",".join(targets)[:300],
+                f"mode={plan_mode} stop={stop_reason} subplans={len(final_plan.get('subplans') or [])}",
+                detail={"campaign_id": cid, "stop_reason": stop_reason,
+                        "subplans": [{"domain": s.get("domain"), "status": s.get("status")}
+                                     for s in (final_plan.get("subplans") or [])]})
+        except Exception:
+            pass
+        summary["summary"] = self._summary(summary)
+        return summary
+
     async def run(self, objective: str, targets=None, *, alert_id: str = "",
                   incident_id: str = "", asset_class: str = "default",
                   max_wall_s: float = 0.0, max_tokens: int = 0, max_turns: int = 0,
@@ -960,86 +1138,55 @@ class UnifiedLoop:
             cid, "", max_turns=int(max_turns or 0), max_tokens=int(max_tokens or 0),
             max_tool_calls=0, max_requests=0, max_wall_s=float(max_wall_s or 0.0))
         self.store.update_campaign(cid, budget=budget)
-        rounds_out: list[dict] = []
         rounds = max(1, int(max_rounds or self.max_rounds))
-        stop_reason = "completed"
-        for rnd in range(1, rounds + 1):
-            camp = self.store.get_campaign(cid) or {}
-            cur_plan = dict(camp.get("plan") or {})
-            subplans = [s for s in (cur_plan.get("subplans") or [])
-                        if (s.get("status") or "pending") == "pending"]
-            if not subplans:
-                break
-            ex, why = self.store.budget_exhausted(cid)
-            if ex:
-                stop_reason = f"budget: {why}"
-                break
-            results = await self._run_round(subplans, alert_id=alert_id,
-                                            incident_id=incident_id, use_llm=use_llm)
-            by_id = {r.get("subplan_id"): r for r in results}
-            for sp in subplans:
-                r = by_id.get(sp.get("step_id") or "")
-                if r is None:
-                    continue
-                sp["status"] = "done" if r.get("ok") else (
-                    "exhausted" if r.get("exhausted") else "failed")
-                sp["result"] = {k: v for k, v in r.items()
-                                if k not in ("raw", "findings")}
-            cur_plan["subplans"] = cur_plan.get("subplans") or []
-            # merge updated statuses back into the persisted plan
-            for sp in cur_plan["subplans"]:
-                upd = next((s for s in subplans if s.get("step_id") == sp.get("step_id")), None)
-                if upd is not None:
-                    sp.update(upd)
-            self.store.update_campaign(cid, plan=cur_plan)
-            rounds_out.append({"round": rnd, "results": results})
-            exhausted = [r for r in results if r.get("exhausted")]
-            if exhausted:
-                stop_reason = f"budget: {exhausted[0].get('error') or 'exhausted'}"
-                self._emit("campaign_budget", stop_reason)
-                break
-            # Closed-loop replan from fresh shared-graph state after each round.
-            if rnd < rounds:
-                refreshed = self.planner.replan(cid)
-                new_plan = refreshed.get("plan") or {}
-                pending_new = [s for s in (new_plan.get("subplans") or [])
-                               if (s.get("status") or "pending") == "pending"]
-                added = len([c for c in (new_plan.get("replan_changes") or [])])
-                self._emit("campaign_replan",
-                           f"round {rnd}: replan produced {len(pending_new)} pending sub-plan(s), "
-                           f"{added} cumulative change(s)")
-            self._emit("campaign_round", f"round {rnd} complete: {len(results)} sub-plan(s)")
-        camp = self.store.get_campaign(cid) or {}
-        final_plan = camp.get("plan") or {}
-        pending_left = [s for s in (final_plan.get("subplans") or [])
-                        if (s.get("status") or "pending") == "pending"]
-        if pending_left and stop_reason == "completed":
-            stop_reason = "max_rounds"
-        summary = {
-            "ok": True, "campaign_id": cid, "objective": objective, "mode": plan_mode,
-            "plan_source": plan.source, "rounds": rounds_out, "stop_reason": stop_reason,
-            "plan": final_plan, "budget": self.store.get_budget(cid) or {},
-            "pending_subplans": [s.get("step_id") for s in pending_left],
-            "cross_informed": plan.cross_informed,
-        }
-        try:
-            from .metrics import collect_blue_kpis
-            summary["kpis"] = collect_blue_kpis(self.store)
-        except Exception:
-            pass
-        self.store.update_campaign(cid, status="completed" if stop_reason == "completed" else "paused",
-                                   result={k: v for k, v in summary.items() if k != "kpis"})
-        try:
-            self.store.append_audit(
-                "unified_planner", "campaign_completed", ",".join(targets)[:300],
-                f"mode={plan_mode} stop={stop_reason} subplans={len(final_plan.get('subplans') or [])}",
-                detail={"campaign_id": cid, "stop_reason": stop_reason,
-                        "subplans": [{"domain": s.get("domain"), "status": s.get("status")}
-                                     for s in (final_plan.get("subplans") or [])]})
-        except Exception:
-            pass
-        summary["summary"] = self._summary(summary)
-        return summary
+        return await self._run_campaign_rounds(
+            cid, objective, targets, plan_mode=plan_mode, alert_id=alert_id,
+            incident_id=incident_id, use_llm=use_llm, rounds=rounds,
+            cross_informed=plan.cross_informed, plan_source=plan.source)
+
+    async def resume(self, campaign_id: str, *, use_llm: bool = True, max_rounds: int = 0,
+                     max_wall_s: float = 0.0, max_tokens: int = 0,
+                     max_turns: int = 0) -> dict:
+        """Resume a crashed/paused campaign from its durable hierarchy state.
+
+        Any sub-plan left ``running`` is reset to ``pending`` and its active
+        intent requeued; finished sub-plans are never re-run.
+        """
+        camp = self.store.get_campaign(campaign_id)
+        if not camp:
+            raise KeyError(f"campaign not found: {campaign_id}")
+        if camp.get("status") in ("completed", "refused"):
+            return {"ok": camp.get("status") != "refused", "campaign_id": campaign_id,
+                    "mode": camp.get("mode"), "rounds": [],
+                    "stop_reason": f"campaign already {camp.get('status')}",
+                    "plan": camp.get("plan") or {},
+                    "budget": self.store.get_budget(campaign_id) or {},
+                    "pending_subplans": [], "cross_informed": [],
+                    "summary": f"campaign {campaign_id} already {camp.get('status')}"}
+        plan = dict(camp.get("plan") or {})
+        for sp in plan.get("subplans") or []:
+            if (sp.get("status") or "pending") == "running":
+                sp["status"] = "pending"
+        for i in self.store.list_intents(task_id=campaign_id, limit=500):
+            if i.get("status") == "running":
+                try:
+                    self.store.set_intent_status(str(i.get("id") or ""), "queued")
+                except Exception:
+                    pass
+        self.store.update_campaign(campaign_id, plan=plan, status="running")
+        self.plan_budget_id = campaign_id
+        if not self.store.get_budget(campaign_id):
+            cb = camp.get("budget") or {}
+            self.store.create_budget(
+                campaign_id, "", max_turns=int(max_turns or cb.get("max_turns") or 0),
+                max_tokens=int(max_tokens or cb.get("max_tokens") or 0),
+                max_wall_s=float(max_wall_s or cb.get("max_wall_s") or 0.0))
+        return await self._run_campaign_rounds(
+            campaign_id, str(camp.get("objective") or ""), list(camp.get("targets") or []),
+            plan_mode=str(camp.get("mode") or "red"), use_llm=use_llm,
+            rounds=max(1, int(max_rounds or self.max_rounds)),
+            cross_informed=plan.get("cross_informed") or [],
+            plan_source=str(plan.get("source") or "deterministic"))
 
     @staticmethod
     def _summary(out: dict) -> str:

@@ -587,12 +587,23 @@ MITRE coverage table: **`docs/DEFENSE_COVERAGE.md`**; response risk-tier table:
   **Closed loop:** after each worker round the planner re-reads the graph (`replan`); a verified finding
   with no detection rule adds a purple `rule_from_finding` sub-plan, a new in-scope alert adds/boosts a blue
   triage sub-plan, and every change is recorded in `replan_changes` + the audit ledger.
+  **Durable three-tier hierarchy:** every Tier-1 sub-plan is persisted as a typed intent row under the
+  campaign (`intents.task_id = campaign_id`) with the contract fields `{tier, domain, parent_campaign,
+  subplan_id, runner/planner, target, constraints, budget, expected_evidence}` before dispatch and a
+  result record on completion (`{intent_id, status, domain, ok, traces, evidence, graph_updates,
+  next_suggestions}`). `campaign resume <id>` / `POST /api/campaigns/resume` resets crashed `running`
+  sub-plans to `pending`, requeues their intents and finishes only what is left.
 - **Concurrent campaign execution (`UnifiedLoop`)** — red and blue sub-plans run as parallel siblings under
   one shared campaign budget (wall-clock deadline/tokens/turns), with per-sibling failure isolation (one
   failing or exhausting never cancels the other) and a replan between rounds. See `docs/PLANNER_ARCHITECTURE.md`.
-- **Cross-session continuity (`continuity.py`)** — prior findings, alerts, incidents, assets, purple coverage
-  and memory for a target are loaded into each new campaign (strictly target-isolated, marked untrusted) and
-  each red assessment persists a compact redacted session note so the next run starts from prior knowledge.
+- **Cross-session continuity (`continuity.py`) + anchor-linked prior proofs** — prior findings, alerts,
+  incidents, assets, purple coverage and memory for a target are loaded into each new campaign (strictly
+  target-isolated, marked untrusted) and each red assessment persists a compact redacted session note so the
+  next run starts from prior knowledge. `store.asset_context()` joins `graph_anchors` to exploration nodes,
+  findings/evidence and cross-assessment intent traces so the planner snapshot, continuity view and LLM brief
+  carry *"what has already been tried on this asset and what did it prove"*: proved findings, tested
+  parameters, and prior attempts. The planner skips `(url, param, technique)` hypotheses already proven in a
+  previous assessment instead of duplicating work.
 - **Blue-team + purple KPIs (`metrics.collect_blue_kpis`)** — MTTD (alert time − earliest triggering event),
   MTTR per risk tier (SAFE/CAUTION/DESTRUCTIVE), per-rule true/false positives from purple tests and real
   triage outcomes (an alert or its incident marked `false_positive`), and the red→blue feedback rate (red
@@ -614,7 +625,7 @@ Mutating calls require `X-Requested-With: agentic-kali`.
 | `GET /api/soc/overview`, `/api/soc/events`, `/api/soc/alerts`, `/api/soc/incidents`, `/api/soc/incidents/<id>`, `/api/soc/board` | SOC overview, SIEM search, alerts, incident board/detail (timeline, plan, compliance) |
 | `GET /api/soc/rules`, `/api/soc/coverage`, `/api/soc/telemetry`, `/api/soc/policy`, `/api/soc/audit`, `/api/soc/actions`, `/api/soc/patches`, `/api/soc/response/plan` | Rules, purple coverage, telemetry health, autonomy policies, audit chain, response actions, patches, response plan |
 | `GET /api/soc/kpis`, `/api/campaigns`, `/api/campaigns/<id>` | Blue-team/purple KPIs, durable campaign list/detail |
-| `POST /api/campaigns/plan`, `/api/campaigns/run`, `/api/campaigns/replan` | Unified planner classify/decompose, run red+blue siblings closed loop, replan from fresh graph state |
+| `POST /api/campaigns/plan`, `/api/campaigns/run`, `/api/campaigns/replan`, `/api/campaigns/resume` | Unified planner classify/decompose, run red+blue siblings closed loop, replan from fresh graph state, resume a crashed/paused campaign from durable hierarchy state |
 | `POST /api/soc/ingest`, `/api/soc/rules`, `/api/soc/incidents/<id>/transition`, `/api/soc/defend` | Ingest telemetry, add/test/toggle rules, incident lifecycle actions, run defender loop |
 | `POST /api/soc/response/execute`, `/api/soc/response/approve`, `/api/soc/response/rollback`, `/api/soc/policy`, `/api/soc/killswitch`, `/api/soc/purple/simulate`, `/api/soc/patch/suggest` | Governed response execute/approve/rollback, autonomy policy, kill switch, purple simulation, patch suggestion |
 
@@ -691,7 +702,7 @@ python3 cyber-agent.py defend "triage this alert" [--alert A|--incident I] [--no
 # Unified Red+Blue+Purple planner, campaigns, continuity and KPIs
 python3 cyber-agent.py campaign plan "assess and harden this asset" --target A [--alert-id AL] [--incident-id I] [--no-llm] [--json]
 python3 cyber-agent.py campaign run  "assess and harden this asset" --target A [--max-wall-s S] [--max-rounds N] [--no-llm] [--json]
-python3 cyber-agent.py campaign list | campaign show <campaign-id> | campaign replan <campaign-id>
+python3 cyber-agent.py campaign list | campaign show <campaign-id> | campaign replan <campaign-id> | campaign resume <campaign-id>
 python3 cyber-agent.py kpis [--json]
 ```
 
@@ -754,7 +765,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 390 tests, ~75 s (sandbox, egress, traffic, planner, unified planner/replan/KPIs, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics, blue-team/SIEM/response/purple/defender)
+python3 -m pytest tests -q                 # full offline suite: 392 tests, ~75 s (sandbox, egress, traffic, planner, unified planner/replan/KPIs, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics, blue-team/SIEM/response/purple/defender)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 scripts/generate_defense_coverage.py   # rerun every purple simulation and rewrite docs/DEFENSE_COVERAGE.md
 python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks

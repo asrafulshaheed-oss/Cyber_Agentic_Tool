@@ -683,7 +683,14 @@ class Store(BlueStoreMixin):
         return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
     def asset_context(self, target: str, limit: int = 500) -> dict:
-        """Persistent asset graph for a target joined to prior exploration nodes."""
+        """Persistent asset graph for a target joined to prior exploration nodes.
+
+        Anchor-linked evidence answers *"what has been tried on this asset and
+        what did it prove?"* across assessments: proved findings (anchored
+        ``finding`` nodes joined to the findings table with their evidence),
+        tested parameters, and prior typed intent attempts whose traces
+        targeted this asset or one of its persistent nodes.
+        """
         assets = self.list_assets(target, limit=limit)
         edges = self.asset_edges(target)
         anchors = self.list_anchors(target=target, limit=limit)
@@ -698,8 +705,73 @@ class Store(BlueStoreMixin):
                 d = dict(r)
                 d["data"] = _jloads(d.pop("data_json", "{}"), {})
                 nodes.append(d)
+        # --- proved findings: anchor -> finding node -> finding row + evidence ---
+        proved_findings: list[dict] = []
+        finding_ids = [str(n.get("node_key") or "") for n in nodes
+                       if n.get("kind") == "finding" and n.get("node_key")]
+        if finding_ids:
+            marks = ",".join("?" for _ in finding_ids[:limit])
+            try:
+                rows = self.conn.execute(
+                    f"SELECT id, assessment_id, asset, title, severity, status, created, updated "
+                    f"FROM findings WHERE id IN ({marks}) ORDER BY created DESC LIMIT ?",
+                    (*finding_ids[:limit], limit)).fetchall()
+            except Exception:
+                rows = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["evidence_ids"] = [e["id"] for e in self.finding_evidence(d["id"])[-5:]]
+                except Exception:
+                    d["evidence_ids"] = []
+                proved_findings.append(d)
+        # --- tested parameters from the persistent asset graph ---
+        tested_params: list[dict] = []
+        seen_params: set[str] = set()
+        for a in assets:
+            if a.get("kind") != "param":
+                continue
+            key = str(a.get("key") or "")
+            if not key or key in seen_params:
+                continue
+            seen_params.add(key)
+            data = a.get("data") if isinstance(a.get("data"), dict) else {}
+            url, _sep, param = key.rpartition("#")
+            tested_params.append({"key": key, "url": url or key,
+                                  "param": param or str(data.get("param") or ""),
+                                  "method": str(data.get("method") or "GET")})
+        # --- prior typed-intent attempts across assessments ---
+        prior_attempts: list[dict] = []
+        try:
+            keys = {str(target or "")} | {str(a.get("key") or "") for a in assets if a.get("key")}
+            keys.discard("")
+            key_list = sorted(keys)[:200]
+            if key_list:
+                marks = ",".join("?" for _ in key_list)
+                rows = self.conn.execute(
+                    f"SELECT assessment_id, target, meta_json, start_ts FROM traces "
+                    f"WHERE kind='intent' AND target IN ({marks}) ORDER BY start_ts DESC LIMIT ?",
+                    (*key_list, min(int(limit), 300))).fetchall()
+                for r in rows:
+                    meta = _jloads(r["meta_json"] or "{}", {})
+                    if not isinstance(meta, dict):
+                        continue
+                    prior_attempts.append({
+                        "assessment_id": r["assessment_id"] or "",
+                        "target": r["target"] or "",
+                        "kind": str(meta.get("intent_kind") or ""),
+                        "technique": str(meta.get("technique") or ""),
+                        "param": str(meta.get("param") or ""),
+                        "finding_id": str(meta.get("finding_id") or ""),
+                        "ok": bool(meta.get("ok")),
+                        "ts": r["start_ts"] or 0.0,
+                    })
+        except Exception:
+            prior_attempts = []
         return {"target": target, "assets": assets, "asset_edges": edges,
-                "anchors": anchors, "exploration_nodes": nodes}
+                "anchors": anchors, "exploration_nodes": nodes,
+                "proved_findings": proved_findings, "tested_params": tested_params,
+                "prior_attempts": prior_attempts[:limit]}
 
     # ======================================================================
     # durable todolist + typed intent queue

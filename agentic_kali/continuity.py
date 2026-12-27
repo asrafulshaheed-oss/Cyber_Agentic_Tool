@@ -106,6 +106,23 @@ def session_context(store, targets: list[str], objective: str = "", *, limit: in
         memory = relevant_memory(store, objective, targets, limit=5)
     except Exception:
         memory = []
+    # Anchor-linked prior proofs: "what has been tried on this asset and what
+    # did it prove" across earlier assessments.
+    prior_proofs: list[dict] = []
+    for t in targets:
+        try:
+            ac = store.asset_context(t, limit=300)
+        except Exception:
+            ac = {}
+        prior_proofs.append({
+            "target": t,
+            "proved_findings": [
+                {"id": f.get("id"), "title": f.get("title"), "severity": f.get("severity"),
+                 "status": f.get("status"), "evidence_ids": f.get("evidence_ids") or []}
+                for f in (ac.get("proved_findings") or [])][:20],
+            "tested_params": (ac.get("tested_params") or [])[:50],
+            "prior_attempts": (ac.get("prior_attempts") or [])[:100],
+        })
     verified_statuses = {"verified", "reported", "retested", "fixed", "still_present", "regressed"}
     return {
         "targets": targets,
@@ -115,6 +132,7 @@ def session_context(store, targets: list[str], objective: str = "", *, limit: in
         "assets": assets[:limit * 4],
         "coverage": coverage[:limit * 4],
         "memory": memory,
+        "prior_proofs": prior_proofs,
         "counts": {
             "findings": len(findings),
             "verified_findings": sum(1 for f in findings
@@ -124,6 +142,12 @@ def session_context(store, targets: list[str], objective: str = "", *, limit: in
             "incidents": len(incidents),
             "assets": len(assets),
             "purple_covered": sum(1 for c in coverage if c.get("detected")),
+            "prior_proved_findings": sum(len(p.get("proved_findings") or [])
+                                         for p in prior_proofs),
+            "prior_tested_params": sum(len(p.get("tested_params") or [])
+                                       for p in prior_proofs),
+            "prior_attempts": sum(len(p.get("prior_attempts") or [])
+                                  for p in prior_proofs),
         },
         "prior_session": bool(findings or alerts or incidents or assets or coverage),
         "untrusted": True,

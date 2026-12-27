@@ -2100,6 +2100,21 @@ def cmd_campaign(args) -> int:
                           f"{sp.get('runner') or '':<18} prio={sp.get('priority')} "
                           f"{str(sp.get('objective') or '')[:90]}")
             return 0
+        if sub == "resume":
+            loop = UnifiedLoop(
+                ctx, planner=planner,
+                on_event=(None if (getattr(args, "quiet", False) or getattr(args, "json", False))
+                          else (lambda ev, d: print(f"[{ev}] {d}", flush=True))),
+                max_rounds=int(getattr(args, "max_rounds", 2) or 2))
+            out = asyncio.run(loop.resume(
+                args.campaign_id,
+                use_llm=not bool(getattr(args, "no_llm", False)),
+                max_rounds=int(getattr(args, "max_rounds", 2) or 2)))
+            if getattr(args, "json", False):
+                _print(out)
+            else:
+                print(out.get("summary") or f"campaign {args.campaign_id} resumed")
+            return 0 if out.get("ok") else 1
         if sub == "run":
             objective = " ".join(getattr(args, "objective", []) or [])
             if not objective:
@@ -2636,6 +2651,11 @@ def build_parser() -> argparse.ArgumentParser:
     cprp = cpgsub.add_parser("replan", help="re-read the shared graph and update a campaign plan")
     cprp.add_argument("campaign_id"); cprp.add_argument("--json", action="store_true")
     _add_blue_scope_args(cprp); cprp.set_defaults(fn=cmd_campaign)
+    cprs = cpgsub.add_parser("resume", help="resume a crashed/paused campaign from durable state")
+    cprs.add_argument("campaign_id"); cprs.add_argument("--max-rounds", type=int, default=2)
+    cprs.add_argument("--no-llm", action="store_true"); cprs.add_argument("--quiet", action="store_true")
+    cprs.add_argument("--json", action="store_true")
+    _add_blue_scope_args(cprs); cprs.set_defaults(fn=cmd_campaign)
 
     kpi = sub.add_parser("kpis", help="blue-team + purple KPIs (MTTD, MTTR/tier, rule TP/FP, red->blue)")
     kpi.add_argument("--json", action="store_true"); _add_blue_scope_args(kpi); kpi.set_defaults(fn=cmd_kpis)

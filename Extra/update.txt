@@ -20,7 +20,7 @@ double check for any bugs or possible issues  before final.
 ask user if you have any doubt. 
 you may need to  update github repo and before that update README.md first : /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/ only 
 before update github repo , update README.md first , then put ( only copy not move ) Extra folder ( with all its files inside)   to /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  directory .  if Extra folder already there , then remove Extra folder from /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  directory  and then copy it again. 
-copy Test.txt too but replace API key with xxxxxxxxxxxxxxxxxxxxxxx
+copy Test.txt too in Extra folder but replace API key with xxxxxxxxxxxxxxxxxxxxxxx
 but ask the permission of user first .
 
 don't forget to update progress at least every 5 to 10 minutes 

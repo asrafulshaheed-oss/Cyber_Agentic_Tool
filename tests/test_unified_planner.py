@@ -478,3 +478,52 @@ def test_unified_loop_blue_triage_end_to_end(env):
     assert results and results[0]["ok"] is True
     assert results[0]["domain"] == "blue" and results[0]["incident_id"]
     assert out["kpis"]["alerts_total"] >= 1
+
+
+def test_unified_loop_persists_hierarchy_intents_and_resume(env):
+    st, sm, ctx = env
+    st.add_alert({"title": "SSH brute force", "asset": "10.0.0.5", "status": "new",
+                  "severity": "high", "rule_id": "r", "confidence": 0.9})
+    tracker = _trackers()
+    loop = UnifiedLoop(ctx, planner=UnifiedPlanner(st, ctx, scope_manager=sm, mode="off"),
+                       red_loop=_FakeRed(tracker, delay=0.02),
+                       defender_loop=_FakeDefender(tracker, delay=0.02), max_rounds=1)
+    out = asyncio.run(loop.run("assess and harden this asset", ["10.0.0.5"],
+                               use_llm=False, max_rounds=1))
+    cid = out["campaign_id"]
+    intents = st.list_intents(task_id=cid, limit=50)
+    assert len(intents) >= 2
+    domains = {i["payload"].get("domain") for i in intents}
+    assert {"red", "blue"} <= domains
+    for i in intents:
+        p = i["payload"]
+        assert p.get("tier") == 1 and p.get("parent_campaign") == cid
+        assert p.get("subplan_id") and p.get("constraints") and p.get("expected_evidence")
+        assert i["status"] == "completed"
+        r = i["result"] or {}
+        assert r.get("intent_id") == i["id"] and r.get("status") == "completed"
+        assert r.get("domain") in ("red", "blue") and r.get("ok") is True
+
+    # Crash simulation: campaign paused with a sub-plan left `running`.
+    plan = asyncio.run(UnifiedPlanner(st, ctx, scope_manager=sm, mode="off").propose(
+        "pentest this target", targets=["10.0.0.5"], use_llm=False))
+    st.update_campaign(plan.campaign_id, status="running")
+    camp = st.get_campaign(plan.campaign_id)
+    cplan = dict(camp.get("plan") or {})
+    cplan["subplans"][0]["status"] = "running"
+    st.update_campaign(plan.campaign_id, plan=cplan)
+    tracker2 = _trackers()
+    loop2 = UnifiedLoop(ctx, planner=UnifiedPlanner(st, ctx, scope_manager=sm, mode="off"),
+                        red_loop=_FakeRed(tracker2, delay=0.02), max_rounds=1)
+    resumed = asyncio.run(loop2.resume(plan.campaign_id, use_llm=False, max_rounds=1))
+    assert resumed["ok"] is True and resumed["campaign_id"] == plan.campaign_id
+    assert resumed["rounds"] and resumed["rounds"][0]["results"][0]["ok"] is True
+    camp2 = st.get_campaign(plan.campaign_id)
+    assert camp2["status"] == "completed"
+    assert all((s.get("status") or "") != "running"
+               for s in (camp2.get("plan") or {}).get("subplans") or [])
+    ri = [i for i in st.list_intents(task_id=plan.campaign_id, limit=20)]
+    assert ri and any(i["status"] == "completed" for i in ri)
+    # Resuming an already-completed campaign is a no-op.
+    again = asyncio.run(loop2.resume(plan.campaign_id, use_llm=False, max_rounds=1))
+    assert again["rounds"] == [] and "already" in (again.get("stop_reason") or "")

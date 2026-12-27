@@ -1578,6 +1578,19 @@ class WebUIService:
             raise ValueError("campaign_id is required")
         return self._unified_planner().replan(campaign_id)
 
+    def campaign_resume(self, payload: dict) -> dict:
+        from .unified_planner import UnifiedLoop
+        payload = payload or {}
+        cid = str(payload.get("campaign_id") or payload.get("id") or "").strip()
+        if not cid:
+            raise ValueError("campaign_id is required")
+        max_rounds = max(1, min(5, int(payload.get("max_rounds") or 2)))
+        loop = UnifiedLoop(self.root_ctx, store=self.store,
+                           planner=self._unified_planner(), max_rounds=max_rounds)
+        return self.run_async(loop.resume(
+            cid, use_llm=not bool(payload.get("no_llm")),
+            max_rounds=max_rounds), timeout=120)
+
     def campaign_run(self, payload: dict) -> dict:
         from .unified_planner import UnifiedLoop
         payload = payload or {}
@@ -2071,6 +2084,8 @@ class _Handler(BaseHTTPRequestHandler):
                     str(body.get("campaign_id") or body.get("id") or ""))})
             elif path == "/api/campaigns/run":
                 self._json(200, svc.campaign_run(body))
+            elif path == "/api/campaigns/resume":
+                self._json(200, svc.campaign_resume(body))
             else:
                 self._error(404, "not found")
         except KeyError as e:

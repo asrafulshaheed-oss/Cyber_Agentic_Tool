@@ -1,6 +1,6 @@
 # Implementation Status (latest round)
 
-Verified on Python 3.14.11 (Kali host), offline test suite **390 passed in ~75 s**. CI matrix:
+Verified on Python 3.14.11 (Kali host), offline test suite **392 passed in ~75 s**. CI matrix:
 Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; limitations are explicit.
 
 ## Completed this round (review round: unfin/update/review1-3/next1-3)
@@ -79,6 +79,20 @@ Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; lim
 - `tests/test_unified_planner.py` (11), KPI test in `tests/test_metrics.py`, coverage-matrix table test
   in `tests/test_purple.py`, CLI campaign/KPI test in `tests/test_blue_cli.py`, SOC WebUI campaign/KPI
   assertions in `tests/test_webui.py`, sandbox refusal tests in `tests/test_adversarial.py`.
+
+### Review2 follow-up (anchor-linked prior proofs + durable three-tier hierarchy)
+- **Anchor-linked prior proofs** (`store.asset_context`): joins `graph_anchors` -> exploration nodes ->
+  findings/evidence, persistent asset params, and cross-assessment intent traces. Exposed in the planner
+  `WakeSnapshot.prior_proofs` (and its LLM `to_dict`), `continuity.session_context.prior_proofs` and the
+  unified planner LLM brief. `AutonomousLoop._plan` now skips `(url, param, technique)` hypotheses already
+  proven in an earlier assessment (no duplicate work); intent trace meta records `param` for this.
+- **Durable three-tier hierarchy contracts** (`UnifiedLoop`): every Tier-1 sub-plan is persisted as an
+  `intents` row under `task_id = campaign_id` before dispatch with `{tier, domain, parent_campaign,
+  subplan_id, runner/planner, target, constraints, budget, expected_evidence}` and a structured result
+  record on completion; `UnifiedLoop.resume()` / CLI `campaign resume` / `POST /api/campaigns/resume`
+  recovers crashed `running` sub-plans and requeues active intents, skipping finished work.
+- Tests: `test_anchor_linked_prior_proofs_avoid_duplicate_work_across_assessments`,
+  `test_unified_loop_persists_hierarchy_intents_and_resume`, extended blue CLI campaign test. Test count 392.
 
 ### Benchmark round (Test.txt)
 - Live red/blue benchmark run and scored in `docs/BENCHMARK_RESULTS.md`: local perf medians, red live

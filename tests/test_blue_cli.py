@@ -158,6 +158,19 @@ def test_cli_unified_campaign_and_kpis(blue_env, capsys):
     run = json.loads(out)
     assert run["ok"] is True and run["mode"] == "blue"
     assert run["rounds"][0]["results"][0]["domain"] == "blue"
+    # durable Tier-1 hierarchy intents persisted under the campaign
+    from agentic_kali.cli import build_runtime
+    ctx2 = build_runtime(Settings(), Scope(allowed_ips=["10.0.0.0/24"]))
+    hi = ctx2.store.list_intents(task_id=run["campaign_id"], limit=20)
+    ctx2.store.close()
+    assert hi and all(i["payload"].get("tier") == 1 and
+                      i["payload"].get("parent_campaign") == run["campaign_id"] for i in hi)
+    # resume of an already-completed campaign is a clean no-op JSON result
+    rc, out = _run(capsys, ["campaign", "resume", run["campaign_id"], "--no-llm",
+                            "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0
+    resumed = json.loads(out)
+    assert resumed["rounds"] == [] and "already" in resumed["stop_reason"]
 
     # out-of-scope target refused deterministically
     rc, out = _run(capsys, ["campaign", "run", "pentest", "this", "target",

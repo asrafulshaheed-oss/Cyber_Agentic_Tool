@@ -111,6 +111,7 @@ class WakeSnapshot:
     completed_hypotheses: int = 0
     coverage: dict = field(default_factory=dict)
     assets: list[dict] = field(default_factory=list)
+    prior_proofs: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -131,6 +132,12 @@ class WakeSnapshot:
             "completed_hypotheses": self.completed_hypotheses,
             "coverage": dict(self.coverage),
             "asset_count": len(self.assets),
+            "prior_proofs": [
+                {"target": p.get("target"),
+                 "proved_findings": len(p.get("proved_findings") or []),
+                 "tested_params": len(p.get("tested_params") or []),
+                 "prior_attempts": len(p.get("prior_attempts") or [])}
+                for p in (self.prior_proofs or [])],
         }
 
 
@@ -574,7 +581,12 @@ class AutonomousLoop:
             coverage = {}
         assets: list[dict] = []
         seen_assets: set[str] = set()
+        prior_proofs: list[dict] = []
         for t in targets:
+            try:
+                ac = store.asset_context(t, limit=300)
+            except Exception:
+                ac = {}
             try:
                 for a in store.list_assets(t, limit=200):
                     if a.get("id") not in seen_assets:
@@ -582,6 +594,20 @@ class AutonomousLoop:
                         assets.append(a)
             except Exception:
                 pass
+            # Anchor-linked prior knowledge: what was already tried/proved on
+            # this asset by previous assessments (never re-discovered from zero).
+            prior_proofs.append({
+                "target": t,
+                "proved_findings": [
+                    {"id": f.get("id"), "title": f.get("title"),
+                     "severity": f.get("severity"), "status": f.get("status"),
+                     "evidence_ids": f.get("evidence_ids") or []}
+                    for f in (ac.get("proved_findings") or [])][:20],
+                "tested_params": (ac.get("tested_params") or [])[:50],
+                "prior_attempts": [
+                    a for a in (ac.get("prior_attempts") or [])
+                    if str(a.get("assessment_id") or "") != str(aid)][:100],
+            })
         return WakeSnapshot(
             assessment_id=aid, task_id=ptid, objective=objective, targets=list(targets),
             graph=graph, todolist=store.list_todo(ptid),
@@ -593,7 +619,8 @@ class AutonomousLoop:
             evidence_count=evidence_count,
             completed_hypotheses=completed_hyp,
             coverage=coverage,
-            assets=assets)
+            assets=assets,
+            prior_proofs=prior_proofs)
 
     @staticmethod
     def _progress_metrics(snap: WakeSnapshot) -> ProgressMetrics:
@@ -769,6 +796,14 @@ class AutonomousLoop:
                     covered_params.add((base_u, str(fparam)))
                     covered_params.add((furl.split("?", 1)[0].rstrip("/"), str(fparam)))
             seen_params: set[tuple[str, str]] = set()
+            # Cross-assessment anchor knowledge: (url_base, param, technique)
+            # already successfully attempted before -> do not duplicate work.
+            prior_tested: set[tuple[str, str, str]] = set()
+            for pp in (getattr(snap, "prior_proofs", None) or []):
+                for pa in (pp.get("prior_attempts") or []):
+                    if pa.get("kind") == "exploit_attempt" and pa.get("ok") and pa.get("technique"):
+                        purl = str(pa.get("target") or "").split("?", 1)[0].rstrip("/")
+                        prior_tested.add((purl, str(pa.get("param") or ""), str(pa.get("technique") or "")))
             graph_nodes = (snap.graph.get("nodes") or [])
             param_nodes = [n for n in graph_nodes if n.get("kind") == "param"]
             # Reuse persistent asset-graph knowledge from prior assessments:
@@ -803,6 +838,8 @@ class AutonomousLoop:
                     if self._intent_attempted(aid, "exploit_attempt", url,
                                               technique=tech, require_ok=False):
                         continue
+                    if (pkey[0], str(param), tech) in prior_tested:
+                        continue  # already proved/tried on this asset before (anchor knowledge)
                     out.append({
                         "kind": "exploit_attempt", "target": url,
                         "objective": f"Test {tech} hypothesis on parameter '{param}' at {url}",
@@ -1271,6 +1308,7 @@ class AutonomousLoop:
             "finding_id": (intent.get("payload") or {}).get("finding_id", ""),
             "worker_trace": res.get("trace_id") or res.get("worker_trace") or "",
             "error": res.get("error", ""), "technique": (intent.get("payload") or {}).get("technique", ""),
+            "param": (intent.get("payload") or {}).get("param", ""),
         }, preview=str(summary.get("summary") or "")[:1500])
         res["intent_trace_id"] = trace
         # Graph write-back from result (worker may have added nodes already).

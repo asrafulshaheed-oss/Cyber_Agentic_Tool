@@ -139,3 +139,19 @@ isolation; shared wall-clock cancellation; mid-run replan executing a purple rul
 end-to-end blue triage through `UnifiedLoop`.
 `tests/test_metrics.py` covers MTTD/MTTR/TP-FP/red→blue feedback; `tests/test_blue_cli.py` and
 `tests/test_webui.py` cover CLI/API surfaces.
+
+
+## Review2 hardening: anchor-linked prior proofs + durable hierarchy contracts
+
+- **Prior proofs via anchors** — `store.asset_context(target)` returns `proved_findings` (anchored
+  `finding` nodes joined to the findings table with evidence ids), `tested_params` (persistent asset
+  params) and `prior_attempts` (typed intent traces from earlier assessments whose target is the asset).
+  `AutonomousLoop` includes this as `WakeSnapshot.prior_proofs`; `continuity.session_context` exposes it
+  to the unified planner and its LLM brief. Exploit-attempt planning skips `(url, param, technique)`
+  combinations already successfully attempted in a previous assessment.
+- **Durable Tier-1 hierarchy intents** — before dispatch, `UnifiedLoop` persists one `intents` row per
+  sub-plan (`task_id = campaign_id`) carrying `{tier: 1, domain, parent_campaign, subplan_id,
+  runner/planner, target, constraints, budget, expected_evidence}`; on completion it writes the result
+  contract `{intent_id, status, domain, ok, traces, evidence, graph_updates, next_suggestions}`.
+  `UnifiedLoop.resume(campaign_id)` resets crashed `running` sub-plans to `pending`, requeues their
+  intents and re-runs only pending work (CLI `campaign resume`, `POST /api/campaigns/resume`).

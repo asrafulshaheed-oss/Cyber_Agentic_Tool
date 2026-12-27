@@ -32,4 +32,4 @@ then update and improve the project based on the results.
 but first complete the project according to update.txt and unfin.txt 
 
 
-also Inclue Test.txt to github update , replace Api keys with xxxxxxxxxxxxxxxxx
+also Inclue Test.txt in Extra folder to github update , replace Api keys with xxxxxxxxxxxxxxxxx

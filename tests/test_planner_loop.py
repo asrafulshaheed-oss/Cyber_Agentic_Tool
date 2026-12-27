@@ -480,3 +480,64 @@ def test_report_defaults_to_verified_with_opt_in_suspected():
     rep_all2 = build_report({"id": aid, "objective": "o", "status": "complete"}, findings, [], [],
                             include_all=True)
     assert len(rep_all2["findings"]) == 4
+
+
+def test_anchor_linked_prior_proofs_avoid_duplicate_work_across_assessments(tmp_path, monkeypatch):
+    ctx = _offline_ctx(tmp_path, monkeypatch)
+    store = ctx.store
+    target = "http://127.0.0.1:9/"
+    # Prior assessment A1: anchor-linked finding + discovered param + successful attempt.
+    loop1 = AutonomousLoop(ctx, max_parallel=2, max_wakeups=4)
+    aid1, ptid1 = _seed_planner(store, "prior", [target])
+    loop1._ensure_todo(aid1, ptid1, "prior", [target])
+    store.create_budget(ptid1, aid1, max_turns=6, max_tool_calls=6, max_requests=5)
+    fid = store.add_finding(aid1, {
+        "asset": f"{target}search", "title": "SQL injection in q", "severity": "high",
+        "status": "verified", "validation_status": "validated",
+        "detail": {"param": "q", "url": f"{target}search?q=1", "payload": "'"}})
+    loop1._graph_write_back(aid1, {"kind": "recon", "target": target, "payload": {}},
+                            {"url": target,
+                             "pages": [{"url": f"{target}search", "status": 200, "title": "Results"}],
+                             "finding_ids": [fid]})
+    loop1._record_intent_trace(
+        aid1, ptid1,
+        {"id": "I-prior", "kind": "exploit_attempt", "target": f"{target}search",
+         "objective": "prior sqli", "payload": {"param": "q", "technique": "sqli"}},
+        "ok", {"intent_id": "I-prior", "intent_kind": "exploit_attempt", "ok": True,
+               "finding_id": "", "worker_trace": "", "error": "", "technique": "sqli",
+               "param": "q"}, preview="prior exploit attempt")
+    ac = store.asset_context(target)
+    assert any(f["id"] == fid for f in ac["proved_findings"])
+    assert any(tp["param"] == "q" for tp in ac["tested_params"])
+    assert any(pa["technique"] == "sqli" and pa["param"] == "q" for pa in ac["prior_attempts"])
+
+    # Follow-up assessment A2 sees the anchor-linked prior proofs in its snapshot
+    # and does not duplicate the already-proven (url, param, technique) combo.
+    loop2 = AutonomousLoop(ctx, max_parallel=2, max_wakeups=4)
+    aid2, ptid2 = _seed_planner(store, "follow-up", [target])
+    loop2._ensure_todo(aid2, ptid2, "follow-up", [target])
+    store.create_budget(ptid2, aid2, max_turns=6, max_tool_calls=6, max_requests=5)
+    snap = loop2._snapshot(aid2, ptid2, "follow-up", [target])
+    pp = snap.prior_proofs[0]
+    assert any(f["id"] == fid for f in pp["proved_findings"])
+    assert any(a["technique"] == "sqli" and a["param"] == "q" for a in pp["prior_attempts"])
+    assert snap.to_dict()["prior_proofs"][0]["proved_findings"] == 1
+    loop2._record_intent_trace(
+        aid2, ptid2,
+        {"id": "I-recon2", "kind": "recon", "target": target, "objective": "recon",
+         "payload": {}}, "ok",
+        {"intent_id": "I-recon2", "intent_kind": "recon", "ok": True, "finding_id": "",
+         "worker_trace": "", "error": "", "technique": ""}, preview="recon")
+    snap2 = loop2._snapshot(aid2, ptid2, "follow-up", [target])
+    specs = loop2._plan(snap2, 0)
+    ex = [s for s in specs if s["kind"] == "exploit_attempt"
+          and (s.get("payload") or {}).get("param") == "q"]
+    assert ex, "other techniques for the prior param must still be proposed"
+    assert all((s.get("payload") or {}).get("technique") != "sqli" for s in ex), \
+        "already-proven (url,param,technique) must not be duplicated across assessments"
+    # Continuity view exposes the same anchor-linked prior proofs.
+    from agentic_kali.continuity import session_context
+    sc = session_context(store, [target], "follow-up")
+    assert sc["prior_proofs"] and sc["counts"]["prior_proved_findings"] >= 1
+    assert sc["counts"]["prior_attempts"] >= 1
+    store.close()
