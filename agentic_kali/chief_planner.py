@@ -47,6 +47,38 @@ _MAX_OBJECTIVE = 400
 _MAX_ITEMS = 64
 
 
+async def provider_ready(router, timeout: float = 20.0) -> tuple[bool, str]:
+    """Shared LLM availability probe used by every planner tier.
+
+    Real (non-mock) providers are considered ready when their health entry is
+    unknown or reachable.  Mock-only / unreachable routers return False so the
+    caller transparently falls back to the deterministic planner.
+    """
+    if router is None:
+        return False, "no model router"
+    providers = list(getattr(router, "providers", []) or [])
+    if not providers:
+        return False, "no model providers"
+    health = getattr(router, "_health", None)
+    if health is None:
+        # Minimal/fake router without health tracking: treat as available.
+        return True, ""
+    if not health:
+        try:
+            await asyncio.wait_for(router.refresh_health(), timeout=min(5.0, float(timeout or 20.0)))
+            health = getattr(router, "_health", {}) or {}
+        except Exception:
+            health = {}
+    for p in providers:
+        name = getattr(p, "name", "")
+        if name == "mock":
+            continue
+        caps = health.get(name) if isinstance(health, dict) else None
+        if caps is None or getattr(caps, "reachable", False):
+            return True, name
+    return False, "only mock/unreachable providers"
+
+
 @dataclass
 class PlannerDecision:
     source: str = "deterministic"     # deterministic | llm | llm-fallback
@@ -308,7 +340,7 @@ You receive a JSON snapshot of durable state. Return ONLY a JSON object:
   }
 ]}
 Rules:
-- Emit at most 6 intents. Do not repeat work already shown as done or attempted in traces/todolist.
+- Emit at most 6 intents. Keep objective/reasoning text concise (<= 120 chars each). Do not repeat work already shown as done or attempted in traces/todolist.
 - Every target MUST be inside the snapshot's authorized targets/scope. Never invent hosts.
 - Prefer concrete, independently verifiable steps. If a previous approach failed, switch
   technique or tool (seek_alternative) instead of repeating it.
@@ -322,13 +354,13 @@ class ChiefPlanner:
     """LLM-backed intent proposer with deterministic validation + fallback."""
 
     def __init__(self, router=None, *, scope_manager=None, mode: str = "auto",
-                 timeout: float = 20.0, max_intents: int = 6, max_tokens: int = 1500):
+                 timeout: float = 20.0, max_intents: int = 6, max_tokens: int = 3000):
         self.router = router
         self.scope_manager = scope_manager
         self.mode = (mode or "auto").strip().lower()   # auto | on | off
         self.timeout = max(1.0, float(timeout or 20.0))
         self.max_intents = max(1, int(max_intents or 6))
-        self.max_tokens = max(256, int(max_tokens or 1500))
+        self.max_tokens = max(256, int(max_tokens or 3000))
         self.calls = 0
         self.fallbacks = 0
         self.last_error = ""
@@ -339,34 +371,12 @@ class ChiefPlanner:
         m = mode if mode is not None else str(getattr(s, "llm_planner", "auto") or "auto")
         t = timeout if timeout is not None else float(getattr(s, "llm_planner_timeout", 20.0) or 20.0)
         mi = int(getattr(s, "llm_planner_max_intents", 6) or 6)
+        mt = int(getattr(s, "llm_planner_max_tokens", 3000) or 3000)
         return cls(getattr(ctx, "router", None), scope_manager=getattr(ctx, "scope_manager", None),
-                   mode=m, timeout=t, max_intents=mi)
+                   mode=m, timeout=t, max_intents=mi, max_tokens=mt)
 
     async def _provider_ready(self) -> tuple[bool, str]:
-        r = self.router
-        if r is None:
-            return False, "no model router"
-        providers = list(getattr(r, "providers", []) or [])
-        if not providers:
-            return False, "no model providers"
-        health = getattr(r, "_health", None)
-        if health is None:
-            # Minimal/fake router without health tracking: treat as available.
-            return True, ""
-        if not health:
-            try:
-                await asyncio.wait_for(r.refresh_health(), timeout=min(5.0, self.timeout))
-                health = getattr(r, "_health", {}) or {}
-            except Exception:
-                health = {}
-        for p in providers:
-            name = getattr(p, "name", "")
-            if name == "mock":
-                continue
-            caps = health.get(name) if isinstance(health, dict) else None
-            if caps is None or getattr(caps, "reachable", False):
-                return True, name
-        return False, "only mock/unreachable providers"
+        return await provider_ready(self.router, self.timeout)
 
     def _fallback(self, deterministic: list[dict], reason: str) -> PlannerDecision:
         self.fallbacks += 1

@@ -783,3 +783,100 @@ class BlueStoreMixin:
             cur = self.conn.execute("DELETE FROM defensive_denies WHERE host=?", (str(host),))
             self.conn.commit()
             return cur.rowcount > 0
+
+    # ======================================================================
+    # unified-planner campaigns + purple coverage matrix (schema v5)
+    # ======================================================================
+    def create_campaign(self, objective: str, *, mode: str = "red", targets=None,
+                        asset_class: str = "default", plan: dict | None = None,
+                        budget: dict | None = None) -> str:
+        cid = "C-" + uuid.uuid4().hex[:12]
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO campaigns(id, objective, mode, status, targets_json, asset_class, "
+                "plan_json, result_json, budget_json, created, updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, str(objective or "")[:2000], str(mode or "red"), "planned",
+                 json.dumps(list(targets or []), default=str), str(asset_class or "default"),
+                 json.dumps(plan or {}, default=str), "{}",
+                 json.dumps(budget or {}, default=str), now, now))
+            self.conn.commit()
+        return cid
+
+    def update_campaign(self, campaign_id: str, **fields) -> dict:
+        # Friendly alias -> column names (callers may pass plan=/result=/...).
+        aliases = {"plan": "plan_json", "result": "result_json", "budget": "budget_json",
+                   "targets": "targets_json"}
+        allowed = {"status", "mode", "objective", "targets_json", "plan_json", "result_json",
+                   "budget_json", "asset_class"}
+        sets, params = [], []
+        for k, v in fields.items():
+            col = aliases.get(k, k)
+            if col not in allowed:
+                continue
+            if col.endswith("_json") and not isinstance(v, str):
+                v = json.dumps(v, default=str)
+            sets.append(f"{col}=?")
+            params.append(v)
+        if not sets:
+            return self.get_campaign(campaign_id) or {}
+        sets.append("updated=?")
+        params.append(_bnow())
+        params.append(campaign_id)
+        with self._lock:
+            self.conn.execute(f"UPDATE campaigns SET {', '.join(sets)} WHERE id=?", params)
+            self.conn.commit()
+        return self.get_campaign(campaign_id) or {}
+
+    def _campaign_row(self, row) -> dict:
+        d = dict(row)
+        d["targets"] = _bjson(d.pop("targets_json", "[]"), []) or []
+        d["plan"] = _bjson(d.pop("plan_json", "{}"), {}) or {}
+        d["result"] = _bjson(d.pop("result_json", "{}"), {}) or {}
+        d["budget"] = _bjson(d.pop("budget_json", "{}"), {}) or {}
+        return d
+
+    def get_campaign(self, campaign_id: str) -> dict | None:
+        r = self.conn.execute("SELECT * FROM campaigns WHERE id=?", (str(campaign_id),)).fetchone()
+        return self._campaign_row(r) if r else None
+
+    def list_campaigns(self, *, status: str = "", limit: int = 100) -> list[dict]:
+        clauses, params = [], []
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM campaigns {where} ORDER BY created DESC LIMIT ?",
+            (*params, int(limit))).fetchall()
+        return [self._campaign_row(r) for r in rows]
+
+    def upsert_coverage_test(self, technique: str, asset: str, *, tested: bool = True,
+                             detected: bool = False, rule_id: str = "",
+                             evidence_id: str = "") -> None:
+        """Persist the latest purple-team test outcome per (technique, asset)."""
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO coverage_matrix(technique, asset, tested, detected, rule_id, "
+                "evidence_id, updated) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(technique, asset) DO UPDATE SET tested=excluded.tested, "
+                "detected=excluded.detected, rule_id=excluded.rule_id, "
+                "evidence_id=excluded.evidence_id, updated=excluded.updated",
+                (str(technique), str(asset), int(bool(tested)), int(bool(detected)),
+                 str(rule_id or ""), str(evidence_id or ""), _bnow()))
+            self.conn.commit()
+
+    def list_coverage_matrix(self, *, technique: str = "", asset: str = "") -> list[dict]:
+        clauses, params = [], []
+        if technique:
+            clauses.append("technique=?")
+            params.append(str(technique))
+        if asset:
+            clauses.append("asset=?")
+            params.append(str(asset))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT technique, asset, tested, detected, rule_id, evidence_id, updated "
+            f"FROM coverage_matrix {where} ORDER BY technique, asset", params).fetchall()
+        return [dict(r) for r in rows]

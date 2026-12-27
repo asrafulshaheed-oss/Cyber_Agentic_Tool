@@ -1,0 +1,15 @@
+title: DGA-Like Domain Generation Algorithm DNS Query
+id: sigma-dga-dns-001
+description: DNS query for a long, high-entropy alphanumeric label typical of a domain generation algorithm.
+level: medium
+logsource:
+  category: dns
+detection:
+  selection:
+    category: dns
+    action: dns_query
+    message|re: '^[a-z0-9]{20,}\.[a-z]{2,}'
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.t1568.002

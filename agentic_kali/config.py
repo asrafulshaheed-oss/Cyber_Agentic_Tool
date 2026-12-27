@@ -101,6 +101,8 @@ class Settings:
         self.llm_planner = (env("AGENTIC_KALI_LLM_PLANNER", "auto") or "auto").strip().lower()
         self.llm_planner_timeout = env_float("AGENTIC_KALI_LLM_PLANNER_TIMEOUT", 20.0)
         self.llm_planner_max_intents = env_int("AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS", 6)
+        # Reasoning models spend tokens on thinking + verbose JSON; 1200 truncated replies.
+        self.llm_planner_max_tokens = max(256, env_int("AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS", 3000))
 
     def provider_envs(self) -> list[dict]:
         """Provider specifications from env (+ GUI overrides). API keys referenced

@@ -14,7 +14,7 @@ Resolution order for every capability/tool request (each rung is logged):
    interactive TTY containment so sudo itself prompts the user.  No TTY ->
    skip this rung (never fake a prompt).
 4. Still not runnable -> search the local package manager without installing
-   (apt-cache / dnf / pacman / zypper).  Candidates are shown to the user;
+   (apt-cache / dnf / pacman / zypper / apk).  Candidates are shown to the user;
    installation only happens when the caller explicitly confirms, and then
    goes through the same risk classifier + native sudo gate.
 5. Nothing found -> report clearly to user/task log and return the
@@ -48,6 +48,9 @@ _MANAGERS = {
     "zypper": {"search": ["zypper", "--non-interactive", "search", "{q}"],
                "install": ["zypper", "--non-interactive", "install", "{pkg}"],
                "probe": "zypper"},
+    "apk": {"search": ["apk", "search", "-v", "{q}"],
+            "install": ["apk", "add", "{pkg}"],
+            "probe": "apk"},
 }
 
 
@@ -128,6 +131,15 @@ def parse_package_search(manager: str, output: str) -> list[dict]:
             parts = [p.strip() for p in line.split("|")]
             if len(parts) >= 3 and parts[1] and parts[1].lower() != "name" and not set(parts[1]) <= {"-", " "}:
                 add(parts[1], parts[2])
+    elif manager == "apk":
+        for line in (output or "").splitlines():
+            s = line.strip()
+            if not s or s.startswith(("WARNING", "ERROR", "OK:")):
+                continue
+            token, desc = (s.split(" - ", 1) + [""])[:2] if " - " in s else (s.split()[0], "")
+            # "name-1.2.3-r0" -> "name"
+            m = re.match(r"^(.+?)-\d[^\s]*$", token)
+            add(m.group(1) if m else token, desc)
     return out
 
 

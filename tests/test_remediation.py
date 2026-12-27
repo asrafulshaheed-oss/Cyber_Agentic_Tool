@@ -80,6 +80,19 @@ def test_patch_suggestions_for_each_finding_class(env):
     assert st.verify_audit_chain()["ok"]
 
 
+def test_patch_uses_user_field_when_param_missing(env):
+    st, ctx, eng, tmp_path = env
+    fid = st.add_finding("A-auth", {
+        "asset": "http://10.0.0.5/doLogin", "title": "SQL injection authentication bypass in login form (uid)",
+        "severity": "high", "detail": {"user_field": "uid", "password_field": "passw",
+                                       "payload": "admin'-- -", "url": "http://10.0.0.5/doLogin"}})
+    f = st.get_finding(fid)
+    patch = suggest_patch(st, f, engine=eng)
+    assert "uid" in patch["root_cause"]
+    assert "WHERE uid = ?" in patch["diff"]
+    assert "input" not in patch["root_cause"]
+
+
 def test_cve_and_cvss_tagging(env):
     st, ctx, eng, tmp_path = env
     assert parse_cve("vuln CVE-2024-35195 in requests") == "CVE-2024-35195"

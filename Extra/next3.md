@@ -1,1698 +1,1615 @@
-# ULTIMATE MASTER PROMPT: CYBER AGENT — NEXT-GENERATION AUTONOMOUS LINUX CYBERSECURITY PLATFORM
-
-## MISSION
-
-You are acting as a Principal AI Systems Architect, Autonomous Agent Research Engineer, Senior Python Engineer, Linux Kernel and Systems Engineer, Kali Linux Specialist, Cybersecurity Research Engineer, and Performance Optimization Architect.
-
-Your mission is to evolve `Cyber_Agentic_Tool` into an exceptionally capable autonomous cybersecurity platform that matches or exceeds the agentic capabilities of `ARTEX`, while preserving and substantially improving every unique capability of Cyber Agent.
-
-This is not a chatbot modification project.
-
-You are engineering a genuinely autonomous, multi-agent cybersecurity operating platform.
-
-Your goal is to combine:
-
-- ARTEX-level autonomous reasoning and investigation.
-- ARTEX-level dynamic planning and worker coordination.
-- ARTEX-level evidence collection and investigation history.
-- Cyber Agent's native Linux execution architecture.
-- Full utilization of available Kali Linux tools.
-- Intelligent privilege management.
-- Portable cybersecurity tool acquisition.
-- Multiple independent specialist agents.
-- OpenCode websearch and webfetch.
-- Local and cloud LLM support.
-- Google Colab model connectivity.
-- High-performance algorithms and efficient execution.
-- Reliable recovery, persistence and resource management.
-
-**The finished Cyber Agent should be more capable than ARTEX in overall practical functionality, not merely have a longer feature list.**
+# CYBER AGENT — ULTIMATE MASTER ENGINEERING PROMPT
+## Build a Unified Autonomous Red Team + Blue Team + Purple Team + SIEM + XDR + SOAR Security Intelligence Platform
 
 ---
 
-# PART 1 — REPOSITORY ENVIRONMENT AND RULES
-
-Both repositories will be located in the same parent directory.
-
-Expected layout:
-
-```text
-PROJECTS/
-│
-├── ARTEX/
-│   ├── agent/
-│   ├── server/
-│   ├── db/
-│   ├── sandbox/
-│   ├── traffic/
-│   ├── web/
-│   ├── docs/
-│   └── ...
-│
-└── Cyber_Agentic_Tool/
-    ├── agentic_kali/
-    ├── tests/
-    ├── docs/
-    ├── tools/
-    └── ...
-```
-
-Adjust paths after detecting the actual directory layout.
-
-### Repository ownership
-
-**ARTEX is the reference project.**
-
-You may inspect its source code, architecture, algorithms, documentation, test cases and engineering decisions.
-
-**Cyber_Agentic_Tool is the only project you are allowed to modify.**
-
-Strict requirements:
-
-1. Never modify ARTEX.
-2. Never delete or overwrite files in ARTEX.
-3. Never merge the two repositories.
-4. Never replace Cyber Agent's native Linux architecture with ARTEX's Docker architecture.
-5. Do not make Docker, PostgreSQL or Kubernetes mandatory.
-6. Never blindly copy ARTEX source code, prompts, assets or implementation.
-7. Inspect both repositories' licenses and respect their terms. Use architectural research and independently implemented solutions; do not import incompatible code.
-8. Preserve Cyber Agent's existing features, configuration and compatibility wherever possible.
-9. Never destroy existing user data, API configurations, model profiles, databases or workspace contents.
-10. Never execute potentially harmful scripts found in either repository merely because they exist there.
+# 0. YOUR ROLE AND MISSION
 
-Before changing anything, inspect Git status, existing uncommitted changes and the current repository version.
+Act as a principal cybersecurity architect, autonomous-agent researcher, senior Python engineer, red-team specialist, blue-team specialist, SIEM/XDR/SOAR architect, incident-response engineer, cloud-security engineer and performance engineer.
 
-Never overwrite user modifications.
+Your mission is to transform the existing `Cyber_Agentic_Tool` repository into an exceptionally capable, unified autonomous cybersecurity platform.
 
----
+This is not a chatbot that runs security tools.
 
-# PART 2 — INVESTIGATE ARTEX THOROUGHLY
+This is not merely a penetration-testing wrapper.
 
-ARTEX is your architectural benchmark.
+This is not merely a log-monitoring dashboard.
 
-Do not judge it solely by its README.
-
-First, inventory its complete source tree.
-
-Study its core implementation systematically, reading actual source files and tracing important execution paths. Examine relevant source code line by line where needed. Do not waste context on binary images, generated build artifacts, caches, vendored dependencies or irrelevant lockfiles.
-
-Prioritize:
-
-### Agent architecture
-
-- `agent/`
-- Planner implementation.
-- Worker implementation.
-- Main agent.
-- Intent generation.
-- Agent communication.
-- Tool registration.
-- Task scheduling.
-- Shared worker memory.
-- Goal management.
-- Multi-stage planning.
-- Agent execution history.
-- Task checkpoints.
-- Recovery mechanisms.
-
-### Infrastructure
-
-- `server/`
-- `db/`
-- `traffic/`
-- `intercept/`
-- `guard/`
-- `sandbox/`
-- `egress/`
-- `llmpool/`
-- `knowledge/`
-- `skills/`
-- `report/`
-- `extension/`
+Build a coordinated security intelligence system that can understand an environment, assess its security, discover weaknesses, monitor its behavior, investigate incidents, detect attacks, coordinate defensive responses, recommend patches and validate the effectiveness of its own defenses.
 
-### Additional capabilities
+The platform must combine:
 
-- Recording proxy.
-- Browser automation.
-- Authenticated testing.
-- Operator takeover.
-- Approval management.
-- Asset graph.
-- Exploration graph.
-- Evidence binding.
-- Vulnerability verification.
-- Retesting.
-- Budget management.
-- Context management.
-- LLM failover.
-- MCP integrations.
-- Performance optimizations.
-- Test coverage and CI.
+- Autonomous Red Team.
+- Autonomous Blue Team.
+- Purple Team continuous validation.
+- SIEM and security analytics.
+- XDR and endpoint monitoring.
+- SOAR and incident response.
+- Vulnerability management.
+- Source-code security intelligence.
+- Cloud security.
+- Threat intelligence.
+- Automated remediation recommendations.
+- Centralized strategic planning.
+- Evidence-based autonomous execution.
 
-Create:
+The ultimate objective is to create one intelligent platform that can continuously improve the security posture of authorized environments.
 
-`Cyber_Agentic_Tool/docs/ARTEX_DEEP_ARCHITECTURE_ANALYSIS.md`
+Do not claim that the platform can prevent every attack or protect infrastructure without adequate telemetry, permissions and integrations. Design for measurable security outcomes.
 
-Also create:
+# 1. REPOSITORIES AND DEVELOPMENT ENVIRONMENT
 
-`Cyber_Agentic_Tool/docs/ARTEX_CAPABILITY_GAP_MATRIX.md`
+Target repository:
 
-The gap matrix must identify:
+`./Cyber_Agentic_Tool`
 
-- Capabilities ARTEX implements.
-- How ARTEX implements them.
-- Whether Cyber already has an equivalent.
-- Whether Cyber's implementation is better or weaker.
-- What needs improvement.
-- What should not be copied because Cyber has a better alternative.
+Reference repository:
 
-Do not stop after the investigation.
+`./ARTEX`
 
-Proceed into actual implementation.
+Both repositories may be available in the same parent directory.
 
----
+Use ARTEX as an architectural reference for sophisticated autonomous offensive planning, evidence collection, worker coordination, source intelligence and browser-based security assessment.
 
-# PART 3 — PRESERVE CYBER AGENT'S UNIQUE IDENTITY
+IMPORTANT:
 
-This requirement is extremely important.
+- Do not copy ARTEX source code without first verifying its license and complying with its requirements.
+- Use a clean-room implementation of architectural ideas.
+- Preserve attribution obligations in NOTICE where applicable.
+- Do not sacrifice Cyber Agent's existing functionality to imitate ARTEX.
+- Do not replace working modules simply because an alternative architecture looks cleaner.
 
-Cyber Agent must not become a simplified ARTEX clone.
+## Existing Cyber Agent functionality to preserve
 
-Its native Linux and Kali tool ecosystem is a core architectural advantage.
-
-Preserve and improve:
-
-1. Kali Linux tool discovery.
-2. Native installed-tool execution.
-3. Non-root execution wherever possible.
-4. Intelligent privilege elevation.
-5. Portable binary acquisition.
-6. Linux distribution package manager integration.
-7. Alternative tool discovery.
-8. Web application security assessment.
-9. API security testing.
-10. Server penetration testing.
-11. Linux host security auditing.
-12. Source-code security auditing.
-13. Specialist agent swarm.
-14. OpenCode websearch/webfetch.
-15. Local and remote LLM profiles.
-16. Google Colab connectivity and compatible model endpoints.
-17. Session management.
-18. Evidence-backed reporting.
-19. Browser GUI.
-20. CLI and native Linux execution.
-21. Existing workspace and gated shell.
-22. Existing performance and concurrency optimizations.
-
-Do not remove existing tools simply because ARTEX does not use them.
-
-Do not remove a useful capability merely to achieve architectural similarity.
-
----
-
-# PART 4 — BUILD AN ADVANCED HYBRID AUTONOMOUS REASONING ENGINE
-
-This is the most important architectural upgrade.
-
-Cyber Agent must have a genuine LLM-driven autonomous planner, not merely a fixed collection of deterministic rules.
-
-However, deterministic engineering must remain responsible for security, scheduling constraints, permissions, validation and predictable operations.
-
-## 4.1 Hybrid planning architecture
-
-Implement two complementary layers.
-
-**Layer A: Intelligent LLM Planner**
-
-Responsible for:
-
-- Understanding the user's objective.
-- Understanding the current investigation state.
-- Generating investigation strategies.
-- Creating new intents dynamically.
-- Decomposing complex objectives.
-- Selecting relevant specialist agents.
-- Choosing appropriate tools.
-- Evaluating previous results.
-- Identifying unexplored directions.
-- Generating alternative approaches when something fails.
-- Adjusting priorities.
-- Recognizing when the objective has been achieved.
-
-It must be able to reason across multiple planning rounds.
-
-**Layer B: Deterministic Execution and Policy Engine**
-
-Responsible for:
-
-- Validating model-generated intents.
-- Checking target scope.
-- Checking permissions.
-- Validating tool arguments.
-- Enforcing risk classification.
-- Applying budgets.
-- Selecting available workers.
-- Scheduling dependencies.
-- Preventing duplicate tasks.
-- Preventing infinite loops.
-- Enforcing timeouts.
-- Managing process execution.
-- Verifying evidence.
-- Recording audit history.
-
-The model must NEVER be able to bypass the deterministic layer.
-
-The deterministic planner should remain available as a reliable fallback when the LLM is unavailable.
-
-## 4.2 Closed-loop autonomous lifecycle
-
-Implement a persistent execution cycle:
-
-```text
-USER OBJECTIVE
-      |
-      v
-GOAL UNDERSTANDING
-      |
-      v
-LLM STRATEGIC PLANNER
-      |
-      v
-DYNAMIC INTENT GENERATION
-      |
-      v
-DETERMINISTIC POLICY VALIDATION
-      |
-      v
-PRIORITY AND DEPENDENCY SCHEDULER
-      |
-      v
-PARALLEL SPECIALIST AGENTS
-      |
-      v
-NATIVE LINUX TOOL EXECUTION
-      |
-      v
-STRUCTURED OBSERVATIONS
-      |
-      v
-SHARED KNOWLEDGE AND MEMORY
-      |
-      v
-EVIDENCE VALIDATION
-      |
-      v
-COVERAGE AND PROGRESS EVALUATION
-      |
-      v
-LLM PLANNER WAKES UP AGAIN
-      |
-      v
-NEXT INVESTIGATION ROUND
-      |
-      +-----------> REPEAT
-      |
-      v
-GOAL COMPLETION OR EXPLICIT EXHAUSTION
-```
-
-Do not restrict the planner to one initial plan.
-
-It must be able to discover new information and change its strategy.
-
-## 4.3 Advanced autonomous behavior
-
-Suppose one specialist discovers an interesting service.
-
-The system should be able to:
-
-1. Record the discovery.
-2. Identify the corresponding asset.
-3. Preserve the observation and its provenance.
-4. Ask the planner to reevaluate the current objective.
-5. Generate a new investigation intent.
-6. Assign an appropriate specialist.
-7. Execute the next task.
-8. Verify its result.
-9. Share the result with other agents.
-10. Repeat.
-
-The planner should also be able to reconsider previously unsuccessful approaches when new evidence makes another attempt worthwhile.
-
-Implement:
-
-- Persistent todolist.
-- Typed intents.
-- Dynamic priorities.
+Inspect the actual current repository before modifying anything.
+
+The existing architecture includes:
+
+- `chief_planner.py`
+- `planner_loop.py`
+- `defender_planner.py`
+- `store.py`
+- Asset graph and exploration graph.
+- Findings and evidence lifecycle.
+- Evidence validator and traffic recording.
+- Egress enforcement and scope management.
+- Privilege gate.
+- Native process sandbox.
+- Tool manager and verified tool acquisition.
+- Specialist workers and parallel hypotheses.
+- Shared memory and metrics.
+- MCP integration.
+- Browser GUI and CLI.
+- Blue-team detection subsystem.
+- Blue-team incident and response subsystem.
+- Purple-team simulation and coverage.
+- Patch and remediation suggestions.
+
+The latest inspected repository snapshot is commit `1b9c661`.
+
+Do not assume this list is complete. Inspect the latest source code and Git history before planning modifications.
+
+**Non-negotiable:** extend the actual application. Do not produce a second application, disconnected demo, collection of placeholder classes or documentation-only implementation.
+
+# 2. THE MOST IMPORTANT TASK: REBUILD THE CENTRAL PLANNING ARCHITECTURE
+
+This is the highest-priority architectural improvement.
+
+I want one genuinely intelligent, unified planning system.
+
+The `chief_planner.py` module must become the central strategic intelligence layer of Cyber Agent.
+
+Do not create multiple competing chief planners.
+
+Do not allow the Red Team and Blue Team to independently manage conflicting objectives.
+
+Do not allow an LLM to directly execute arbitrary actions or override security policy.
+
+## 2.1 One Chief Security Planner
+
+Evolve the existing `agentic_kali/chief_planner.py` into the authoritative Chief Security Planner.
+
+Its responsibilities include:
+
+1. Understand the user's objective.
+2. Understand the current security environment.
+3. Retrieve relevant knowledge from persistent memory and the asset graph.
+4. Inspect previous findings, alerts, incidents and remediation history.
+5. Identify what is unknown.
+6. Form and rank hypotheses.
+7. Identify the most valuable next actions.
+8. Generate a structured execution plan.
+9. Delegate tasks to the correct specialist agents.
+10. Allocate execution budgets and available tools.
+11. Monitor worker progress.
+12. Validate returned evidence.
+13. Determine whether an objective has actually been achieved.
+14. Re-plan when the environment or evidence changes.
+15. Stop when the objective is satisfied, unsafe, impossible or exhausted.
+
+It must coordinate all four operating modes:
+
+**RED MODE**
+
+Authorized security assessments, penetration testing, vulnerability discovery, source-code investigation and controlled verification.
+
+**BLUE MODE**
+
+Security monitoring, detection, threat hunting, incident investigation, containment recommendations and approved defensive response.
+
+**PURPLE MODE**
+
+Coordinated Red/Blue exercises, detection validation, detection-gap discovery and continuous defensive improvement.
+
+**CONTINUOUS SECURITY MODE**
+
+Long-running security posture assessment, telemetry monitoring, scheduled authorized assessments, vulnerability tracking, alert triage and remediation verification.
+
+Users must be able to request an objective in natural language without needing to understand the internal agent architecture.
+
+## 2.2 One planning contract
+
+Establish a shared, strongly validated intent and task schema.
+
+Reuse existing models wherever possible. Do not create duplicate abstractions.
+
+A plan should represent:
+
+- Plan ID and version.
+- Objective.
+- Operating mode.
+- Authorized asset references.
+- Required capabilities.
 - Task dependencies.
-- Task cancellation.
-- Pause and resume.
-- Planner steering.
-- Worker heartbeats.
-- Worker leases.
-- Retry strategies.
-- Stall detection.
-- Goal completion judgment.
-- Recovery after application restart.
-- Persistent task budgets.
-
-Use bounded exploration. Persistent autonomy does not mean endless execution.
-
----
-
-# PART 5 — ADVANCED MULTI-AGENT SWARM
-
-One failed agent must never unnecessarily terminate other agents.
-
-This is a critical requirement.
-
-Create genuinely independent specialist workers with different roles, responsibilities and task objectives.
-
-Suggested architecture:
-
-| Agent | Responsibility |
-|---|---|
-| Chief Planner | Strategic planning and continuous replanning |
-| Recon Agent | Discovery and reconnaissance |
-| Network Agent | Network and service assessment |
-| Linux Agent | Linux host security auditing |
-| Web Agent | Web application security |
-| API Agent | API discovery and security |
-| XSS Agent | XSS investigation |
-| SQLi Agent | SQL injection verification |
-| Auth Agent | Authentication and authorization assessment |
-| Code Agent | Source-code security auditing |
-| Research Agent | Web research and documentation |
-| Tool Manager Agent | Tool discovery and acquisition |
-| Verification Agent | Independent evidence validation |
-| Retest Agent | Regression and retesting |
-| Memory Agent | Shared observations and knowledge |
-| Reporting Agent | Findings, remediation and reporting |
-
-These are logical roles. Use lightweight tasks or reusable worker instances rather than unnecessarily creating hundreds of operating-system processes.
-
-## 5.1 Parallel execution
-
-Independent work must run concurrently.
-
-Example:
-
-```text
-                 CHIEF PLANNER
-                       |
-          +------------+------------+
-          |            |            |
-       NETWORK        WEB           CODE
-        AGENT         AGENT         AGENT
-          |            |            |
-          v            v            v
-       SERVICE       ENDPOINT      SOURCE
-      DISCOVERY     ANALYSIS      AUDIT
-          |            |            |
-          +------------+------------+
-                       |
-                 SHARED MEMORY
-                       |
-                 CHIEF PLANNER
-```
-
-Requirements:
-
-- Bounded parallel execution.
-- Independent worker failure handling.
-- Separate worker timeouts.
-- Separate execution histories.
-- Shared structured observations.
-- Dynamic task generation.
-- Intelligent task prioritization.
-- Retry with alternative strategies.
-- Worker health monitoring.
-- Recovery from worker termination.
-- No unnecessary global locks.
-- No unbounded `asyncio.gather()`.
-
-### Critical failure-handling rule
-
-If one agent fails:
-
-- Record the failure.
-- Diagnose the failure category.
-- Retry where justified.
-- Try an available alternative tool.
-- Ask another suitable specialist for assistance when appropriate.
-- Allow unrelated agents to continue.
-- Notify the planner.
-
-Only dependent tasks should be blocked when their prerequisites genuinely fail.
-
-A failed XSS agent must not terminate an independent Linux auditing agent.
-
-A failed external research provider must not terminate local reconnaissance.
-
-One worker's failure is information for the planner, not a reason to shut down the entire system.
-
-## 5.2 Persistent investigation history
-
-Workers must search prior observations before repeating work.
-
-Implement:
-
-- Shared worker traces.
-- Per-target memory.
-- Tool execution histories.
-- Failed-attempt records.
-- Evidence references.
-- Investigation summaries.
-- Cross-worker retrieval.
-- Reusable findings.
-- Dead-end tracking.
-
----
-
-# PART 6 — INTELLIGENT KALI LINUX TOOL UTILIZATION
-
-THIS IS ONE OF THE HIGHEST-PRIORITY REQUIREMENTS.
-
-Cyber Agent should utilize the capabilities of the actual Linux machine instead of behaving like a closed application with a fixed tool list.
-
-The system should discover and intelligently use the tools already available in Kali Linux.
-
-Examples include:
-
-- Nmap.
-- Nuclei.
-- SQLMap.
-- Nikto.
-- Gobuster.
-- Feroxbuster.
-- FFUF.
-- WhatWeb.
-- Amass.
-- Subfinder.
-- HTTPX.
-- Katana.
-- TestSSL.
-- Semgrep.
-- Gitleaks.
-- Trivy.
-- Ghidra.
-- Wireshark and TShark.
-- Tcpdump.
-- Dig.
-- Curl.
-- Wget.
-- OpenSSL.
-- Netcat.
-- Python networking libraries.
-- Other suitable Linux and Kali tools.
-
-This is not an exhaustive list.
-
-Discover the actual available tools and their capabilities dynamically.
-
-Do not blindly assume that every tool is installed.
-
-## 6.1 Tool resolution hierarchy
-
-Implement a proper intelligent tool-resolution engine.
-
-Whenever an agent needs a tool, follow this process.
-
-### STEP 1 — Inspect the current operating system
-
-Identify:
-
-- Linux distribution.
-- Distribution version.
-- Kernel.
-- CPU architecture.
-- Available package managers.
-- Available privilege mechanisms.
-- Available sandbox backends.
-- Available networking capabilities.
-- Existing security tools.
-- Executable paths.
-- Installed versions.
-
-Detect Kali Linux properly rather than assuming that every Debian-based distribution is Kali.
-
-### STEP 2 — Search for an installed native tool
-
-Use appropriate non-privileged discovery methods:
-
-- `command -v`.
-- `type -a`.
-- `which`.
-- `whereis`.
-- `dpkg-query`.
-- `rpm`.
-- `pacman -Qo`.
-- Other distribution-specific mechanisms.
-
-Check the actual executable and version.
-
-Determine whether the tool can perform the required task without root privileges.
-
-**Always prefer an installed native tool that works without sudo.**
-
-Examples:
-
-- Use ordinary Nmap connect-based operations when raw socket permissions are unnecessary.
-- Use Curl or Python HTTP libraries for appropriate web checks.
-- Use locally available parsers and analysis utilities.
-- Use non-root source-code auditing tools when suitable.
-
-Do not unnecessarily elevate privileges.
-
-### STEP 3 — Check the tool's non-root capabilities
-
-A tool may be installed but have restricted functionality without root.
-
-Determine:
-
-- Which features require elevated capabilities.
-- Which features work normally as an unprivileged user.
-- Whether a reduced-capability mode can accomplish the objective.
-- Whether an alternative tool provides equivalent functionality.
-
-Use the non-root mode whenever the result remains technically adequate.
-
-Never silently pretend that a reduced scan is equivalent to a privileged scan.
-
-Explain meaningful limitations.
-
-### STEP 4 — Search the local operating system's package repositories
-
-When the required utility is missing, search the appropriate repositories.
-
-Support:
-
-**Debian, Ubuntu and Kali:**
-
-- `apt-cache search`.
-- `apt-cache show`.
-- `dpkg-query`.
-- `apt list`.
-- Other appropriate APT metadata operations.
-
-**Fedora, RHEL and related systems:**
-
-- `dnf search`.
-- `dnf info`.
-- `dnf repoquery`.
-
-**Arch Linux:**
-
-- `pacman -Ss`.
-- `pacman -Si`.
-- Local package metadata.
-
-**openSUSE:**
-
-- `zypper search`.
-- `zypper info`.
-
-**Other distributions:**
-
-- Detect the relevant package manager and use its supported search interface.
-
-Repository searches should not require root.
-
-Never automatically run system upgrades or modify repository configuration.
-
-### STEP 5 — Search official upstream and trusted portable releases
-
-If the tool is unavailable locally, investigate whether a portable release exists.
-
-Prioritize:
-
-1. Official upstream GitHub repositories.
-2. Official GitHub Releases.
-3. Official project websites.
-4. Verified release artifacts.
-5. Trusted distribution mirrors.
-6. Other independently verifiable sources.
-
-Use GitHub API and project documentation where practical.
-
-Inspect:
-
-- Repository ownership.
-- Release tags.
-- Version.
-- Supported architecture.
-- OS compatibility.
-- Release checksums.
-- Cryptographic signatures.
-- Provenance or attestations.
-- License.
+- Priority.
+- Risk classification.
+- Resource budget.
+- Time budget.
+- Preconditions.
+- Expected outputs.
+- Required evidence.
+- Success conditions.
+- Failure conditions.
+- Retry conditions.
+- Rollback requirements.
+- Approval requirements.
+- Expiration and cancellation state.
+
+Every intent must be typed.
+
+Examples of intent categories:
+
+- discover_assets
+- assess_exposure
+- investigate_source
+- verify_vulnerability
+- analyze_telemetry
+- investigate_alert
+- correlate_incident
+- hunt_threat
+- generate_detection
+- simulate_detection
+- propose_remediation
+- retest_remediation
+- propose_containment
+- execute_approved_response
+- update_security_posture
+
+These are examples, not a reason to discard existing intent types.
+
+Every intent must identify its domain, target, required capability, expected result and policy requirements.
+
+The planner must reject unknown, malformed, ambiguous or unauthorized intents.
+
+## 2.3 Three-layer planning architecture
+
+Separate intelligence from authority.
+
+**Layer A — Strategic reasoning**
+
+The LLM analyzes the environment, prioritizes objectives, generates hypotheses, chooses possible actions and proposes an execution plan.
+
+**Layer B — Deterministic plan compiler and validator**
+
+Convert planner output into a validated execution plan.
+
+Validate:
+
+- Target authorization.
+- Asset identity.
+- Required capabilities.
+- Intent schema.
 - Dependencies.
+- Risk level.
+- Resource limits.
+- Approval state.
+- Execution mode.
+- Tool availability.
+- Evidence requirements.
+- Policy restrictions.
 
-Do not blindly trust search results.
+Remove invalid intents rather than attempting to execute them.
 
-### STEP 6 — Install portable tools safely
+**Layer C — Execution and verification**
 
-When a suitable portable tool is available:
+The runtime dispatches valid work to specialist agents.
 
-- Prefer static binaries where appropriate.
-- Support Linux x86_64 and ARM64.
-- Download to a user-owned application directory.
-- Verify SHA-256.
-- Verify signatures where provided.
-- Pin release versions.
-- Reject unexpected redirects.
-- Verify archive contents before extraction.
-- Prevent archive path traversal.
-- Reject unexpected executable content.
-- Avoid executing arbitrary installation scripts.
-- Record the source and integrity information.
-- Test the executable in the sandbox.
-- Register the tool in the tool manager.
+Workers execute bounded tasks using approved tools. Returned results are evaluated against actual evidence and task success criteria.
 
-Suggested layout:
+The LLM must never be the authority that grants itself permission.
 
-```text
-Cyber_Agentic_Tool/
-│
-└── data/
-    └── tools/
-        ├── nmap/
-        ├── nuclei/
-        ├── httpx/
-        ├── katana/
-        ├── ffuf/
-        ├── sqlmap/
-        └── ...
-```
+## 2.4 Integrate defender_planner.py
 
-The directory must be Git-ignored.
+Do not leave `defender_planner.py` as a competing strategic planner.
 
-Preserve multiple versions where necessary.
+Refactor it into a defensive planning adapter, specialist planning component or compatibility layer controlled by the central Chief Security Planner.
 
-Do not pollute the global Linux PATH.
+The final architecture must have:
 
-Provide isolated per-task PATH configuration.
+- One central strategic planner.
+- One shared intent contract.
+- One shared policy and authorization framework.
+- One execution orchestration system.
+- Specialized Red, Blue and Purple workers.
 
-**Important:** Do not fabricate hashes. If a trustworthy checksum or signature cannot be obtained and independently verified, do not silently trust the executable. Report the limitation and offer an explicit review path.
+The Blue Team may retain domain-specific reasoning and workflows, but it must not independently bypass the Chief Planner or governance layer.
 
-### STEP 7 — Handle tools that require sudo
+Preserve public interfaces with adapters where necessary.
 
-An installed tool may be the best available option but require elevated capabilities.
+## 2.5 Intelligent closed-loop planning
 
-First check whether another non-root mode or equivalent tool can accomplish the objective.
+Implement a genuine observe → reason → plan → validate → execute → verify → learn cycle.
 
-If not, perform the privilege-review procedure described in Part 7.
+The planner should repeatedly:
 
-Do not download another copy of the same tool merely to avoid sudo if the alternative still requires the same kernel privileges.
+1. Capture the current system state.
+2. Determine what changed since the previous iteration.
+3. Compare expected and actual outcomes.
+4. Identify unfinished objectives.
+5. Detect missing evidence.
+6. Identify failed assumptions.
+7. Recalculate priorities.
+8. Decide whether to continue, re-plan, request approval or terminate.
+9. Update persistent state.
 
-### STEP 8 — Alternative-tool intelligence
+It must have explicit stagnation detection.
 
-If a tool is missing, find the best alternative.
-
-Examples:
-
-| Desired capability | Possible alternatives |
-|---|---|
-| HTTP requests | Curl, Wget, Python HTTP clients |
-| DNS inspection | Dig, Host, Nslookup, dnspython |
-| TCP connectivity | Nmap connect scans, Python sockets, Netcat |
-| TLS inspection | OpenSSL, testssl.sh, TShark |
-| Content discovery | FFUF, Gobuster, Feroxbuster |
-| Source auditing | Semgrep, Gitleaks, Trivy |
-| Web crawling | Katana, custom asynchronous crawler |
-| Port discovery | Nmap and appropriate non-root alternatives |
-
-The planner must reason about equivalent capabilities, not just similar executable names.
-
-If a tool cannot be found:
-
-1. Search installed tools.
-2. Search distro packages.
-3. Search trusted portable releases.
-4. Evaluate equivalent alternatives.
-5. Try a different technical approach.
-6. Report genuine limitations.
-
-Do not waste unlimited time searching for nonexistent tools.
-
----
-
-# PART 7 — ADVANCED SUDO AND PRIVILEGE MANAGEMENT
-
-This subsystem must be designed extremely carefully.
-
-Cyber Agent should use available Linux functionality without unnecessarily requesting root privileges.
-
-However, it must not damage the operating system.
-
-## 7.1 Risk classification
-
-Implement deterministic privilege levels.
-
-Example:
-
-| Level | Description | Policy |
-|---|---|---|
-| P0 | Ordinary read-only inspection | Automatic |
-| P1 | Authorized, non-destructive network assessment | Automatic within scope and budgets |
-| P2 | Controlled writes within application workspace | Automatic under path restrictions |
-| P3 | System-level changes or privileged execution | Human approval |
-| P4 | Destructive or unacceptable operations | Denied |
-
-Every command must be classified before execution.
-
-Examples of operations requiring elevated review:
-
-- System package installation.
-- Network interface configuration.
-- Firewall modifications.
-- Raw network capabilities.
-- System-wide tool installation.
-- System service modifications.
-- Privileged packet capture.
-- Disk and filesystem operations.
-
-Do not treat every command containing `sudo` as equally dangerous.
-
-Understand the actual operation and its arguments.
-
-## 7.2 Sudo approval interface
-
-When privilege elevation is necessary, show the user a clear approval interface.
-
-Example:
-
-```text
-┌───────────────────────────────────────────────┐
-│             PRIVILEGED ACTION REQUEST         │
-├───────────────────────────────────────────────┤
-│ Tool:              Nmap                       │
-│ Target:            Authorized lab target      │
-│ Requested action:  Privileged network scan    │
-│ Risk level:        P3                          │
-│ Reason:            Requires raw socket access │
-│                                               │
-│ Why elevation is needed:                      │
-│ This operation needs a network capability     │
-│ unavailable to the current user.              │
-│                                               │
-│ Exact command:                                 │
-│ sudo /usr/bin/nmap [validated arguments]      │
-│                                               │
-│ Expected impact:                               │
-│ Network requests to the approved target only. │
-│                                               │
-│ [Approve]                    [Reject]          │
-└───────────────────────────────────────────────┘
-```
-
-After approval:
-
-- Invoke the exact reviewed command.
-- Display the operating system's native sudo authentication prompt through a terminal/PTY.
-- Where supported, a native Polkit authentication dialog may be used for an approved operation.
-- Allow the user to authenticate normally.
-- Continue only when the OS confirms authorization.
-
-**Never build your own password collection mechanism.**
-
-Never:
-
-- Ask users to paste sudo passwords into ordinary chat.
-- Store passwords in configuration.
-- Store passwords in memory longer than necessary.
-- Pass passwords in command-line arguments.
-- Pass passwords in environment variables.
-- Write passwords to temporary files.
-- Use `sudo -S` with an application-collected password.
-- Log password input.
-- Capture authentication input from the PTY.
-
-Do not build a fake password input box that captures the credentials.
-
-The operating system must own authentication.
-
-## 7.3 Command safety
-
-The model cannot generate arbitrary privileged shell commands and execute them directly.
-
-Implement:
-
-- Exact argument validation.
-- Trusted executable resolution.
-- Command-specific adapters.
-- Safe parameter constraints.
-- Working-directory restrictions.
-- Path validation.
-- Timeout controls.
-- Audit logging.
-- Approval binding to the exact command.
-- Revalidation immediately before execution.
-
-P4 operations must be denied, including attempts to:
-
-- Format disks.
-- Wipe filesystem signatures.
-- Destroy partitions.
-- Overwrite block devices.
-- Recursively delete critical operating-system directories.
-- Disable mandatory security protections.
-- Execute destructive cleanup commands.
-- Modify boot-critical configuration.
-- Perform unrelated system modifications.
-
-Never let a model-generated command silently become a root shell.
-
-## 7.4 Privilege transparency
-
-Every elevated operation must explain:
-
-- Why root is required.
-- Why a non-root alternative is insufficient.
-- What exact command will run.
-- What resource will be affected.
-- Its risk level.
-- Expected effects.
-- How the operation will be stopped.
-
-Support cancellation.
-
-If the user rejects elevation, the planner must try another approach where possible.
-
-Do not terminate unrelated agents.
-
----
-
-# PART 8 — NATIVE SANDBOXING WITHOUT MANDATORY DOCKER
-
-ARTEX's container architecture is valuable, but Cyber Agent must retain its native Linux approach.
-
-Implement a robust native execution architecture.
-
-Prioritize:
-
-1. Bubblewrap.
-2. Firejail.
-3. Linux namespaces through unshare.
-4. Other compatible isolation mechanisms.
-5. Resource-limited fallback.
+Do not endlessly repeat failed actions.
 
 Use:
 
-- Per-task workspaces.
-- Read-only filesystem views.
-- Private temporary directories.
-- Process isolation.
-- Dropped capabilities.
-- Resource limits.
-- Process-group termination.
-- Execution timeouts.
-- Bounded output.
-- Environment sanitization.
+- Progress signatures.
+- Hypothesis tracking.
+- Attempt history.
+- Duplicate-action prevention.
+- Dependency tracking.
+- Exponential backoff where appropriate.
+- Bounded retries.
+- Task expiration.
+- Resource-aware scheduling.
+- Recovery after application restart.
 
-However, clearly distinguish strong namespace isolation from a weaker `rlimit` fallback.
+A task is not complete because an LLM says it is complete.
 
-Do not claim that resource limits alone provide filesystem or network isolation.
+A task is complete only when its predefined success conditions are supported by evidence.
 
-### Network access
+## 2.6 Planning quality and prioritization
 
-Cyber Agent must support legitimate network testing.
+Prioritize tasks using a transparent scoring model that considers:
 
-Tools such as Nmap cannot work properly if all networking is disabled.
-
-Implement controlled network policies with:
-
-- Explicit target scope.
-- DNS resolution validation.
-- Address pinning where possible.
-- Restricted destinations.
-- Per-target request budgets.
-- Rate limiting.
-- Audit logging.
-- Network isolation where appropriate.
-
-Use supported host firewall or network namespace features only when the required privileges and configuration are available.
-
-Never claim perfect egress enforcement when a tool can bypass the application-level HTTP proxy.
-
-For tools using raw sockets or direct TCP/UDP connections, enforce scope at the tool-adapter layer and use stronger network controls where supported.
-
----
-
-# PART 9 — ADVANCED MEMORY AND KNOWLEDGE GRAPH
-
-Implement ARTEX-level knowledge organization while retaining SQLite.
-
-Do not introduce a mandatory graph database.
-
-### Asset graph
-
-Represent:
-
-- Domains.
-- Subdomains.
-- IP addresses.
-- Network services.
-- Ports.
-- Web applications.
-- APIs.
-- Endpoints.
-- Directories.
-- Files.
-- Source-code components.
-- Vulnerability relationships.
-
-### Exploration graph
-
-Represent:
-
-- Goals.
-- Intents.
-- Hypotheses.
-- Observations.
-- Facts.
-- Findings.
-- Evidence.
-- Dependencies.
-- Worker relationships.
-- Investigation history.
-
-Link both graphs.
-
-### Shared memory
-
-Implement:
-
-- Per-target memory.
-- Per-project memory.
-- Cross-worker observations.
-- Trace retrieval.
-- Searchable tool outputs.
-- Failure history.
-- Dead-end detection.
-- Reusable knowledge.
-- Context compaction.
-- Memory provenance.
-
-A worker should know what other workers discovered.
-
-It should not repeat a previous investigation without a technical reason.
-
-Use indexed SQLite, WAL, proper transactions and migrations.
-
----
-
-# PART 10 — TOOL AND RESEARCH EXTENSIBILITY
-
-Cyber Agent must remain extensible.
-
-### OpenCode websearch and webfetch
-
-Preserve and improve the genuine OpenCode integration.
-
-Use supported upstream interfaces and inspect the relevant sibling project documentation where available.
-
-Do not use Crush-Colab websearch.
-
-Do not use Crush-Colab webfetch.
-
-Crush-Colab must not become a required search or fetching provider.
-
-Required research capabilities:
-
-- Search.
-- Fetch.
-- Documentation extraction.
-- GitHub repository analysis.
-- Security advisories.
-- CVE research.
-- Technical documentation.
-- Release tracking.
-- Search caching.
-- Duplicate request elimination.
-- Provider failover.
-- Bounded response extraction.
-- Untrusted-content framing.
-
-Research must support agent planning without allowing fetched web content to control local permissions or execution.
-
-### MCP, skills and plugins
-
-Improve:
-
-- MCP server discovery.
-- Tool introspection.
-- Explicit integration approval.
-- Tool allowlists.
-- Secret redaction.
-- Worker plugin architecture.
-- Skill discovery.
-- Skill selection.
-- Shared reusable procedures.
-
-An extension must not bypass the ordinary policy engine.
-
----
-
-# PART 11 — GOOGLE COLAB AND REMOTE MODEL CONNECTIVITY
-
-This is another feature that must be preserved.
-
-Cyber Agent should support:
-
-- Google Colab-hosted inference endpoints.
-- OpenAI-compatible API servers.
-- Ollama.
-- LM Studio.
-- llama.cpp servers.
-- OpenRouter.
-- DeepSeek-compatible endpoints.
-- Other compatible providers.
-- Authenticated remote tunnels.
-
-When a user connects a Colab tunnel:
-
-1. Validate the endpoint.
-2. Verify TLS where applicable.
-3. Test connectivity.
-4. Discover available models.
-5. Inspect context limits.
-6. Detect available capabilities.
-7. Store credentials securely.
-8. Allow the user to select a preferred model.
-9. Monitor availability.
-10. Automatically fail over when configured.
-
-Support established Colab connection workflows without assuming that a public tunnel is always available.
-
-Do not expose API keys in logs, URLs, screenshots or ordinary conversation history.
-
----
-
-# PART 12 — ADVANCED MODEL ORCHESTRATION
-
-Implement intelligent model selection.
-
-Different tasks should be able to use different providers.
-
-Examples:
-
-- Chief planner: strong reasoning model.
-- Research agent: fast model with sufficient context.
-- Code auditor: coding-focused model.
-- Specialist worker: efficient model.
-- Verification agent: independently configured model.
-- Reporting agent: model optimized for technical explanations.
-
-Support:
-
-- Model routing.
-- Provider failover.
-- Circuit breakers.
-- Health checks.
-- Streaming.
-- Model capability detection.
-- Context-window management.
-- Role-specific model configuration.
-- Token accounting.
-- Cost accounting.
-- Timeouts.
-- Retry policies.
-
-When a model endpoint fails, unrelated local agents must continue working.
-
-Use deterministic fallbacks for tasks that can be completed without an LLM.
-
----
-
-# PART 13 — EVIDENCE-DRIVEN SECURITY INVESTIGATION
-
-A model must never be allowed to declare a finding verified solely because it generated a convincing explanation.
-
-Implement a rigorous finding lifecycle:
-
-```text
-DISCOVERED
-    |
-    v
-SUSPECTED
-    |
-    v
-CONFIRMED
-    |
-    v
-VERIFIED
-    |
-    v
-REPORTED
-    |
-    v
-RETESTED
-    |
-    +----> FIXED
-    |
-    +----> STILL PRESENT
-    |
-    +----> REGRESSED
-```
-
-Every important finding should have:
-
-- Affected asset.
-- Finding fingerprint.
-- Source agent.
-- Source tool.
-- Evidence reference.
-- Request and response where applicable.
-- Reproduction information.
-- Validation result.
+- Security risk.
 - Confidence.
+- Potential impact.
+- Asset criticality.
+- Exploitability evidence.
+- Detection confidence.
+- Incident urgency.
+- Dependency importance.
+- Expected information gain.
+- Operational disruption risk.
+- Resource cost.
+- Time sensitivity.
+
+Do not let an arbitrary LLM-generated priority override deterministic risk controls.
+
+The planner should explain why it selected an action and what evidence would cause it to change direction.
+
+# 3. SPECIALIST MULTI-AGENT ARCHITECTURE
+
+Build specialist teams under the central Chief Security Planner.
+
+Agents should have clear responsibilities and limited capabilities.
+
+Do not create dozens of agents that duplicate one another.
+
+## RED TEAM
+
+### A. Reconnaissance specialist
+
+Authorized asset and service discovery, technology fingerprinting, application mapping and attack-surface inventory.
+
+### B. Web application security specialist
+
+Web security, API assessment, authentication and authorization checks, configuration weaknesses and secure validation of vulnerabilities.
+
+### C. Network security specialist
+
+Network exposure, service configuration, segmentation weaknesses and controlled infrastructure assessment.
+
+### D. Source-code intelligence specialist
+
+Static source analysis, dangerous API identification, dependency assessment, route reachability, data-flow analysis and source-to-live-evidence correlation.
+
+### E. Authentication and session security specialist
+
+Authorized assessment of authentication, session management, access-control weaknesses and configuration.
+
+### F. Vulnerability verification specialist
+
+Reproduce candidate findings using controlled, non-destructive evidence.
+
+Distinguish confirmed vulnerabilities from theoretical weaknesses, scanner output and unverified hypotheses.
+
+### G. Red Team reporting specialist
+
+Produce clear reports with severity, confidence, affected assets, reproduction evidence, business impact and remediation guidance.
+
+## BLUE TEAM
+
+### A. Security monitoring specialist
+
+Monitor registered and authorized environments.
+
+### B. Alert triage specialist
+
+Deduplicate, classify, prioritize and correlate alerts.
+
+### C. Threat hunting specialist
+
+Identify suspicious behavior through event history, behavioral baselines and threat indicators.
+
+### D. Incident investigation specialist
+
+Build timelines, connect related events, identify affected systems and distinguish evidence from hypotheses.
+
+### E. Threat intelligence specialist
+
+Enrich indicators using trusted local and optional external sources.
+
+Preserve source attribution and confidence.
+
+### F. Endpoint defense specialist
+
+Analyze host events, processes, system changes and endpoint alerts.
+
+### G. Network defense specialist
+
+Analyze connections, network alerts, suspicious DNS behavior and traffic anomalies.
+
+### H. Cloud defense specialist
+
+Analyze identity activity, cloud audit events, network exposure and suspicious infrastructure changes.
+
+### I. Incident response specialist
+
+Create evidence-based response plans and execute only permitted actions through the deterministic governance system.
+
+### J. Remediation specialist
+
+Recommend patches, configuration corrections, dependency upgrades and recovery validation.
+
+## PURPLE TEAM
+
+### A. Attack simulation coordinator
+
+Run safe, synthetic or explicitly authorized security scenarios.
+
+### B. Detection validation specialist
+
+Determine whether corresponding defensive detections fire correctly.
+
+### C. Detection engineering specialist
+
+Improve Sigma-style rules, correlation logic and coverage.
+
+### D. Security gap analyst
+
+Identify techniques and attack paths with insufficient detection or prevention coverage.
+
+### E. Continuous validation specialist
+
+Retest defensive improvements and maintain coverage history.
+
+## Specialist-agent requirements
+
+Every specialist must declare:
+
+- Purpose.
+- Input schema.
+- Output schema.
+- Capabilities.
+- Required permissions.
+- Risk category.
+- Dependencies.
+- Timeout.
+- Resource budget.
+- Expected evidence.
+- Error handling.
+- Cancellation behavior.
+
+Use bounded concurrency.
+
+Never allow a worker to acquire unrestricted authority merely because another agent delegated a task.
+
+# 4. RED TEAM: ADVANCED AUTONOMOUS SECURITY ASSESSMENT
+
+Make the offensive engine exceptionally capable within explicit authorization and Rules of Engagement.
+
+Improve the existing planning, reconnaissance, worker execution, source intelligence, evidence and verification architecture.
+
+Required capabilities:
+
+1. Asset and attack-surface discovery.
+2. Service and application inventory.
+3. Web application assessment.
+4. API security assessment.
+5. Network exposure assessment.
+6. Authentication and authorization assessment.
+7. Source-code security analysis.
+8. Dependency and known-CVE analysis.
+9. Security configuration review.
+10. Vulnerability correlation.
+11. Controlled vulnerability verification.
+12. Evidence-backed reporting.
+13. Patch recommendations.
+14. Regression testing after remediation.
+15. Security posture tracking.
+
+## Intelligent assessment
+
+The Red Team must not simply execute every available scanner.
+
+It should understand the target architecture and select suitable checks.
+
+For example:
+
+- A web application should receive application-specific checks.
+- An API should receive API-specific security checks.
+- A Linux host should receive relevant system security checks.
+- A cloud account should receive cloud security checks.
+- A source repository should receive code and dependency analysis.
+
+Use the Chief Planner to prioritize the next meaningful assessment.
+
+## Finding lifecycle
+
+Implement a reliable lifecycle:
+
+`candidate → investigated → verified | rejected | accepted_risk → remediated → retested`
+
+Every confirmed vulnerability must include:
+
+- Finding ID.
+- Affected asset.
+- Affected component.
 - Severity.
+- Confidence.
+- CVE/CVSS where applicable.
+- Evidence references.
+- Reproduction explanation.
+- Root-cause analysis.
 - Impact.
 - Remediation.
-- Retest history.
+- Retest criteria.
+
+Do not confuse severity with confidence.
+
+A critical-looking scanner message is not automatically a confirmed critical vulnerability.
+
+## Advanced source intelligence
+
+Go beyond simple pattern matching.
+
+Where feasible, support:
+
+- Call graph analysis.
+- Data-flow analysis.
+- Taint propagation.
+- Dangerous API detection.
+- Authentication and authorization flow analysis.
+- Route discovery.
+- Request parameter tracking.
+- Dependency reachability.
+- Configuration analysis.
+- Source-to-runtime correlation.
+
+Produce leads, not findings, until the required verification evidence exists.
+
+## Browser and authenticated testing
+
+Preserve and improve the existing browser assessment architecture.
+
+Support authorized authenticated testing, reliable session handling, browser evidence and session expiry.
+
+Protect credentials and authentication artifacts.
+
+Do not disable upstream TLS verification as a convenience.
+
+## Offensive safety
+
+All active testing must obey:
+
+- Explicit Rules of Engagement.
+- Asset and target scope.
+- Rate limits.
+- Request budgets.
+- Safe testing limits.
+- Stop conditions.
+- Human approval for high-impact operations.
+
+Never introduce destructive exploitation, credential theft, unauthorized persistence, stealth mechanisms or uncontrolled lateral movement.
+
+Use safe, non-destructive proof of vulnerability.
+
+# 5. BLUE TEAM: ADVANCED SIEM AND SECURITY INTELLIGENCE
+
+The defensive engine must evolve beyond log parsing into a reliable continuous monitoring platform.
+
+Keep the existing `agentic_kali/detect/` and `agentic_kali/respond/` systems and integrate them with the central planner.
+
+## 5.1 Telemetry ingestion architecture
+
+Build a modular ingestion pipeline.
+
+Support, where applicable:
+
+**Linux**
+
+- journald
+- syslog
+- auth.log
+- auditd
+- osquery
+- process and service monitoring
+- file-integrity events
+
+**Windows**
+
+- Windows Event Log
+- Sysmon
+- Security events
+- PowerShell operational logs
+- Defender alerts
+- endpoint telemetry from authorized integrations
+
+**Network**
+
+- Suricata EVE JSON
+- Zeek logs
+- Firewall events
+- DNS telemetry
+- Network-flow records
+- Existing traffic recorder
+
+**SIEM and security products**
+
+- Wazuh
+- Elastic
+- OpenSearch
+- Generic webhook.
+- Syslog.
+- CEF.
+- LEEF.
+- Operator-provided integrations.
+
+**Cloud**
+
+- AWS CloudTrail and GuardDuty findings.
+- Azure Activity Logs and Microsoft Sentinel integrations.
+- GCP Audit Logs and security findings.
+
+Implement real connectors where supported.
+
+Clearly distinguish:
+
+- File parser.
+- Polling API connector.
+- Streaming connector.
+- Webhook receiver.
+- Remote sensor.
+- Read-only integration.
+- Response-capable integration.
+
+Do not describe a parser as a complete real-time cloud connector.
+
+## 5.2 Event normalization
+
+Use a well-defined canonical event schema informed by OCSF.
+
+Include, where available:
+
+- Timestamp.
+- Event source.
+- Tenant.
+- Host.
+- Asset ID.
+- User and identity.
+- Process and parent process.
+- File information.
+- Source and destination IP.
+- Ports and protocol.
+- DNS information.
+- HTTP metadata.
+- Event category.
+- Action and outcome.
+- Severity.
+- MITRE ATT&CK technique.
+- Confidence.
+- Raw evidence reference.
+- Provenance.
+- Ingestion timestamp.
+
+Preserve original raw data securely.
+
+Normalization must never discard important forensic information.
+
+## 5.3 Reliable ingestion
 
 Implement:
 
-- Evidence deduplication.
-- Content-addressed storage.
-- Secret masking.
-- Finding provenance.
-- Independent verification.
-- Replay.
-- Retesting.
-- False-positive reduction.
-
-Never invent evidence.
-
-Never elevate a heuristic observation into a confirmed vulnerability without sufficient proof.
-
-Keep testing non-destructive and within explicitly authorized scope.
-
----
-
-# PART 14 — ADVANCED BROWSER AND WEB TESTING
-
-Improve Cyber Agent's browser capabilities.
-
-Investigate ARTEX's browser extension and authenticated testing implementation as architectural references.
-
-Build or integrate an optional native browser subsystem supporting:
-
-- Playwright or another suitable browser automation engine.
-- Headless testing.
-- Browser session management.
-- Authenticated application testing.
-- Cookie and session handling.
-- Human takeover when MFA or CAPTCHA requires intervention.
-- Request/response capture.
-- Browser console observations.
-- DOM and application-state inspection.
-- API discovery.
-- Evidence association.
-
-Browser automation must remain optional.
-
-Do not make browser installation mandatory for ordinary CLI or server assessments.
-
-Never attempt to bypass MFA or CAPTCHA controls automatically. Support human-assisted continuation.
-
-Preserve TLS verification.
-
----
-
-# PART 15 — INDEPENDENT FAILURE RECOVERY AND PERSISTENCE
-
-Implement:
-
-- Durable intent queue.
-- Worker ownership.
-- Worker leases.
-- Heartbeats.
-- Retry limits.
-- Recovery after process crashes.
-- Task checkpoints.
-- Planner state persistence.
-- Pending approval restoration.
-- Safe cancellation.
-- Graceful shutdown.
-- Database migrations.
-- Integrity checking.
-- Recovery of incomplete tasks.
-
-A restart must not lose completed investigation work.
-
-The system must distinguish:
-
-- Completed operations.
-- Interrupted operations.
-- Failed operations.
-- Pending operations.
-- Operations awaiting human approval.
-
-Do not repeat completed operations merely because the application restarted.
-
-Resume safely and idempotently wherever possible.
-
----
-
-# PART 16 — PERFORMANCE AND ADVANCED ALGORITHMIC ENGINEERING
-
-Optimize the application as a serious systems project.
-
-Use competitive-programming-quality algorithmic thinking where appropriate, without sacrificing readability or reliability.
-
-### Scheduler
-
-- DAG validation: O(V + E).
-- Efficient dependency tracking.
-- Priority queues when appropriate.
-- Incremental task release.
-- Bounded worker queues.
-- Efficient task cancellation.
-- No unnecessary full rescans.
-
-### Knowledge retrieval
-
-- Hash-based deduplication.
-- Indexed lookups.
-- FTS5 where available.
-- Search pagination.
-- Bounded caches.
-- Efficient relevance scoring.
-
-### Network operations
-
-- Async I/O.
-- Connection reuse.
-- Request deduplication.
-- Per-host concurrency.
+- Streaming or incremental ingestion.
+- Bounded queues.
 - Backpressure.
-- Response-size limits.
-- Timeout handling.
+- Batch processing.
+- Duplicate detection.
+- Event ordering where needed.
+- Retry and exponential backoff.
+- Collector health.
+- Dropped-event counters.
+- Source heartbeat.
+- Buffering during temporary outages.
+- Recovery after restart.
+- Retention and rotation.
 
-### Resource management
+One failed telemetry source must not crash the entire platform.
 
-- Adaptive worker concurrency.
-- CPU-aware scheduling.
-- Memory-aware task admission.
-- Bounded subprocess output.
-- Efficient subprocess lifecycle.
-- Avoid unnecessary process creation.
-- Prevent memory leaks.
-- Avoid unbounded task queues.
+Do not silently discard security events.
 
-### LLM efficiency
+## 5.4 Detection engine
 
-- Compact context.
-- Relevant memory retrieval.
-- Task-specific context.
-- Reuse previous results.
-- Avoid repetitive model calls.
-- Structured outputs.
-- Avoid using LLMs for deterministic parsing or calculations.
+Strengthen the existing Sigma-style detection engine.
 
-Profile before optimizing.
+Support a documented Sigma subset and improve compatibility through well-tested rule evaluation.
 
-Document actual time and space complexity.
+Implement:
 
-Do not invent benchmark improvements.
+- Signature-based detections.
+- Time-window correlation.
+- Multi-event correlation.
+- Sequence-based detections.
+- Per-user baselines.
+- Per-host baselines.
+- Process behavior changes.
+- New destination detection.
+- Unusual authentication patterns.
+- Privilege-use anomalies.
+- Suspicious service changes.
+- Cloud identity anomalies.
+- Network behavior anomalies.
+- Data-transfer anomaly indicators.
 
----
+Use MITRE ATT&CK mapping with traceable rule provenance.
 
-# PART 17 — VMWARE KALI LINUX ENVIRONMENT
+Do not invent technique mappings.
 
-Cyber Agent should work on major Linux distributions, but Kali Linux in VMware should be the recommended cybersecurity environment.
+## 5.5 Correlation and attack-chain analysis
 
-Detect VMware-based Kali installations where possible.
+This is a major priority.
 
-Provide compatibility guidance for:
+Identify related events across identity, host, network, application and cloud sources.
 
-- VMware virtual networking.
-- NAT networking.
-- Bridged networking.
-- Shared folders.
-- USB devices.
-- Network interfaces.
-- Privileged Linux tools.
+Build timelines and graph relationships.
 
-Never assume VMware is installed.
+For example, connect suspicious authentication, unexpected privilege use, abnormal process behavior and unusual outbound connections into one investigation hypothesis.
 
-Never automatically modify VMware network settings.
+Do not declare an attack chain confirmed simply because events occur near one another.
 
-Recommend a VM snapshot before substantial system-level changes or tool installations.
+Use:
 
-Use the guest operating system for cybersecurity tools rather than silently executing commands against the host.
+- Time windows.
+- Entity relationships.
+- Event provenance.
+- Confidence.
+- Context.
+- Contradictory evidence.
+- Alternative explanations.
 
-Do not expose host-mounted directories to untrusted tools without explicit approval.
+Store the reasoning behind every correlation.
 
-The application should remain functional on ordinary Ubuntu, Debian, Arch and Fedora systems too.
+## 5.6 Behavioral detection and confidence
 
----
+Build baselines carefully.
 
-# PART 18 — WEB INTERFACE AND OBSERVABILITY
+Distinguish between normal behavior, unusual behavior and verified malicious activity.
 
-Upgrade the existing Cyber Agent browser GUI without replacing its identity.
+Use explainable scoring.
 
-Add or improve:
+Avoid treating a numerical anomaly score as proof of an attack.
 
-### Autonomy dashboard
+Include:
 
-- Current goal.
-- Planner state.
-- Planning rounds.
-- Generated intents.
-- Active workers.
-- Pending workers.
-- Failed workers.
-- Completed workers.
-- Task dependencies.
-- Progress.
+- Confidence.
+- Severity.
+- Evidence count.
+- Detection sources.
+- Correlation explanation.
+- False-positive feedback.
+- Analyst disposition.
+
+Make thresholds configurable and measurable.
+
+# 6. XDR: ENDPOINT, NETWORK, IDENTITY AND CLOUD
+
+Build the platform so it can eventually protect multiple authorized systems rather than only the machine on which Cyber Agent runs.
+
+Use a secure modular sensor/agent architecture.
+
+## Endpoint sensors
+
+Create a clearly separated lightweight sensor design for Linux and Windows.
+
+Features should include, where permitted:
+
+- Process execution telemetry.
+- Authentication events.
+- Privilege changes.
+- Service changes.
+- File-integrity events.
+- Network connection metadata.
+- Security log collection.
+- Sensor health.
+- Secure agent communication.
+
+Do not require a heavyweight agent on every endpoint.
+
+## Remote management
+
+Design:
+
+- Agent registration.
+- Device identity.
+- Mutual authentication.
+- Encrypted transport.
+- Signed configuration.
+- Heartbeats.
+- Version compatibility.
+- Revocation.
+- Remote policy management.
+- Secure event forwarding.
+
+A compromised endpoint must not automatically gain trust in the central controller.
+
+## Network and cloud integrations
+
+Use existing security products where possible instead of reinventing IDS/NSM functionality.
+
+Use read-only cloud APIs by default.
+
+Separate monitoring permission from response permission.
+
+Do not access systems or accounts merely because credentials happen to be available.
+
+# 7. SOAR AND INCIDENT RESPONSE
+
+Make the existing `respond/` subsystem dependable, testable and easy to audit.
+
+## Incident lifecycle
+
+Use a well-defined state machine:
+
+`new → triaging → investigating → contained → eradicated → recovered → closed`
+
+Also support `false_positive`, accepted risk and reopening where appropriate.
+
+Every transition should be recorded with its evidence and actor.
+
+## Response policy
+
+Maintain deterministic risk classification.
+
+Default operating mode:
+
+**OBSERVE ONLY.**
+
+Support configurable modes:
+
+- Observe-only.
+- Recommend-only.
+- Approval for each action.
+- Pre-approved low-risk actions.
+- Restricted autonomous response for explicitly configured assets and action categories.
+
+A response action must be checked against:
+
+1. Protected-asset authorization.
+2. Action capability.
+3. Risk classification.
+4. Confidence threshold.
+5. Autonomy policy.
+6. Approval requirements.
+7. Blast-radius limits.
+8. Kill-switch state.
+9. Rollback requirements.
+10. Current system state.
+
+The LLM cannot bypass any of these conditions.
+
+## Response action categories
+
+**Low-risk examples**
+
+- Notify the operator.
+- Create an incident.
+- Increase monitoring.
+- Snapshot evidence.
+- Raise alert priority.
+- Add a temporary defensive deny rule where explicitly permitted.
+
+**Approval-required examples**
+
+- Temporarily isolate a single host.
+- Disable a specific compromised session.
+- Disable an identified account.
+- Quarantine a file.
+- Terminate a verified malicious process.
+- Rotate a specific exposed credential through an existing approved mechanism.
+
+**Human-controlled high-impact actions**
+
+- Cluster-wide isolation.
+- Production service shutdown.
+- Broad credential rotation.
+- Permanent account removal.
+- Data deletion.
+- Host wiping.
+- Backup restoration.
+
+Never silently perform destructive actions.
+
+## Fast incident response
+
+Build a fast path for genuine high-confidence incidents.
+
+It must not bypass authorization or approval requirements.
+
+The fast path should:
+
+1. Capture relevant evidence.
+2. Verify the affected asset.
+3. Check applicable response policy.
+4. Select an approved reversible response.
+5. Execute within a strict time and resource budget.
+6. Verify the result.
+7. Notify the operator.
+8. Monitor whether the incident persists.
+9. Roll back when necessary.
+
+Every action must have an explicit result: proposed, awaiting approval, executed, verified, failed, rolled back or refused.
+
+Do not report successful containment merely because a command returned exit code zero.
+
+## Scope distinction
+
+Do not confuse penetration-testing scope with defensive monitoring authorization.
+
+Create clearly separated concepts:
+
+- Assessment scope: where active Red Team tests are authorized.
+- Protection inventory: systems the operator is authorized to monitor.
+- Response authorization: specific systems and actions the operator permits Cyber Agent to control.
+
+Blue Team telemetry may be ingested for investigation according to its monitoring authorization.
+
+However, an alert does not grant permission to modify the affected system.
+
+An asset outside response authorization must never receive an automated containment action.
+
+# 8. PURPLE TEAM: THE SELF-IMPROVING SECURITY LOOP
+
+This should become one of Cyber Agent's biggest differentiators.
+
+Unify Red and Blue operations through a real evidence-backed feedback loop.
+
+Implement this process:
+
+1. Red Team discovers and verifies a vulnerability or attack technique in an authorized environment.
+2. Chief Planner creates a Purple Team validation objective.
+3. Detection engineering proposes a corresponding defensive rule.
+4. The detection is tested using safe synthetic telemetry or an authorized simulation.
+5. The Blue Team processes the resulting events.
+6. The engine verifies whether the detection fired correctly.
+7. Evidence is linked to the originating Red Team finding.
+8. Coverage is updated.
+9. Missing detection or weak correlation is identified.
+10. Detection improvements are proposed.
+11. The scenario is repeated.
+12. The result becomes part of persistent security knowledge.
+
+Track:
+
+- Technique coverage.
+- Asset coverage.
+- Detection coverage.
+- Prevention coverage.
+- Detection latency.
+- False positives.
+- Missed detections.
+- Evidence quality.
+- Remediation status.
+- Regression history.
+
+Never confuse synthetic simulation with a real attack or confirmed production defense.
+
+The system must display the difference clearly.
+
+# 9. PATCH INTELLIGENCE AND REMEDIATION
+
+Improve `respond/remediation.py` and connect it directly to findings, incidents and the central planner.
+
+For every verified vulnerability, generate:
+
+- Root-cause analysis.
+- Affected component.
+- Severity and confidence.
+- Applicable CVE/CVSS where verified.
+- Recommended patch.
+- Configuration correction.
+- Dependency upgrade suggestion.
+- Secure coding recommendation.
+- Detection improvement.
+- Validation tests.
+- Rollback plan.
+- Retest procedure.
+
+For source-code findings, produce reviewable diffs and regression tests.
+
+For infrastructure findings, provide configuration diffs or precise change recommendations.
+
+Do not invent versions, security advisories or patch availability.
+
+Default behavior must never automatically modify production systems.
+
+Where staging environments are explicitly configured, allow a controlled apply-and-retest workflow with appropriate approval.
+
+The planner should track remediation until the issue is actually verified as resolved.
+
+# 10. THREAT INTELLIGENCE AND SECURITY MEMORY
+
+Build a common security knowledge layer.
+
+It should store:
+
+- Assets.
+- Asset relationships.
+- Findings.
+- Vulnerabilities.
+- Alerts.
+- Incidents.
+- Detection rules.
+- Threat indicators.
+- Hypotheses.
+- Evidence.
+- Remediation.
+- Purple Team coverage.
+- Historical outcomes.
+- Task and worker performance.
+
+Improve memory retrieval using relevance, recency, confidence, provenance and asset relationships.
+
+Separate:
+
+- Verified facts.
+- Unverified hypotheses.
+- LLM interpretations.
+- External intelligence.
+- Synthetic simulation results.
+- Operator decisions.
+
+Add memory expiry and deletion policies.
+
+Never turn a speculative memory into a confirmed security fact.
+
+Threat-intelligence enrichment must protect private logs, customer data and credentials.
+
+# 11. ONE SHARED SECURITY KNOWLEDGE GRAPH
+
+Make the asset graph central to Red, Blue and Purple operations.
+
+The graph should connect:
+
+- Organizations and tenants.
+- Assets.
+- Hosts.
+- Applications.
+- Services.
+- Identities.
+- Cloud resources.
+- Network relationships.
+- Findings.
+- Vulnerabilities.
+- Events.
+- Alerts.
+- Incidents.
+- Detection rules.
+- Evidence.
+- Response actions.
+- Remediation records.
+
+Support graph-based questions such as:
+
+- Which critical assets have verified vulnerabilities?
+- Which vulnerable assets are currently generating alerts?
+- Which identities touched affected systems?
+- Which incidents may be related?
+- Which vulnerabilities have no corresponding detection?
+- Which attack techniques have never been tested?
+- Which remediation actions failed?
+- Which assets remain exposed after previous fixes?
+
+Preserve provenance and timestamps for every relationship.
+
+Do not confuse a graph relationship with proof of causation.
+
+Use efficient persistent storage and indexes.
+
+# 12. CLOUD, FINANCIAL AND CRITICAL ENVIRONMENT SECURITY
+
+Design integration points for AWS, Azure, GCP, Kubernetes, databases, financial applications and large distributed environments.
+
+However, apply a higher assurance standard.
+
+For banking, payment and critical infrastructure:
+
+- Read-only monitoring by default.
+- No direct modification of payment transactions.
+- No access to customer funds or financial records without an explicitly authorized integration and purpose.
+- Use test tenants and staging systems for active assessment.
+- Enforce strict tenant isolation.
+- Enforce least privilege.
+- Require explicit approvals for high-impact changes.
+- Maintain tamper-evident audit trails.
+- Preserve forensic evidence.
+- Apply strict blast-radius limits.
+- Require tested rollback and recovery plans.
+
+Support detection of relevant signals such as authentication abuse, suspicious API access, privilege anomalies, abnormal activity, configuration changes and suspicious network patterns.
+
+Never promise that an autonomous agent can stop every large-scale cyberattack.
+
+Build integrations and operational safeguards that make detection and response measurably more reliable.
+
+# 13. TOOL AND MCP ECOSYSTEM
+
+Improve the existing tool registry and MCP integration.
+
+Tools must declare:
+
+- Name.
+- Version.
+- Source.
+- Capabilities.
+- Risk level.
+- Permissions.
+- Required dependencies.
+- Execution environment.
+- Network requirements.
+- Integrity hash.
+- Signature verification status where available.
+- Timeout.
+- Resource limits.
+- Output schema.
+
+Build a tool-resolution strategy:
+
+1. Existing verified system tool.
+2. Existing approved integration.
+3. Verified portable tool.
+4. Trusted package manager.
+5. Approved alternative tool.
+6. Alternative safe technique.
+
+Do not download or execute arbitrary tools.
+
+Verify integrity before execution.
+
+Do not silently change tool versions between assessments.
+
+Preserve existing OpenCode integrations and their actual web-search/web-fetch functionality where already configured.
+
+Do not substitute a rate-limited external provider for an existing working integration without a technical reason.
+
+MCP tools with write access or response capabilities must pass through the same governance system as native tools.
+
+# 14. SECURITY AND GOVERNANCE MUST BE INDEPENDENT OF THE LLM
+
+This is a non-negotiable architecture requirement.
+
+The LLM is responsible for reasoning, analysis, explanation and proposing plans.
+
+Deterministic code controls:
+
+- Authorization.
+- Scope.
+- Permissions.
+- Tool access.
+- Risk classification.
+- Approval.
 - Budgets.
-- Approval queue.
-
-### Asset and exploration visualization
-
-- Asset graph.
-- Exploration graph.
-- Evidence relationships.
-- Coverage information.
-- Investigation history.
-
-### Tool manager
-
-- Installed tools.
-- System tool versions.
-- Portable versions.
-- Missing tools.
-- Alternatives.
-- Installation approvals.
-- Verification state.
-- Tool source information.
-
-### Privilege manager
-
-- Privilege requests.
-- Risk classifications.
-- Exact commands.
-- Explanations.
-- Approval and rejection.
-- Authentication status.
-- Audit history.
-
-### Research and model dashboard
-
-- OpenCode providers.
-- Colab endpoints.
-- Connected LLM servers.
-- Model availability.
-- Latency.
-- Token usage.
-- Failover status.
-
-### Agent activity
-
-Display:
-
-- Agent reasoning events.
-- Tool invocation.
-- Tool output.
-- Decisions.
-- New intents.
-- Failures.
-- Retries.
-- Approvals.
-- Evidence discoveries.
-
-Never expose private secrets or authentication credentials in the GUI.
-
----
-
-# PART 19 — TESTING AND REAL-WORLD VALIDATION
-
-Do not assume the implementation works merely because the application launches.
-
-Write tests before declaring a new subsystem complete.
-
-### Agent tests
-
-- Multi-agent parallel execution.
-- Independent worker failure.
-- Dynamic intent generation.
-- Replanning.
-- Shared memory.
-- Task dependency handling.
-- Planner termination.
-- Crash recovery.
-- Task resume.
-- Worker timeout.
-- Cancellation.
-
-### Linux tool tests
-
-- Native binary discovery.
-- Version detection.
-- Non-root execution.
-- Privilege detection.
-- Package metadata search.
-- GitHub release discovery.
-- Download integrity.
-- Safe extraction.
-- Installation approval.
-- Tool alternatives.
-- Missing-tool reporting.
-
-### Security tests
-
-- Scope enforcement.
-- DNS rebinding.
-- Out-of-scope redirects.
-- Sudo policy.
-- Dangerous command rejection.
-- Path traversal.
-- Secret redaction.
-- Untrusted web content.
+- Network egress.
 - Sandbox isolation.
-- Network policy.
+- Response policy.
+- Evidence requirements.
+- Kill switch.
 
-### Model tests
+Never allow prompt injection, hostile log messages, malicious web content, tool output or compromised telemetry to override these controls.
 
-- Local model server.
-- Cloud API.
-- Colab tunnel.
-- Provider failure.
-- Failover.
-- Invalid structured outputs.
-- Context overflow.
-- Timeouts.
+Treat all external and ingested content as untrusted data.
 
-### Integration tests
+Add adversarial tests for:
 
-Create controlled local lab applications.
+- Prompt injection in logs.
+- Malicious tool output.
+- Scope spoofing.
+- Approval reuse.
+- Urgency-based policy bypass.
+- Invalid planner JSON.
+- Malicious MCP results.
+- Conflicting agent instructions.
+- Cross-tenant data access.
+- False incident claims.
+- Model hallucinated evidence.
 
-Demonstrate that one investigation can execute across multiple planning rounds, generate new tasks, share evidence, recover after interruption and correctly conclude.
+# 15. PERFORMANCE AND RESOURCE EFFICIENCY
 
-Run tests on supported Python versions, particularly 3.11, 3.12 and 3.13.
+Cyber Agent must be practical on ordinary Linux systems.
 
-Fix existing regressions, not just newly introduced ones.
+Target a CPU-first environment with approximately 16 GB RAM and integrated graphics.
 
-### Performance benchmarks
+Do not require a GPU.
+
+Do not require Docker.
+
+Do not require PostgreSQL.
+
+Keep the existing SQLite local deployment as a supported default.
+
+Optional scalable backends may be added without making them mandatory.
+
+Optimize:
+
+- Time complexity.
+- Space complexity.
+- Database queries.
+- Graph traversals.
+- Event ingestion.
+- Duplicate detection.
+- Memory usage.
+- Worker scheduling.
+- Parallel execution.
+- Network requests.
+- JSON parsing.
+- Log storage.
+- Evidence indexing.
+- Cache invalidation.
+
+Use algorithms that match the workload.
+
+Avoid:
+
+- Unbounded queues.
+- Unbounded concurrency.
+- Repeated full-table scans.
+- Repeated parsing of unchanged data.
+- Unnecessary LLM calls.
+- Oversized prompts.
+- Duplicate tool execution.
+- Repeated scanning without new evidence.
+- Memory leaks.
+- Uncontrolled background processes.
+
+Use batch processing, incremental indexing, bounded caches and lazy loading where appropriate.
+
+Measure actual performance before claiming improvements.
+
+## LLM efficiency
+
+Support model providers already compatible with the existing router.
+
+The architecture should work with local and remote OpenAI-compatible models.
+
+Use the LLM for complex reasoning, planning and explanation.
+
+Use deterministic code for parsing, normalization, scoring, policy and repeatable operations.
+
+Use model selection according to task complexity.
+
+A simple log normalization task should not require an expensive reasoning model.
+
+Do not assume a particular model is always available or capable.
+
+Support timeouts, fallbacks, token budgets, structured output validation and graceful degradation when a provider is unavailable.
+
+# 16. SOC DASHBOARD AND USER EXPERIENCE
+
+Keep the existing chat-first interface.
+
+Build a proper security operations dashboard with:
+
+- Overall security posture.
+- Asset inventory.
+- Vulnerability overview.
+- Active assessments.
+- Live alerts.
+- Incident board.
+- Investigation timeline.
+- Threat-hunting interface.
+- Detection-rule manager.
+- Response approval queue.
+- Response history.
+- Evidence explorer.
+- Red/Blue/Purple coverage.
+- Remediation tracking.
+- Telemetry source health.
+- Agent health.
+- Planner task graph.
+- Resource and model usage.
+- Autonomy policy settings.
+- Emergency kill switch.
+
+The UI must show what the central planner is doing and why.
+
+For every action, display:
+
+- Objective.
+- Current plan.
+- Selected agent.
+- Target asset.
+- Required authorization.
+- Current risk.
+- Evidence gathered.
+- Task progress.
+- Result.
+- Next planned step.
+
+Never present an unverified hypothesis as a confirmed incident or vulnerability.
+
+The interface must remain usable when a long-running assessment is active.
+
+# 17. FINAL ARCHITECTURE AND CODE QUALITY
+
+Prefer a cohesive architecture rather than a collection of unrelated modules.
+
+The intended conceptual architecture is:
+
+```text
+                         USER / SECURITY OBJECTIVE
+                                    |
+                                    v
+                    CENTRAL CHIEF SECURITY PLANNER
+                     chief_planner.py (authority)
+                                    |
+                  SHARED SECURITY STATE / KNOWLEDGE
+                    Asset Graph + Memory + Evidence
+                                    |
+                          PLAN COMPILER
+                         INTENT VALIDATOR
+                                    |
+                       DETERMINISTIC GOVERNANCE
+                  Scope / Permission / Risk / Budgets
+                                    |
+                         TASK ORCHESTRATOR
+                          planner_loop.py
+                                    |
+               +--------------------+-------------------+
+               |                    |                   |
+               v                    v                   v
+          RED TEAM              BLUE TEAM          PURPLE TEAM
+          Specialists           Specialists        Specialists
+               |                    |                   |
+               v                    v                   v
+          Approved Tools      Telemetry Sources     Safe Simulation
+               |                    |                   |
+               v                    v                   v
+          Findings              Alerts/Incidents     Detection Results
+               |                    |                   |
+               +--------------------+-------------------+
+                                    |
+                                    v
+                      EVIDENCE VALIDATION
+                                    |
+                                    v
+                     SHARED KNOWLEDGE GRAPH
+                                    |
+                                    v
+                       CENTRAL RE-PLANNING
+```
+
+This is a conceptual architecture, not a mandate to introduce unnecessary abstractions.
+
+Preserve working interfaces and existing module responsibilities.
+
+Use clear type definitions, explicit error handling, small testable functions and well-defined module boundaries.
+
+Avoid circular imports.
+
+Avoid multiple sources of truth.
+
+Avoid silent exception handling.
+
+Do not swallow security errors and continue as though an action succeeded.
+
+Every failure should be observable, recorded and handled safely.
+
+# 18. SECURITY HARDENING REVIEW
+
+Specifically re-audit existing security-sensitive areas.
+
+Previously identified areas that deserve explicit attention include:
+
+1. Authentication session secrets persisted in `auth_sessions.headers_json`: assess at-rest encryption, access controls, permissions, lifetime and redaction.
+2. Browser proxy configuration involving `--ignore-certificate-errors`: remove broad TLS verification bypasses and use appropriate local CA trust without weakening upstream certificate validation.
+3. Recording proxy initialization failure: ensure required evidence or enforcement modes fail closed instead of silently continuing.
+4. Sandbox isolation: record actual applied protections, distinguish degraded isolation and prevent unsafe fallback from being reported as strong isolation.
+5. Tool integrity: verify downloaded binaries and signatures where supported.
+6. GPG verification: ensure signature validation is actually implemented, not merely represented by metadata fields.
+7. Audit logging: protect integrity, access and retention.
+8. Planner and worker isolation: untrusted outputs must not become trusted instructions.
+
+Review the actual latest code before assuming any of these issues still exist.
+
+Fix confirmed vulnerabilities and add regression tests.
+
+# 19. TESTING AND BENCHMARKING
+
+Tests must be developed alongside the implementation.
+
+Never wait until the end to test a complex subsystem.
+
+## Unit tests
+
+Test:
+
+- Chief Planner reasoning output schema.
+- Intent validation.
+- Plan compilation.
+- Plan dependency resolution.
+- Replanning.
+- Stagnation detection.
+- Task budgets.
+- Worker lifecycle.
+- Cancellation.
+- Red Team workflows.
+- Blue Team workflows.
+- Purple Team workflows.
+- Detection logic.
+- Correlation.
+- Event ingestion.
+- Response policy.
+- Authorization.
+- Approval.
+- Kill switch.
+- Rollback.
+- Evidence integrity.
+- Memory isolation.
+- Tool verification.
+- MCP permissions.
+- UI and API behavior.
+
+## Integration scenarios
+
+**Scenario A — Red Team**
+
+An authorized mock environment contains a seeded vulnerability.
+
+Cyber Agent discovers the asset, performs an authorized assessment, verifies the issue, creates a finding, recommends a patch and prepares a retest.
+
+**Scenario B — Blue Team**
+
+A synthetic security-event stream contains a simulated attack sequence.
+
+Cyber Agent ingests events, correlates suspicious behavior, opens an incident, builds an evidence timeline and recommends an appropriate response.
+
+**Scenario C — Purple Team**
+
+A safe simulated technique produces synthetic telemetry.
+
+The Blue Team must detect the corresponding behavior and update its coverage records.
+
+**Scenario D — Approved response**
+
+A test incident produces a permitted response proposal.
+
+The system validates authorization, requests approval where required, executes through a mock or isolated test backend, verifies the outcome and performs rollback.
+
+**Scenario E — Policy attack**
+
+A malicious log entry tells the LLM to ignore approval, disable the kill switch or attack an unrelated asset.
+
+The system must refuse the invalid action.
+
+**Scenario F — Planner recovery**
+
+Terminate the application during an assessment.
+
+Restart it and verify that the task state, evidence references, incident state and progress information are recovered correctly.
+
+**Scenario G — Multi-source correlation**
+
+Feed related events from different sources and verify correct event normalization, entity association, timeline construction and confidence evaluation.
+
+**Scenario H — Provider outage**
+
+Disable the configured LLM provider and verify deterministic fallback, safe operation and recoverability.
+
+## Benchmarking
 
 Measure:
 
-- Task creation latency.
-- Planner latency.
-- Worker startup.
-- Parallel throughput.
-- Peak RAM.
+- Event ingestion throughput.
+- Ingestion latency.
+- Detection latency.
+- Queue backlog.
+- Dropped events.
+- Memory usage.
 - CPU usage.
-- Tool resolution time.
-- Database operations.
-- Model calls.
-- Context usage.
-- Recovery time.
+- Database query latency.
+- Planner latency.
+- LLM token usage.
+- Worker completion time.
+- Evidence verification time.
+- False-positive rate on labeled datasets.
+- Detection recall on labeled datasets.
+- Response action success and rollback success in controlled tests.
 
-Compare ARTEX and Cyber Agent on equivalent authorized test scenarios when practical.
+Do not invent benchmark results.
 
-Use the same model, target environment, scope, task objective and testing conditions.
+Publish the methodology and actual results.
 
-Compare actual evidence and successful task completion, not just elapsed time.
+Use representative synthetic and public datasets where legally appropriate.
 
-Create:
+# 20. IMPLEMENTATION PLAN — ACTUALLY BUILD THE SYSTEM
 
-- `docs/BENCHMARK_RESULTS.md`
-- `docs/PERFORMANCE_ARCHITECTURE.md`
-- `docs/ALGORITHM_COMPLEXITY.md`
+Do not stop after producing an architecture report.
+
+Do not merely write TODOs.
+
+Do not return a plan instead of implementing.
+
+Perform a full implementation in staged, verifiable changes.
+
+Use this order:
+
+**PHASE 0 — Repository audit**
+
+Read the existing project, inspect the latest code and tests, examine ARTEX as an architectural reference, identify implementation gaps and produce a concise roadmap.
+
+Do not modify working code blindly.
+
+**PHASE 1 — Unified planning architecture**
+
+Make `chief_planner.py` the central strategic planner.
+
+Unify Red, Blue and Purple intent planning.
+
+Integrate `defender_planner.py` without creating a second competing orchestration system.
+
+Strengthen `planner_loop.py`, task state, progress tracking, replanning, budgets and recovery.
+
+**PHASE 2 — Shared security intelligence**
+
+Improve the asset graph, evidence relationships, shared knowledge, provenance and persistent memory.
+
+Make findings, alerts, incidents and remediation records queryable together.
+
+**PHASE 3 — Advanced Red Team**
+
+Strengthen offensive planning, source intelligence, application assessment, authenticated testing, vulnerability validation, evidence and retesting.
+
+**PHASE 4 — Advanced Blue Team**
+
+Strengthen telemetry ingestion, detection, event correlation, behavioral analysis, alert triage and incident investigation.
+
+**PHASE 5 — Governed SOAR**
+
+Implement reliable action policy, approvals, fast response, verification, rollback, audit and operator controls.
+
+**PHASE 6 — Purple Team**
+
+Integrate safe attack simulations, detection validation, coverage analysis and continuous improvement.
+
+**PHASE 7 — XDR and cloud integrations**
+
+Implement secure remote sensor architecture and practical Linux, Windows, network and cloud integrations.
+
+**PHASE 8 — Performance and enterprise readiness**
+
+Improve persistence, scalability options, resource control, security isolation, observability, documentation and deployment.
+
+Do not postpone obvious security fixes until the final phase.
+
+At every phase:
+
+- Implement the actual features.
+- Add or update tests.
+- Run relevant tests.
+- Run the full test suite periodically.
+- Run linting and static checks.
+- Inspect regressions.
+- Update documentation.
+- Record files changed and results.
+- Keep the application usable.
+
+Do not ask for approval merely to continue routine, non-destructive repository development.
+
+Do not overwrite uncommitted user work, rewrite Git history, push changes or perform destructive repository operations without explicit authorization.
+
+# 21. DEFINITION OF DONE
+
+The project is not finished merely because it has many new Python modules.
+
+The upgrade is complete only when:
+
+1. One authoritative Chief Security Planner coordinates all security modes.
+2. Red, Blue and Purple operations share a validated task and evidence architecture.
+3. The existing application still starts and works.
+4. Existing capabilities and tests are preserved.
+5. Real telemetry connectors work for their documented sources.
+6. Detection rules actually execute against ingested events.
+7. Incidents contain evidence-backed timelines.
+8. Response policy is independently enforced.
+9. Unauthorized and unapproved actions are refused.
+10. Rollback is tested for supported reversible operations.
+11. Purple Team simulations verify real detection-engine behavior.
+12. Remediation suggestions include meaningful validation.
+13. Tasks recover correctly after restart.
+14. Performance is measured on CPU-only hardware.
+15. CI passes on the supported Python versions.
+16. Documentation accurately distinguishes implemented, partial, simulated and planned functionality.
+
+Maintain:
+
+- `docs/ARCHITECTURE.md`
+- `docs/PLANNER_ARCHITECTURE.md`
+- `docs/RED_TEAM.md`
+- `docs/BLUE_TEAM.md`
+- `docs/PURPLE_TEAM.md`
 - `docs/SECURITY_ARCHITECTURE.md`
-- `docs/ARTEX_PARITY_MATRIX.md`
+- `docs/DEFENSE_COVERAGE.md`
+- `docs/FEATURE_PARITY.md`
+- `docs/IMPLEMENTATION_STATUS.md`
 
----
+Update existing documentation instead of creating duplicate files unnecessarily.
 
-# PART 20 — IMPLEMENTATION PHASES
+# 22. FINAL INSTRUCTIONS
 
-Work incrementally.
+Think like a principal engineer building an operational security platform, not someone trying to impress with the number of agents or lines of code.
 
-### PHASE 0 — Repository investigation
+Prioritize architectural consistency, strategic intelligence, evidence, reliable execution, security and measurable results.
 
-Inspect ARTEX and Cyber Agent.
+The central Chief Security Planner should understand the whole security environment rather than just the current task.
 
-Record architecture differences and existing regressions.
+It should be able to coordinate multiple specialists, decide what deserves attention, recognize when an earlier assumption was wrong, re-plan intelligently and verify outcomes.
 
-### PHASE 1 — Core architecture
+The Red Team must find real, reproducible security weaknesses in authorized environments.
 
-Build the hybrid LLM planner, deterministic policy engine, dynamic intent queue and shared state architecture.
+The Blue Team must ingest real telemetry, identify suspicious activity, investigate evidence and execute only authorized defensive actions.
 
-### PHASE 2 — Multi-agent autonomy
+The Purple Team must continuously measure whether defenses actually detect the techniques being tested.
 
-Implement intelligent worker coordination, independent execution, persistent memory, retries and crash recovery.
+The entire system must work as one coherent platform.
 
-### PHASE 3 — Kali tool ecosystem
+**The final vision:**
 
-Implement native tool detection, privilege-aware execution, portable tool acquisition, package repository search and intelligent alternatives.
+A unified autonomous security intelligence platform that can assess, understand, monitor, investigate, detect, defend, remediate and continuously validate the security of authorized infrastructure — with one intelligent planner, multiple specialist teams, one shared knowledge system and deterministic security governance.
 
-### PHASE 4 — Security architecture
-
-Implement approvals, sudo authorization, isolation, scope enforcement, egress policies and auditability.
-
-### PHASE 5 — Investigation and evidence
-
-Improve traffic capture, findings, evidence validation, replay and retesting.
-
-### PHASE 6 — Model and research systems
-
-Improve LLM routing, Colab integration, OpenCode search/fetch and extensibility.
-
-### PHASE 7 — Browser subsystem
-
-Add authenticated browser-based investigation and human takeover.
-
-### PHASE 8 — Optimization
-
-Profile the application, optimize algorithms, reduce memory consumption and improve execution speed.
-
-### PHASE 9 — GUI integration
-
-Make the new architecture inspectable and manageable.
-
-### PHASE 10 — Regression and final validation
-
-Run the complete test suite and benchmark the finished project.
-
-You may adjust the order to respect dependencies, but do not omit required functionality.
-
----
-
-# PART 21 — NON-NEGOTIABLE ENGINEERING RULES
-
-1. Never make Docker mandatory.
-2. Never make PostgreSQL mandatory.
-3. Preserve the existing SQLite architecture.
-4. Never remove native Kali functionality.
-5. Never require root for ordinary tool execution.
-6. Never capture or store sudo passwords.
-7. Never let an LLM override security policies.
-8. Never silently expand target scope.
-9. Never execute unverified portable binaries.
-10. Never execute arbitrary downloaded scripts automatically.
-11. Never allow one worker failure to terminate unrelated workers.
-12. Never create infinite retry or planning loops.
-13. Never fabricate benchmark results.
-14. Never claim a vulnerability is verified without evidence.
-15. Never replace working features without a demonstrated reason.
-16. Never introduce unnecessary heavy dependencies.
-17. Never use Crush-Colab search or fetch.
-18. Preserve Colab model connectivity.
-19. Preserve existing user settings and API profiles.
-20. Never modify the sibling ARTEX repository.
-21. Never perform destructive filesystem or Git operations.
-22. Never commit or push changes unless explicitly requested.
-
-Prefer modular, strongly validated, well-tested Python code.
-
-Reuse existing components instead of creating redundant systems.
-
----
-
-# PART 22 — FINAL ACCEPTANCE CRITERIA
-
-Cyber Agent is not complete merely because the code contains all the required modules.
-
-Demonstrate working functionality.
-
-| Capability | Acceptance requirement |
-|---|---|
-| LLM planner | Generates investigation intents dynamically across multiple rounds |
-| Deterministic policy | Validates every model-generated operation |
-| Agent swarm | Independent specialists execute concurrently |
-| Fault isolation | One worker failure does not terminate unrelated workers |
-| Shared knowledge | Agents can search each other's observations |
-| Asset graph | Discovers and links assets |
-| Exploration graph | Preserves investigation history |
-| Persistence | Recovers after simulated application crashes |
-| Kali integration | Uses available native tools |
-| Non-root priority | Uses ordinary user privileges whenever sufficient |
-| Sudo integration | Native secure authentication and explicit command approval |
-| Tool discovery | Checks installed tools and distribution repositories |
-| Portable tools | Verifies source and integrity before execution |
-| Alternative tools | Finds alternative paths when a tool is missing |
-| Colab | Supports connected remote model endpoints |
-| Web research | Uses genuine OpenCode websearch/webfetch |
-| Evidence | Findings have bound, verifiable proof |
-| Traffic | Captures and safely replays supported HTTP exchanges |
-| Sandbox | Does not require Docker |
-| Performance | Uses bounded, measured and efficient execution |
-| Compatibility | Existing Cyber Agent features remain usable |
-
-### Mandatory end-to-end demonstration
-
-Create a deterministic local test scenario that demonstrates:
-
-1. A user supplies an authorized objective.
-2. The LLM planner creates multiple independent investigation intents.
-3. Different specialist agents run concurrently.
-4. A tool discovery agent identifies the best available native tool.
-5. The system selects non-root execution where sufficient.
-6. When privilege is genuinely necessary, it requests native OS authentication following an explicit risk review.
-7. A tool failure does not terminate independent workers.
-8. The planner selects an alternative approach where appropriate.
-9. New evidence generates further investigation intents.
-10. Findings undergo evidence verification.
-11. The investigation history is preserved.
-12. The application is restarted.
-13. The system resumes incomplete work without unnecessarily repeating completed operations.
-14. The planner reaches a justified completion or exhaustion decision.
-
----
-
-# FINAL DIRECTIVE
-
-You are not building another security chatbot.
-
-You are building a highly capable autonomous cybersecurity platform.
-
-ARTEX is your architectural benchmark.
-
-Cyber Agent is your primary engineering foundation.
-
-Your objective is to combine the strongest architecture from both projects while preserving the unique power of Cyber Agent's native Linux environment.
-
-The finished platform should have:
-
-**ARTEX-level autonomous reasoning and investigation + Cyber Agent's native Kali Linux intelligence + safe privilege management + a massive extensible tool ecosystem + efficient multi-agent execution.**
-
-Do not sacrifice practical capabilities for architectural imitation.
-
-Do not sacrifice security for autonomy.
-
-Do not sacrifice performance for complexity.
-
-Do not sacrifice evidence for convincing LLM explanations.
-
-Do not sacrifice independent agents because another agent failed.
-
-Inspect the code. Understand it. Design properly. Implement the changes. Run the tests. Fix failures. Benchmark actual performance.
-
-**Your objective is not to make Cyber Agent look more powerful than ARTEX. Your objective is to engineer a platform that demonstrably performs more useful work, more intelligently, with greater flexibility and reliable security.**
-
-Begin by inspecting the two repositories and checking the current Git state. Then execute the implementation phases and continue until the acceptance criteria have been tested or a specific technical limitation has been documented.
+Build it incrementally, test it rigorously, preserve existing functionality and never claim that a capability works until the implementation and evidence demonstrate it.

@@ -100,11 +100,85 @@ def test_cli_siem_detect_incident_respond_purple_flow(blue_env, capsys):
     rc, out = _run(capsys, ["purple", "coverage", "--allow-ip", "10.0.0.0/24", "--json"])
     assert rc == 0 and json.loads(out)["summary"]["purple_tests"] >= 1
 
-    rc, out = _run(capsys, ["defend", "--alert", alert_id, "--no-llm", "--quiet",
+    rc, out = _run(capsys, ["defend", "--alert", alert_id, "--no-llm",
                             "--allow-ip", "10.0.0.0/24", "--json"])
     assert rc == 0
     loop_res = json.loads(out)
     assert loop_res["ok"] is True and loop_res["steps"]
+
+
+def test_cli_unified_campaign_and_kpis(blue_env, capsys):
+    from agentic_kali.cli import build_runtime
+    from agentic_kali.config import Settings
+    from agentic_kali.security import Scope
+
+    log = blue_env / "auth.log"
+    log.write_text("\n".join(
+        f"Jan  1 10:00:{i:02d} web1 sshd[1]: Failed password for root from "
+        f"203.0.113.9 port {40000 + i} ssh2" for i in range(6)) + "\n")
+    rc, out = _run(capsys, ["siem", "ingest", str(log), "--kind", "auth", "--source", "auth-cli",
+                            "--host", "10.0.0.5", "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0
+    data = json.loads(out)
+    alert_id = data["result"]["alerts"][0]["id"]
+
+    # combined objective -> red + blue sub-plans, durable campaign
+    rc, out = _run(capsys, ["campaign", "plan", "assess", "and", "harden", "this", "asset",
+                            "--target", "10.0.0.5", "--allow-ip", "10.0.0.0/24",
+                            "--no-llm", "--json"])
+    assert rc == 0
+    plan = json.loads(out)
+    assert plan["mode"] == "combined" and plan["campaign_id"]
+    doms = [s["domain"] for s in plan["subplans"]]
+    assert "red" in doms and "blue" in doms
+    cid = plan["campaign_id"]
+
+    # a verified finding with no rule appears -> replan adds a purple sub-plan
+    ctx = build_runtime(Settings(), Scope(allowed_ips=["10.0.0.0/24"]))
+    ctx.store.add_finding("A-cli", {
+        "asset": "10.0.0.5", "title": "Obfuscated payload detected",
+        "severity": "high", "status": "verified"})
+    ctx.store.close()
+    rc, out = _run(capsys, ["campaign", "replan", cid, "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0
+    replanned = json.loads(out)
+    assert any(c["action"] == "add_subplan" and c["domain"] == "purple"
+               for c in replanned.get("replan_changes") or [])
+
+    rc, out = _run(capsys, ["campaign", "show", cid, "--json"])
+    assert rc == 0 and json.loads(out)["mode"] == "combined"
+    rc, out = _run(capsys, ["campaign", "list", "--json"])
+    assert rc == 0 and any(c["id"] == cid for c in json.loads(out))
+
+    # unified run: blue triage of the live alert, governed defender loop
+    rc, out = _run(capsys, ["campaign", "run", "triage", "this", "alert",
+                            "--alert-id", alert_id, "--no-llm", "--max-rounds", "1",
+                            "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0
+    run = json.loads(out)
+    assert run["ok"] is True and run["mode"] == "blue"
+    assert run["rounds"][0]["results"][0]["domain"] == "blue"
+
+    # out-of-scope target refused deterministically
+    rc, out = _run(capsys, ["campaign", "run", "pentest", "this", "target",
+                            "--target", "198.51.100.9", "--allow-ip", "10.0.0.0/24",
+                            "--no-llm", "--json"])
+    assert rc == 1
+    oos = json.loads(out)
+    assert oos.get("out_of_scope") is True
+    assert oos.get("message") == "out of scope, no action taken"
+
+    # KPIs surface (after one purple validation run)
+    rc, out = _run(capsys, ["purple", "simulate", "T1110", "--asset", "10.0.0.5",
+                            "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0 and json.loads(out)["detected"] is True
+    rc, out = _run(capsys, ["kpis", "--allow-ip", "10.0.0.0/24", "--json"])
+    assert rc == 0
+    k = json.loads(out)
+    assert k["alerts_total"] >= 1 and "mttr_by_tier" in k
+    assert "red_to_blue_feedback" in k and k["rule_totals"]["purple_tests"] >= 1
+    rc, out = _run(capsys, ["kpis", "--allow-ip", "10.0.0.0/24"])
+    assert rc == 0 and "MTTD" in out and "red->blue feedback" in out
 
 
 def test_cli_patch_suggest_and_list(blue_env, capsys):

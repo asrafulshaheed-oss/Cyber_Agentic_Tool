@@ -1,0 +1,14 @@
+title: Suspicious Systemd Service or Unit Modification
+id: sigma-systemd-persist-001
+description: A new or modified systemd unit/service was created for persistence.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: service_modify
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1543

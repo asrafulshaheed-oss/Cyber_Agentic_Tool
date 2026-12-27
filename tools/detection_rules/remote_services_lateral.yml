@@ -1,0 +1,15 @@
+title: Lateral Movement via Remote Service Login
+id: sigma-lateral-remote-service-001
+description: A successful remote service login (SSH/SMB/RDP/WinRM) indicating lateral movement.
+level: high
+logsource:
+  category: authentication
+detection:
+  selection:
+    category: authentication
+    action: remote_login
+    outcome: success
+  condition: selection
+tags:
+  - attack.lateral_movement
+  - attack.t1021

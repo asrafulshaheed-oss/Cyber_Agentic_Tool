@@ -1,0 +1,20 @@
+title: Account Manipulation - Privilege Group or Authorized Keys Change
+id: sigma-account-manip-001
+description: An account was added to a privileged group or SSH authorized_keys was modified.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "usermod -aG sudo"
+      - "usermod -aG wheel"
+      - "gpasswd -a"
+      - ".ssh/authorized_keys"
+      - "passwd -l"
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1098

@@ -208,16 +208,24 @@ tags:
   - attack.persistence
   - attack.t1136
 """),
-    ("cron_persistence.yml", """title: Cron Scheduled Command
+    ("cron_persistence.yml", """title: Suspicious Cron Persistence Command
 id: sigma-cron-001
-description: A cron job executed a command (possible persistence).
-level: low
+description: A cron job executed a suspicious download/execute or obfuscated command (possible persistence).
+level: high
 logsource:
   category: process
 detection:
   selection:
     category: process
     action: cron
+    message|contains:
+      - "curl "
+      - "wget "
+      - "| sh"
+      - "| bash"
+      - "/dev/tcp/"
+      - "base64 -d"
+      - "chmod +x"
   condition: selection
 tags:
   - attack.persistence
@@ -302,6 +310,259 @@ tags:
   - attack.defense_evasion
   - attack.t1562
 """),
+    ("remote_services_lateral.yml", """title: Lateral Movement via Remote Service Login
+id: sigma-lateral-remote-service-001
+description: A successful remote service login (SSH/SMB/RDP/WinRM) indicating lateral movement.
+level: high
+logsource:
+  category: authentication
+detection:
+  selection:
+    category: authentication
+    action: remote_login
+    outcome: success
+  condition: selection
+tags:
+  - attack.lateral_movement
+  - attack.t1021
+"""),
+    ("exfil_over_c2.yml", """title: Data Exfiltration Over C2 Channel
+id: sigma-exfil-c2-001
+description: Large outbound data transfer over an existing command-and-control channel.
+level: high
+logsource:
+  category: network
+detection:
+  selection:
+    category: network
+    action: data_transfer
+    direction: outbound
+    bytes_out|gte: 5000000
+  condition: selection
+tags:
+  - attack.exfiltration
+  - attack.t1041
+"""),
+    ("exfil_alt_protocol.yml", """title: Exfiltration Over Alternative Protocol
+id: sigma-exfil-alt-proto-001
+description: Outbound transfer over an alternative protocol (DNS/ICMP/FTP/SMTP) used for exfiltration.
+level: high
+logsource:
+  category: network
+detection:
+  selection:
+    category: network
+    action: alt_protocol_transfer
+    protocol|contains:
+      - dns
+      - icmp
+      - ftp
+      - smtp
+  condition: selection
+tags:
+  - attack.exfiltration
+  - attack.t1048
+"""),
+    ("ingress_tool_transfer.yml", """title: Ingress Tool Transfer via Download Utility
+id: sigma-ingress-tool-001
+description: A download utility fetched a remote payload/tool into a staging path.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "wget http"
+      - "curl -o /tmp/"
+      - "curl -s http"
+      - "chmod +x /tmp/"
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.t1105
+"""),
+    ("systemd_service_persistence.yml", """title: Suspicious Systemd Service or Unit Modification
+id: sigma-systemd-persist-001
+description: A new or modified systemd unit/service was created for persistence.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: service_modify
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1543
+"""),
+    ("autostart_persistence.yml", """title: Boot or Logon Autostart Modification
+id: sigma-autostart-persist-001
+description: Modification of boot/logon autostart files (rc.local, profile.d, shell rc files).
+level: high
+logsource:
+  category: file
+detection:
+  selection:
+    category: file
+    action: file_write
+    message|contains:
+      - "/etc/rc.local"
+      - "/etc/profile.d/"
+      - ".bashrc"
+      - ".profile"
+      - "cron.d/"
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1547
+"""),
+    ("account_manipulation.yml", """title: Account Manipulation - Privilege Group or Authorized Keys Change
+id: sigma-account-manip-001
+description: An account was added to a privileged group or SSH authorized_keys was modified.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "usermod -aG sudo"
+      - "usermod -aG wheel"
+      - "gpasswd -a"
+      - ".ssh/authorized_keys"
+      - "passwd -l"
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1098
+"""),
+    ("unsecured_credentials.yml", """title: Access to Unsecured Credentials
+id: sigma-unsecured-creds-001
+description: A process accessed secrets stored in files, environment or history.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - ".ssh/id_rsa"
+      - ".aws/credentials"
+      - ".netrc"
+      - "env | grep -i"
+      - "cat .env"
+      - "/proc/self/environ"
+  condition: selection
+tags:
+  - attack.credential_access
+  - attack.t1552
+"""),
+    ("inhibit_recovery.yml", """title: Inhibit System Recovery - Backup or Shadow Copy Deletion
+id: sigma-inhibit-recovery-001
+description: Deletion of backups or shadow copies to prevent system recovery.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "vssadmin delete shadows"
+      - "wbadmin delete catalog"
+      - "rm -rf /var/backups"
+      - "rm -rf /backup"
+      - "btrfs subvolume delete"
+  condition: selection
+tags:
+  - attack.impact
+  - attack.t1490
+"""),
+    ("permission_modification.yml", """title: File Permission Modification to World-Writable or Setuid
+id: sigma-perm-mod-001
+description: chmod/chown granting world-writable or setuid privileges (privilege escalation/defense evasion).
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "chmod 777"
+      - "chmod -R 777"
+      - "chmod u+s"
+      - "chmod 4755"
+      - "chmod +s"
+      - "chown root:root /tmp/"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.t1222
+"""),
+    ("session_cookie_theft.yml", """title: Web Session Cookie File Access
+id: sigma-cookie-theft-001
+description: A process accessed browser or application session cookie stores.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "cookies.sqlite"
+      - "Cookies"
+      - "session.cookie"
+      - "document.cookie"
+      - "Login Data"
+  condition: selection
+tags:
+  - attack.credential_access
+  - attack.t1539
+"""),
+    ("account_discovery.yml", """title: Account Discovery via Local Account Enumeration
+id: sigma-account-discovery-001
+description: Enumeration of local accounts (passwd/getent/net user/dsquery).
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "cat /etc/passwd"
+      - "getent passwd"
+      - "net user"
+      - "dsquery user"
+      - "cut -d: -f1 /etc/passwd"
+  condition: selection
+tags:
+  - attack.discovery
+  - attack.t1087
+"""),
+    ("dga_dns_query.yml", """title: DGA-Like Domain Generation Algorithm DNS Query
+id: sigma-dga-dns-001
+description: DNS query for a long, high-entropy alphanumeric label typical of a domain generation algorithm.
+level: medium
+logsource:
+  category: dns
+detection:
+  selection:
+    category: dns
+    action: dns_query
+    message|re: '^[a-z0-9]{20,}\\.[a-z]{2,}'
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.t1568.002
+"""),
 ]
 
 
@@ -378,22 +639,31 @@ class DetectionEngine:
 
     def _sync_starter_rules(self) -> None:
         """Install the starter rule pack into detection_rules once (idempotent)."""
-        try:
-            existing = self.store.list_rules(limit=2000)
-        except Exception:
-            existing = []
-        existing_ids = {str(r.get("id")) for r in existing}
+        existing = self.store.list_rules(limit=2000)
+        existing_by_id = {str(r.get("id")): r for r in existing}
         for fname, text in _STARTER_RULES:
             try:
                 rule = SigmaRule.from_yaml(text, source="starter")
             except Exception:
                 continue
-            if rule.id in existing_ids:
+            row = existing_by_id.get(rule.id)
+            if row is not None:
+                # Keep shipped starter rules current when their definition is
+                # fixed/improved; never overwrite operator or auto-generated rules.
+                if (str(row.get("source") or "") == "starter"
+                        and str(row.get("rule_text") or "") != text):
+                    self.store.upsert_rule({
+                        "id": rule.id, "source": "starter", "rule_text": text, "language": "sigma",
+                        "enabled": bool(row.get("enabled", 1)), "mitre_technique": rule.technique,
+                        "severity": rule.severity, "description": rule.description,
+                        "title": rule.title, "auto_generated": False})
                 continue
             self.store.upsert_rule({
                 "id": rule.id, "source": "starter", "rule_text": text, "language": "sigma",
                 "enabled": True, "mitre_technique": rule.technique, "severity": rule.severity,
                 "description": rule.description, "title": rule.title, "auto_generated": False})
+            existing_by_id[rule.id] = {"id": rule.id, "source": "starter", "rule_text": text}
+        existing_ids = set(existing_by_id)
         # Also load any additional YAML files present in the rules dir.
         try:
             if self.rules_dir.is_dir():

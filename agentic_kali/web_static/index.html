@@ -441,6 +441,20 @@
       </div>
       <div class="stat-row" id="soc-cards"></div>
       <div class="card">
+        <h3>Unified planner campaigns <span class="muted small" id="soc-campaign-count"></span></h3>
+        <div class="inline-form">
+          <input class="input compact" id="camp-objective" placeholder="e.g. assess and harden this asset / triage this alert">
+          <input class="input compact" id="camp-targets" placeholder="targets (space/comma separated)">
+          <input class="input compact" id="camp-alert-id" placeholder="alert id (optional)">
+          <input class="input compact" id="camp-incident-id" placeholder="incident id (optional)">
+          <button class="btn-dark" id="btn-camp-plan">Plan</button>
+          <button class="btn" id="btn-camp-run">Run campaign</button>
+          <span class="muted small" id="camp-result"></span>
+        </div>
+        <div id="soc-kpis" class="small"></div>
+        <div id="soc-campaigns" class="small"></div>
+      </div>
+      <div class="card">
         <h3>Autonomy policy &amp; kill switch</h3>
         <div class="inline-form">
           <select class="input compact" id="soc-policy-level">

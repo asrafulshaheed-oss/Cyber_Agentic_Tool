@@ -133,7 +133,7 @@ Cyber is now full-spectrum **red + blue + purple**; ARTEX remains pentest-only a
 - **Telemetry ingestion**: host (auth.log, syslog, auditd, journald, osquery), network (Suricata EVE, Zeek,
   Cyber traffic capture), SIEM (Wazuh JSON/REST, CEF, LEEF, Elastic ECS, CloudTrail read-only) → one
   OCSF-style canonical event schema with MITRE ATT&CK tagging (`detect/`).
-- **Detection engine**: Sigma-style YAML rules (14 starter rules), behavioral baselines, correlation chains
+- **Detection engine**: Sigma-style YAML rules (27 starter rules, every one purple-verified), behavioral baselines, correlation chains
   (brute→success→sudo→outbound, port scan, DNS tunnel, C2 beacon, exfil, multi-source login, file-write
   burst), noisy-OR confidence fusion, auto-generated rules from verified red findings.
 - **Shared red+blue graph**: alerts/detections/incidents live in the same SQLite store and asset graph as
@@ -148,6 +148,12 @@ Cyber is now full-spectrum **red + blue + purple**; ARTEX remains pentest-only a
   forensics/response/compliance agents, compliance mapping (guidance only).
 - **Defender planner**: same validated-intent pipeline as the red planner with scope checks, bypass-key
   stripping, deterministic fallback and durable intents.
+- **Unified Chief Security Planner**: one top-level planner classifying objectives into red / blue /
+  combined / purple sub-plans, cross-informing through the shared graph, durable campaigns, closed-loop
+  replan (verified finding without rule → purple validation; alert on vulnerable asset → escalated
+  triage), and `UnifiedLoop` parallel red+blue siblings under one shared budget with failure isolation.
+- **Cross-session continuity + real KPIs**: target-isolated prior-session context + session memory notes;
+  MTTD, MTTR per risk tier, per-rule purple/triage TP-FP, and red→blue feedback rate surfaced in CLI/SOC UI.
 - **Purple team + remediation**: safe synthetic adversary emulation, red-finding scenario verification,
   MITRE coverage matrix (`docs/DEFENSE_COVERAGE.md`), patch/config/dependency diffs with CVE/CVSS and
   staging-only apply (never auto-applied to production).

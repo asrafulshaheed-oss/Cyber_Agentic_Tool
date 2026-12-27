@@ -1,0 +1,16 @@
+title: Data Exfiltration Over C2 Channel
+id: sigma-exfil-c2-001
+description: Large outbound data transfer over an existing command-and-control channel.
+level: high
+logsource:
+  category: network
+detection:
+  selection:
+    category: network
+    action: data_transfer
+    direction: outbound
+    bytes_out|gte: 5000000
+  condition: selection
+tags:
+  - attack.exfiltration
+  - attack.t1041

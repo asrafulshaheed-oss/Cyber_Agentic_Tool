@@ -51,3 +51,70 @@ def test_collect_run_metrics_measures_real_outcomes(tmp_path):
     assert m["recoveries"] == 2
     assert m["wall_clock_s"] >= 0
     st.close()
+
+
+def test_collect_blue_kpis_mttd_mttr_rule_tp_fp_and_red_blue_feedback(tmp_path):
+    import json
+
+    from agentic_kali.metrics import collect_blue_kpis
+
+    st = Store(tmp_path / "kpis.db")
+    now = time.time()
+    # Event 12s before the alert it triggers -> MTTD ~= 12s.
+    st.add_events([{"id": "E-kpi-1", "source_id": "auth", "ts": now - 12.0,
+                    "category": "authentication", "action": "ssh_failed",
+                    "severity": "medium", "asset": "10.0.0.5", "host": "10.0.0.5",
+                    "raw_preview": "Failed password", "message": "Failed password",
+                    "in_scope": 1, "technique": "T1110"}])
+    inc_tp = st.create_incident({"title": "real brute force", "asset": "10.0.0.5",
+                                 "status": "investigating", "severity": "high"})
+    inc_fp = st.create_incident({"title": "benign scan", "asset": "10.0.0.5",
+                                 "status": "false_positive", "severity": "low"})
+    st.add_alert({"id": "AL-kpi-tp", "title": "SSH brute force", "asset": "10.0.0.5",
+                  "status": "new", "severity": "high", "rule_id": "sigma-ssh-bruteforce-001",
+                  "confidence": 0.9, "incident_id": inc_tp, "event_ids": ["E-kpi-1"],
+                  "mitre_technique": "T1110"})
+    st.add_alert({"id": "AL-kpi-fp", "title": "Weak signal", "asset": "10.0.0.5",
+                  "status": "new", "severity": "low", "rule_id": "rule-weak",
+                  "confidence": 0.6, "incident_id": inc_fp, "event_ids": ["E-kpi-1"]})
+    # Purple-team evidence: one verified detection, one missed rule.
+    st.add_evidence("", "purple_test", "T1110@10.0.0.5", json.dumps(
+        {"technique": "T1110", "asset": "10.0.0.5", "detected": True,
+         "rule_ids": ["sigma-ssh-bruteforce-001"]}))
+    st.add_evidence("", "purple_test", "T1110@10.0.0.5", json.dumps(
+        {"technique": "T1110", "asset": "10.0.0.5", "detected": False,
+         "rule_ids": ["rule-weak"]}))
+    # Response actions: 2s in SAFE tier, 5s in CAUTION tier.
+    st.add_response_action({"id": "RA-safe", "action": "notify_user", "target": "10.0.0.5",
+                            "risk_class": "SAFE", "outcome": "verified",
+                            "executed_at": now + 2.0, "verified": True})
+    st.add_response_action({"id": "RA-caution", "action": "isolate_host", "target": "10.0.0.5",
+                            "risk_class": "CAUTION", "outcome": "executed",
+                            "executed_at": now + 5.0})
+    # Red finding on 10.0.0.5 has a later blue alert on the same asset;
+    # finding on 10.0.0.9 has none (feedback rate 1/2).
+    st.add_finding("A-1", {"asset": "10.0.0.5", "title": "SQLi", "severity": "high",
+                           "status": "verified"})
+    st.add_finding("A-2", {"asset": "10.0.0.9", "title": "XSS", "severity": "medium",
+                           "status": "suspected"})
+    kpi = collect_blue_kpis(st)
+    assert kpi["alerts_total"] == 2 and kpi["incidents_total"] == 2
+    assert kpi["mttd"]["samples"] == 2
+    assert 10.0 <= kpi["mttd"]["mean_s"] <= 20.0
+    safe = kpi["mttr_by_tier"]["SAFE"]
+    assert safe["verified"] == 1 and 1.0 <= safe["mean_s"] <= 3.0
+    caution = kpi["mttr_by_tier"]["CAUTION"]
+    assert caution["executed"] == 1 and 4.0 <= caution["mean_s"] <= 6.0
+    good = kpi["rules"]["sigma-ssh-bruteforce-001"]
+    assert good["true_positive"] == 1 and good["false_positive"] == 0
+    assert good["triage_precision"] == 1.0
+    assert good["purple_tests"] == 1 and good["purple_detection_rate"] == 1.0
+    weak = kpi["rules"]["rule-weak"]
+    assert weak["false_positive"] == 1 and weak["triage_precision"] == 0.0
+    assert weak["purple_detected"] == 0 and weak["purple_missed"] == 1
+    assert kpi["rule_totals"]["alerts_true_positive"] == 1
+    assert kpi["rule_totals"]["alerts_false_positive"] == 1
+    fb = kpi["red_to_blue_feedback"]
+    assert fb["findings_total"] == 2 and fb["findings_with_later_alert"] == 1
+    assert fb["feedback_rate"] == 0.5
+    st.close()

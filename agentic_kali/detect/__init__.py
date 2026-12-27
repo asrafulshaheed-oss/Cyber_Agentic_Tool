@@ -7,13 +7,13 @@ from .connectors import (fetch_wazuh_alerts, ingest_file, ingest_lines, ingest_t
                          parse_traffic_exchange, parse_wazuh_alert, parse_zeek_log)
 from .engine import DetectionEngine, fuse_confidence, link_finding_to_blue
 from .mitre import TECHNIQUES, coverage_table, map_rule_to_attack, normalize_technique
-from .schema import canonical_event, normalize_severity, parse_timestamp
+from .schema import canonical_event, event_dedupe_id, normalize_severity, parse_timestamp
 from .scope import ScopeResolver
 from .sigma import SigmaRule, eval_condition, parse_sigma_yaml
 
 __all__ = [
     "DetectionEngine", "ScopeResolver", "SigmaRule", "parse_sigma_yaml",
-    "eval_condition", "canonical_event", "normalize_severity", "parse_timestamp",
+    "eval_condition", "canonical_event", "event_dedupe_id", "normalize_severity", "parse_timestamp",
     "TECHNIQUES", "coverage_table", "map_rule_to_attack", "normalize_technique",
     "fuse_confidence", "link_finding_to_blue",
     "ingest_file", "ingest_lines", "ingest_traffic", "parse_record",

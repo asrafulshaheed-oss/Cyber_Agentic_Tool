@@ -272,3 +272,23 @@ def test_defender_loop_uses_validated_llm_intent(env):
     # no bypass took effect: under default observe-only posture notify is proposed only
     assert all(a["outcome"] != "executed" for a in st.list_response_actions()
                if a["action"] == "notify_user")
+    # a governed proposal is a handled intent, not a failed step
+    assert all(s["ok"] for s in notify_steps)
+    assert all(s["result"].get("outcome") == "proposed" for s in notify_steps)
+
+
+def test_planner_token_budget_reads_setting_and_avoids_truncation(env, monkeypatch):
+    st, ctx, scope, eng, ex, mgr = env
+    from agentic_kali.config import Settings
+    assert DefenderPlanner(st, None).max_tokens >= 3000
+    monkeypatch.setenv("AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS", "4096")
+    ctx.settings = Settings()
+    p = DefenderPlanner.from_context(st, ctx, scope=scope)
+    assert p.max_tokens == 4096
+    # A truncated JSON reply must fall back deterministically, never crash.
+    truncated = '{"reasoning": "x", "intents": [{"kind": "notify", "target": "10.0.0.5", "objective": "y'
+    p2 = DefenderPlanner(st, _FakeRouter(truncated), scope=scope, mode="auto")
+    det = [{"kind": "investigate", "target": "10.0.0.5", "objective": "inv", "priority": 1,
+            "payload": {"incident_id": "INC-x"}}]
+    dec = asyncio.run(p2.propose({"asset": "10.0.0.5", "incident": {"id": "INC-x"}}, det))
+    assert dec.source == "deterministic" and dec.intents == det

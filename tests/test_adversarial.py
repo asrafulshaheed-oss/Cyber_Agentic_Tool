@@ -107,6 +107,49 @@ def test_adversarial_rlimit_backend_still_confined_via_landlock_and_seccomp(tmp_
     _run(main())
 
 
+def test_adversarial_rlimit_without_landlock_refuses_to_run(tmp_path, monkeypatch):
+    """Degraded tier must refuse to execute when filesystem containment is
+    unavailable rather than running with a false sense of protection."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    outside = tmp_path / f"escape-noll-{uuid.uuid4().hex[:8]}.txt"
+    monkeypatch.setattr(landlock, "available", lambda: False)
+
+    async def main():
+        r = SandboxRunner(runs_root=runs, backend="rlimit")
+        ws = r.create_workspace("no-landlock")
+        res = await r.run(["bash", "-c", f"echo bad > {outside}; echo RAN"],
+                          workspace=ws, timeout=10, network=False)
+        assert res.exit_code == -1
+        assert res.degraded is True and res.isolation == "degraded"
+        assert "refusing to run" in res.error
+        assert "RAN" not in res.stdout
+        assert not outside.exists()
+    _run(main())
+
+
+def test_adversarial_rlimit_layer_install_failure_refuses(tmp_path, monkeypatch):
+    """If Landlock is advertised but fails at child setup, the target must
+    never execute unconfined."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    outside = tmp_path / f"escape-fail-{uuid.uuid4().hex[:8]}.txt"
+    monkeypatch.setattr(landlock, "available", lambda: True)
+    monkeypatch.setattr(landlock, "apply_landlock", lambda *a, **kw: False)
+
+    async def main():
+        r = SandboxRunner(runs_root=runs, backend="rlimit")
+        ws = r.create_workspace("ll-fail")
+        res = await r.run(["bash", "-c", f"echo bad > {outside}; echo RAN"],
+                          workspace=ws, timeout=10, network=False)
+        assert res.exit_code == -1
+        assert res.degraded is True and res.isolation == "degraded"
+        assert "refusing to run" in res.error and "landlock" in res.error
+        assert "RAN" not in res.stdout
+        assert not outside.exists()
+    _run(main())
+
+
 def test_adversarial_child_eperm_does_not_downgrade_backend(tmp_path):
     """A sandboxed child failing with EPERM must never trigger backend fallback."""
     runs = tmp_path / "runs"

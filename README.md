@@ -1,7 +1,7 @@
 # Cyber Agent — Agentic Tool for Linux
 
 **An autonomous, multi-agent cybersecurity assistant with an ARTEX-style browser GUI.**
-Runs on **any Linux distribution** — Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, … (Kali tools are auto-detected when present, and every distro gets package-manager-aware install plans). Clean-room Python, stdlib-first — no Docker, no GPU required.
+Runs on **any Linux distribution** — Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Alpine, Mint, Parrot, … (Kali tools are auto-detected when present, and every distro gets package-manager-aware install plans). Clean-room Python, stdlib-first — no Docker, no GPU required.
 
 - **Closed-loop autonomous planner** — durable todolist, typed intents, exploration + asset graphs, budgets, approvals, crash resume (`planner_loop.py`).
 - **Native sandbox (no Docker)** — `bwrap` → `firejail` → `unshare` → `rlimit`, read-only root, hidden home, per-run scratch, cap-drop, no network by default, no off switch.
@@ -374,7 +374,7 @@ instead of a one-shot DAG. The legacy fixed-DAG pipeline is still available with
   and the planner reuses parameters from prior assessments' asset graph before rediscovering them.
 - **LLM Chief Planner** (optional, `agentic_kali/chief_planner.py`): when a healthy non-mock model exists
   (`AGENTIC_KALI_LLM_PLANNER=auto|on|off`, default `auto`; `AGENTIC_KALI_LLM_PLANNER_TIMEOUT=20`;
-  `AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS=6`) it reads a compact untrusted-framed snapshot and proposes typed
+  `AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS=6`; `AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS=3000`) it reads a compact untrusted-framed snapshot and proposes typed
   intents. Independent deterministic validation drops unknown kinds, out-of-scope targets, unknown finding
   IDs, malformed payloads and any approval/privilege-bypass keys (`approved`, `sudo`, `bypass_scope`,
   `skip_sandbox`, `password`, ...). Mandatory deterministic lifecycle intents are always kept, deterministic
@@ -450,7 +450,7 @@ Every tool need is resolved deterministically (rung logged as audit + `tool_reso
    operator's TTY inherited so **sudo itself** prompts. The agent never reads, captures, stores,
    logs or transmits the password (no `-S`, no stdin pipe). Without a TTY this rung is skipped.
 4. **T3 — package manager search**: `apt-cache search` / `dnf search` / `pacman -Ss` /
-   `zypper search` (read-only, no root). Candidates are shown; installation happens only after
+   `zypper search` / `apk search -v` (read-only, no root). Candidates are shown; installation happens only after
    explicit confirmation and goes through the same risk classifier + native sudo gate.
 5. **T4 — unavailable**: reported to the user/task log; the planner consults
    `tools/capabilities.json` and substitutes an alternative tool or internal technique.
@@ -521,10 +521,13 @@ MITRE coverage table: **`docs/DEFENSE_COVERAGE.md`**; response risk-tier table:
   Cyber's own captured HTTP exchanges. Events are deduplicated and idempotent on re-ingest.
 - **Detection engine (`detect/engine.py`, `detect/sigma.py`)** — stdlib Sigma-style YAML parser/evaluator
   (field modifiers `contains|startswith|endswith|re|exists|cidr|gt/gte/lt/lte|base64|all|windash`,
-  boolean conditions, `1 of`/`all of`, `count(...) by ... >= N` aggregation). 14 starter rules in
+  boolean conditions, `1 of`/`all of`, `count(...) by ... >= N` aggregation). **27 starter rules** in
   `tools/detection_rules/` cover brute force, valid accounts, sudo, reverse shell, credential access,
   web exploitation, scanning, DNS tunneling, C2 beacon, account creation, cron persistence, log tampering,
-  ransomware extension and cloud control-plane abuse. Plus: per-host/per-user behavioral baselines
+  ransomware extension, cloud control-plane abuse, lateral remote-service login, exfil over C2, exfil over
+  alternative protocol, ingress tool transfer, systemd persistence, autostart persistence, account
+  manipulation, unsecured credentials, recovery inhibition, permission modification, session-cookie theft and
+  local account discovery. Plus: per-host/per-user behavioral baselines
   (login hours, new process/destination, DGA DNS, new sudo users), correlation chains
   (brute force → success → sudo → outbound, port scan, DNS tunneling, C2 beacon regularity, exfil volume,
   multi-source logins, file-write burst), noisy-OR **confidence fusion** (a single weak signal never
@@ -568,7 +571,32 @@ MITRE coverage table: **`docs/DEFENSE_COVERAGE.md`**; response risk-tier table:
   in an explicitly supplied staging directory, production is refused.
 - **Purple team (`respond/purple.py`)** — safe synthetic adversary emulation per MITRE technique,
   red-finding → auto rule → simulated event → verify blue detection fired, and a coverage matrix backed
-  by stored `purple_test` evidence (`docs/DEFENSE_COVERAGE.md`).
+  by stored `purple_test` evidence (`docs/DEFENSE_COVERAGE.md`). Every rule ships with a passing purple
+  simulation: **27/46 catalogued techniques have a rule and 27/27 are purple-verified**, regenerated from the
+  real harness with `scripts/generate_defense_coverage.py` (latest outcome also persisted in the
+  `coverage_matrix` table).
+- **Unified Chief Security Planner (`unified_planner.py`)** — one top-level planner over the existing red
+  (`chief_planner.py`) and blue (`defender_planner.py`) domain sub-planners. It classifies an objective
+  into red-only (`pentest this target`), blue-only (`triage this alert`, `monitor this environment`),
+  combined (`assess and harden this asset` → offensive assessment + detection-coverage review) or purple
+  (`validate detection coverage`), decomposes it into typed sub-plans, and cross-informs both sides through
+  the shared asset graph (a verified finding on an asset escalates alerts on that asset; live alerts raise
+  assessment priority). Campaign state is durable (`campaigns` table). The LLM is advisory only: the same
+  provider-health check, untrusted-data snapshot framing, deterministic validation (authorized targets only,
+  allowed domain/task names, bypass-key stripping, clamp) and transparent fallback as the other planners.
+  **Closed loop:** after each worker round the planner re-reads the graph (`replan`); a verified finding
+  with no detection rule adds a purple `rule_from_finding` sub-plan, a new in-scope alert adds/boosts a blue
+  triage sub-plan, and every change is recorded in `replan_changes` + the audit ledger.
+- **Concurrent campaign execution (`UnifiedLoop`)** — red and blue sub-plans run as parallel siblings under
+  one shared campaign budget (wall-clock deadline/tokens/turns), with per-sibling failure isolation (one
+  failing or exhausting never cancels the other) and a replan between rounds. See `docs/PLANNER_ARCHITECTURE.md`.
+- **Cross-session continuity (`continuity.py`)** — prior findings, alerts, incidents, assets, purple coverage
+  and memory for a target are loaded into each new campaign (strictly target-isolated, marked untrusted) and
+  each red assessment persists a compact redacted session note so the next run starts from prior knowledge.
+- **Blue-team + purple KPIs (`metrics.collect_blue_kpis`)** — MTTD (alert time − earliest triggering event),
+  MTTR per risk tier (SAFE/CAUTION/DESTRUCTIVE), per-rule true/false positives from purple tests and real
+  triage outcomes (an alert or its incident marked `false_positive`), and the red→blue feedback rate (red
+  findings on an asset followed by a blue alert on the same asset). Surfaced by `kpis` CLI and the SOC view.
 
 ### WebUI autonomy API (usable from scripts)
 Mutating calls require `X-Requested-With: agentic-kali`.
@@ -585,6 +613,8 @@ Mutating calls require `X-Requested-With: agentic-kali`.
 | `GET /api/extensions`, `POST /api/memory`, `POST /api/memory/compact` | Skills/MCP/plugins/memory |
 | `GET /api/soc/overview`, `/api/soc/events`, `/api/soc/alerts`, `/api/soc/incidents`, `/api/soc/incidents/<id>`, `/api/soc/board` | SOC overview, SIEM search, alerts, incident board/detail (timeline, plan, compliance) |
 | `GET /api/soc/rules`, `/api/soc/coverage`, `/api/soc/telemetry`, `/api/soc/policy`, `/api/soc/audit`, `/api/soc/actions`, `/api/soc/patches`, `/api/soc/response/plan` | Rules, purple coverage, telemetry health, autonomy policies, audit chain, response actions, patches, response plan |
+| `GET /api/soc/kpis`, `/api/campaigns`, `/api/campaigns/<id>` | Blue-team/purple KPIs, durable campaign list/detail |
+| `POST /api/campaigns/plan`, `/api/campaigns/run`, `/api/campaigns/replan` | Unified planner classify/decompose, run red+blue siblings closed loop, replan from fresh graph state |
 | `POST /api/soc/ingest`, `/api/soc/rules`, `/api/soc/incidents/<id>/transition`, `/api/soc/defend` | Ingest telemetry, add/test/toggle rules, incident lifecycle actions, run defender loop |
 | `POST /api/soc/response/execute`, `/api/soc/response/approve`, `/api/soc/response/rollback`, `/api/soc/policy`, `/api/soc/killswitch`, `/api/soc/purple/simulate`, `/api/soc/patch/suggest` | Governed response execute/approve/rollback, autonomy policy, kill switch, purple simulation, patch suggestion |
 
@@ -593,7 +623,9 @@ The sidebar **SOC / Blue Team** view exposes the live overview cards, autonomy p
 switch, telemetry ingestion box + source health, Sigma rule manager (list/add/test/toggle), alert list
 with **Defend** (runs the defender planner loop), incident board + detail (attack timeline, response plan,
 compliance mapping), response actions with Approve/Deny/Rollback, purple-team coverage + simulate form,
-and the append-only audit ledger.
+the append-only audit ledger, and a **Unified planner campaigns** panel (objective/targets/alert/incident →
+Plan / Run campaign, durable campaign list with per-subplan status and Replan) with the **KPI strip**
+(MTTD, MTTR per tier, rule TP/FP, red→blue feedback rate).
 
 ## What the web assessment engine finds
 
@@ -655,6 +687,12 @@ python3 cyber-agent.py respond catalog|plan [--alert A|--incident I]|execute <ac
 python3 cyber-agent.py purple simulate <Txxxx> --asset A | purple scenario <finding-id> | purple coverage [--markdown] | purple write-doc
 python3 cyber-agent.py patch suggest <finding-id> | patch list | patch apply-staging <patch-id> --staging-dir DIR [--test-cmd ...] | patch tag <finding-id>
 python3 cyber-agent.py defend "triage this alert" [--alert A|--incident I] [--no-llm] [--max-turns N]
+
+# Unified Red+Blue+Purple planner, campaigns, continuity and KPIs
+python3 cyber-agent.py campaign plan "assess and harden this asset" --target A [--alert-id AL] [--incident-id I] [--no-llm] [--json]
+python3 cyber-agent.py campaign run  "assess and harden this asset" --target A [--max-wall-s S] [--max-rounds N] [--no-llm] [--json]
+python3 cyber-agent.py campaign list | campaign show <campaign-id> | campaign replan <campaign-id>
+python3 cyber-agent.py kpis [--json]
 ```
 
 Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALLEL`, `AGENTIC_KALI_SCAN_RATE`,
@@ -675,13 +713,18 @@ models_gateway.py             mock/local/cloud/Colab providers (openai / respons
 research.py                   OpenCode-style websearch/webfetch providers (cache, failover, untrusted framing)
 security.py                   ScopeManager, PolicyEngine, PrivilegeGuard, secret redaction, untrusted frames
 search_tools.py               workspace read/write/edit/glob/grep (confined) + GUI editor + gated shell
-store.py                      SQLite WAL schema v4: assessments, tasks, findings (lifecycle), evidence + links,
+store.py                      SQLite WAL schema v5: assessments, tasks, findings (lifecycle), evidence + links,
                               graph_nodes/edges, assets, todolist, intents, traces (+FTS5), blobs, exchanges,
                               approvals, budgets, auth_sessions, memory, tools, research, sessions, usage, audit
                               + blue_state.py mixin: telemetry_sources, events, detections, alerts,
                               detection_rules, incidents, incident_events, incident_timeline, response_actions,
                               append-only hash-chained audit_log, autonomy_policies, system_flags,
-                              defensive_denies
+                              defensive_denies, campaigns, coverage_matrix
+unified_planner.py            top-level Chief Security Planner: classify/decompose red+blue+purple sub-plans,
+                              deterministic validation + LLM fallback, durable campaigns, closed-loop replan,
+                              UnifiedLoop (parallel siblings, one shared budget, failure isolation)
+continuity.py                 cross-session session_context + remember_session (target-isolated, untrusted)
+chief_planner.py              offensive advisory planner + shared provider_ready() probe
 detect/                       blue-team SIEM: canonical OCSF-style event schema, connectors (auth/syslog/
                               auditd/journald/osquery/Suricata/Zeek/CEF/LEEF/Wazuh/ECS/CloudTrail/traffic),
                               Sigma YAML parser+evaluator, MITRE ATT&CK mapping, DetectionEngine (signature,
@@ -692,7 +735,8 @@ respond/                      risk.py (SAFE/CAUTION/DESTRUCTIVE response classif
                               compliance.py, remediation.py (patch suggestions, staging-only apply),
                               purple.py (simulation + MITRE coverage)
 defender_planner.py           DefenderPlanner (advisory LLM + deterministic validation) + DefenderLoop
-tools/detection_rules/        14 starter Sigma-style detection rules mapped to MITRE ATT&CK
+tools/detection_rules/        27 starter Sigma-style detection rules mapped to MITRE ATT&CK
+scripts/generate_defense_coverage.py   regenerates docs/DEFENSE_COVERAGE.md from the real purple harness
 reporting.py                  markdown / HTML / JSON evidence-backed reports (verified-by-default, opt-in suspected/all)
 tools_registry.py / execution.py / installer.py / envdetect.py   tool discovery, argv execution, install plans
 planner_loop.py               closed-loop AutonomousLoop: wake-ups, typed intents, durable todolist/graph/traces,
@@ -710,8 +754,9 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 350 tests, ~80 s (sandbox, egress, traffic, planner, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics, blue-team/SIEM/response/purple/defender)
+python3 -m pytest tests -q                 # full offline suite: 390 tests, ~75 s (sandbox, egress, traffic, planner, unified planner/replan/KPIs, tool ladder, GUI, extensions, adversarial, evidence, memory, metrics, blue-team/SIEM/response/purple/defender)
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
+python3 scripts/generate_defense_coverage.py   # rerun every purple simulation and rewrite docs/DEFENSE_COVERAGE.md
 python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/traces/traffic micro-benchmarks
 ```
 
@@ -725,7 +770,9 @@ defender-loop/SOC-GUI checks). Measured micro-benchmarks (median): cache 2000 op
 
 Blue-team docs: **`docs/BLUE_TEAM.md`** (architecture + operations), **`docs/DEFENSE_COVERAGE.md`**
 (MITRE ATT&CK coverage backed by purple-team tests), **`docs/SECURITY_ARCHITECTURE.md`** (response
-risk-tier table + enforcement layers).
+risk-tier table + enforcement layers). Unified planner / red / purple / status docs:
+**`docs/PLANNER_ARCHITECTURE.md`**, **`docs/RED_TEAM.md`**, **`docs/PURPLE_TEAM.md`**,
+**`docs/IMPLEMENTATION_STATUS.md`**.
 
 ARTEX parity matrix + honest limitations: **`docs/PARITY.md`** and **`docs/ARTEX_PARITY_MATRIX.md`**.
 Gap analysis: **`docs/ARTEX_ARCHITECTURE_GAP_ANALYSIS.md`** and **`docs/ARTEX_CAPABILITY_GAP_MATRIX.md`**.
@@ -751,7 +798,7 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
   (`privilege_gate.py`); `DESTRUCTIVE` is always refused and safe sudo commands use the OS-native
   TTY prompt — the app never captures, stores or logs a sudo password.
 - Web pages, JS and tool output are untrusted data and never override system/permission rules.
-- Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper). Not tested on Windows/macOS.
+- Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Alpine, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper/apk). Not tested on Windows/macOS.
 - Intentional differences from Crush-Colab (LSP/hooks/image attachments, in-flight server switch)
   are listed honestly in `docs/FEATURE_PARITY.md`.
 - ARTEX (AGPL-3.0) screenshots/README and Crush-Colab README were **design references only**; no code was copied.
@@ -770,3 +817,12 @@ Full numbers, DeepSeek latency/token analysis, bug-fix log and verification chec
   requires PID + full sha256 match and is not reversible (restart procedure recorded). Compliance mapping is
   guidance only and does not claim PCI-DSS/ISO/NIST/GDPR certification. A local WAF is never created —
   `rate_limit_source` uses an operator-configured hook or existing governor/WAF config.
+- Unified planner limits: "assess and harden" blue coverage review is advisory (it reports covered/gap
+  techniques and recommendations; it does not auto-author new Sigma rules — only verified red findings
+  auto-generate a rule through the purple scenario). `replan` is deterministic; the LLM cannot add targets,
+  actions, approvals or bypass keys. Campaigns are durable and resumable by replanning, but `campaign run`
+  is an orchestration entry point — the existing `assess`/`planner resume`/`defend` paths remain unchanged.
+  KPI numbers are only computed when the underlying rows exist (no fabricated baselines); MTTD depends on
+  event timestamps from telemetry and MTTR only covers action rows that recorded an `executed_at`. Cross-session
+  memory is a redacted prior-observation note, never treated as verified fact. Purple coverage is 27/46
+  catalogued techniques; the remaining gaps are listed honestly in `docs/DEFENSE_COVERAGE.md`.

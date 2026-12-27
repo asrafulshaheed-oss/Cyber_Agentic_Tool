@@ -1,0 +1,19 @@
+title: Ingress Tool Transfer via Download Utility
+id: sigma-ingress-tool-001
+description: A download utility fetched a remote payload/tool into a staging path.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "wget http"
+      - "curl -o /tmp/"
+      - "curl -s http"
+      - "chmod +x /tmp/"
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.t1105

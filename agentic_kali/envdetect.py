@@ -70,7 +70,12 @@ class SuseAdapter(DistroAdapter):
     family, package_manager = "suse", "zypper"
 
 
-_ADAPTERS = {"debian": DebianAdapter, "arch": ArchAdapter, "fedora": FedoraAdapter, "suse": SuseAdapter}
+class AlpineAdapter(DistroAdapter):
+    family, package_manager = "alpine", "apk"
+
+
+_ADAPTERS = {"debian": DebianAdapter, "arch": ArchAdapter, "fedora": FedoraAdapter,
+             "suse": SuseAdapter, "alpine": AlpineAdapter}
 
 
 def adapter_for(info: EnvironmentInfo) -> DistroAdapter:
@@ -87,6 +92,8 @@ def _family(distro_id: str, id_like: str) -> str:
         return "fedora"
     if "suse" in ids:
         return "suse"
+    if "alpine" in ids:
+        return "alpine"
     return "generic"
 
 

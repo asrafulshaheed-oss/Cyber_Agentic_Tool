@@ -1,0 +1,20 @@
+title: Account Discovery via Local Account Enumeration
+id: sigma-account-discovery-001
+description: Enumeration of local accounts (passwd/getent/net user/dsquery).
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "cat /etc/passwd"
+      - "getent passwd"
+      - "net user"
+      - "dsquery user"
+      - "cut -d: -f1 /etc/passwd"
+  condition: selection
+tags:
+  - attack.discovery
+  - attack.t1087

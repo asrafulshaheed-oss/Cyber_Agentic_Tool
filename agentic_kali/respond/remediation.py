@@ -54,10 +54,24 @@ def _unified(old: str, new: str, path: str) -> str:
         fromfile=f"a/{path}", tofile=f"b/{path}"))
 
 
+def _param_of(detail: dict) -> str:
+    """Best-effort parameter/field name from a finding's detail payload."""
+    detail = detail if isinstance(detail, dict) else {}
+    for k in ("param", "user_field", "field", "name", "parameter"):
+        v = detail.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    params = detail.get("params")
+    if isinstance(params, (list, tuple)) and params:
+        return str(params[0])
+    return "input"
+
+
 def _kind_of(finding: dict) -> str:
     title = str(finding.get("title") or "")
     detail = finding.get("detail") or {}
-    low = f"{title} {detail.get('param', '')} {detail.get('payload', '')} {detail.get('type', '')}".lower()
+    low = (f"{title} {_param_of(detail)} {detail.get('payload', '')} "
+           f"{detail.get('type', '')}").lower()
     if "sqli" in low or "sql injection" in low or "sql" in low:
         return "sqli"
     if "xss" in low or "cross-site" in low:
@@ -102,7 +116,7 @@ def _detection_yaml(finding: dict, kind: str, tech: str) -> str:
 def _build_patch(finding: dict, kind: str, tech: str) -> dict:
     detail = finding.get("detail") or {}
     url = str(detail.get("url") or finding.get("asset") or "")
-    param = str(detail.get("param") or "input")
+    param = _param_of(detail)
     title = str(finding.get("title") or "finding")
     component = url or title
     if kind == "sqli":

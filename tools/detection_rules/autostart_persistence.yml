@@ -1,0 +1,20 @@
+title: Boot or Logon Autostart Modification
+id: sigma-autostart-persist-001
+description: Modification of boot/logon autostart files (rc.local, profile.d, shell rc files).
+level: high
+logsource:
+  category: file
+detection:
+  selection:
+    category: file
+    action: file_write
+    message|contains:
+      - "/etc/rc.local"
+      - "/etc/profile.d/"
+      - ".bashrc"
+      - ".profile"
+      - "cron.d/"
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.t1547

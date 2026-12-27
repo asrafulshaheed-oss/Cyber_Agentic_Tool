@@ -673,3 +673,41 @@ def test_gui_soc_blue_team_surfaces(gui_server):
     actions = {e["action"] for e in audit["entries"]}
     assert {"alert_created", "response_verified", "response_rolled_back",
             "kill_switch"} & actions
+
+    # ---- unified planner campaigns + blue-team KPIs ----------------------
+    assert "Unified planner campaigns" in html and "soc-kpis" in html
+    code, kpis = _req(base, "GET", "/api/soc/kpis")
+    assert code == 200
+    assert kpis["alerts_total"] >= 1 and kpis["incidents_total"] >= 1
+    assert "mttd" in kpis and "mttr_by_tier" in kpis
+    assert kpis["rule_totals"]["purple_tests"] >= 1
+    assert "red_to_blue_feedback" in kpis
+
+    code, _ = _req(base, "POST", "/api/campaigns/plan",
+                   {"objective": "monitor this environment", "targets": "127.0.0.1"},
+                   header=False)
+    assert code == 403, "campaign mutation routes enforce CSRF"
+
+    code, plan = _req(base, "POST", "/api/campaigns/plan", {
+        "objective": "assess and harden this asset", "targets": "127.0.0.1",
+        "no_llm": True})
+    assert code == 200 and plan["mode"] == "combined" and plan["campaign_id"]
+    doms = [s["domain"] for s in plan["subplans"]]
+    assert "red" in doms and "blue" in doms
+    camp_id = plan["campaign_id"]
+
+    code, replan = _req(base, "POST", "/api/campaigns/replan", {"campaign_id": camp_id})
+    assert code == 200 and "plan" in replan
+
+    code, camps = _req(base, "GET", "/api/campaigns")
+    assert code == 200 and any(c["id"] == camp_id for c in camps["campaigns"])
+    code, shown = _req(base, "GET", "/api/campaigns/" + camp_id)
+    assert code == 200 and shown["id"] == camp_id and shown["mode"] == "combined"
+
+    code, ran = _req(base, "POST", "/api/campaigns/run", {
+        "objective": "triage this alert", "alert_id": alert_id, "no_llm": True,
+        "max_rounds": 1})
+    assert code == 200 and ran["ok"] is True and ran["mode"] == "blue"
+    assert ran["rounds"] and ran["rounds"][0]["results"]
+    assert ran["rounds"][0]["results"][0]["domain"] == "blue"
+    assert ran["kpis"]["alerts_total"] >= 1

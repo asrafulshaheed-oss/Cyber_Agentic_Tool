@@ -64,7 +64,7 @@ that ARTEX does not have). See `docs/ARTEX_PARITY_MATRIX.md` and `docs/PARITY.md
 | Axis | ARTEX | Cyber_Agentic_Tool | Status | Notes |
 |---|---|---|---|---|
 | Telemetry ingestion | — | `detect/connectors.py`: auth/syslog/auditd/journald/osquery/Suricata/Zeek/CEF/LEEF/Wazuh/ECS/CloudTrail/traffic | **Better (Cyber design)** | Canonical OCSF-style schema, idempotent ids |
-| Detection rules | — | Sigma-style YAML parser/evaluator + 14 starter rules + auto rules from verified findings | **Better (Cyber design)** | Subset of Sigma; ATT&CK mapped |
+| Detection rules | — | Sigma-style YAML parser/evaluator + 27 starter rules (all purple-verified) + auto rules from verified findings | **Better (Cyber design)** | Subset of Sigma; ATT&CK mapped |
 | Behavioral + correlation + fusion | — | Baselines, 7 correlation chains, noisy-OR fusion (single weak signal never alerts) | **Better (Cyber design)** | Deterministic, evidence-bound |
 | Incident lifecycle + blue agents | — | Evidence-required state machine, timeline with tier + reversal, triage/investigation/TI/forensics/response/compliance agents | **Better (Cyber design)** | |
 | Governed response | — | SAFE/CAUTION/DESTRUCTIVE classifier, observe-only default, approval queue, rollback, kill switch, hash-chained audit | **Better (Cyber design)** | No-downgrade by urgency; DESTRUCTIVE human-only |

@@ -1,0 +1,20 @@
+title: Web Session Cookie File Access
+id: sigma-cookie-theft-001
+description: A process accessed browser or application session cookie stores.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "cookies.sqlite"
+      - "Cookies"
+      - "session.cookie"
+      - "document.cookie"
+      - "Login Data"
+  condition: selection
+tags:
+  - attack.credential_access
+  - attack.t1539

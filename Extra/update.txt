@@ -10,14 +10,17 @@ then analyze the whole directory  /home/kali/Documents/Project_Security/
 try to understand the both project Artex and Cyber_Agentic_Tool first 
 analyze everything of them and specially read : both README.md for both projects 
 and then work on . Improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/
-improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  according to  ( that I got from professional senior agentic ai tool specialist ) : '/home/kali/Documents/Project_Security/Extra/ --> l.md , n.md , m.md
+improve /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  according to  ( that I got from professional senior agentic ai tool specialist ) : '/home/kali/Documents/Project_Security/Extra/ --> review1.md , review2.md , review3.md , next1.md ,next2.md ,next3.md ,
+try to understand what need to be fixed , what need to be improved , what need to be more capable , what bugs or issues need to be fixed and then work on it 
 these are the prompt , necessary folders are in working directory , try to understand what still need improvements and works on it. 
+you can also check : /home/kali/Documents/Project_Security/Extra/Test.txt
 don't forget to update progress at least every 5 to 10 minutes 
 double check for any bugs or possible issues  before final. 
 
 ask user if you have any doubt. 
 you may need to  update github repo and before that update README.md first : /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/ only 
 before update github repo , update README.md first , then put ( only copy not move ) Extra folder ( with all its files inside)   to /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  directory .  if Extra folder already there , then remove Extra folder from /home/kali/Documents/Project_Security/Cyber_Agentic_Tool/  directory  and then copy it again. 
+copy Test.txt too but replace API key with xxxxxxxxxxxxxxxxxxxxxxx
 but ask the permission of user first .
 
 don't forget to update progress at least every 5 to 10 minutes 

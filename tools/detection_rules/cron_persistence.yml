@@ -1,13 +1,21 @@
-title: Cron Scheduled Command
+title: Suspicious Cron Persistence Command
 id: sigma-cron-001
-description: A cron job executed a command (possible persistence).
-level: low
+description: A cron job executed a suspicious download/execute or obfuscated command (possible persistence).
+level: high
 logsource:
   category: process
 detection:
   selection:
     category: process
     action: cron
+    message|contains:
+      - "curl "
+      - "wget "
+      - "| sh"
+      - "| bash"
+      - "/dev/tcp/"
+      - "base64 -d"
+      - "chmod +x"
   condition: selection
 tags:
   - attack.persistence

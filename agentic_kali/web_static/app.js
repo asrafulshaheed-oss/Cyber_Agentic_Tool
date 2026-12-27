@@ -2849,14 +2849,16 @@ async function doShell() {
 /* ------------------------------ SOC / blue team ------------------------------ */
 async function loadSoc() {
   try {
-    const [overview, alerts, incidents, actions, rules, coverage, audit] = await Promise.all([
+    const [overview, alerts, incidents, actions, rules, coverage, audit, kpis, campaigns] = await Promise.all([
       api('/api/soc/overview'), api('/api/soc/alerts?limit=100'),
       api('/api/soc/incidents?limit=100'), api('/api/soc/actions?limit=100'),
       api('/api/soc/rules'), api('/api/soc/coverage'), api('/api/soc/audit?limit=60'),
+      api('/api/soc/kpis'), api('/api/campaigns?limit=20'),
     ]);
     S.soc = {overview, alerts: alerts.alerts || [], alertCounts: alerts.counts || {},
       incidents: incidents.incidents || [], actions: actions.actions || [],
-      rules: rules.rules || [], coverage, audit};
+      rules: rules.rules || [], coverage, audit, kpis: kpis || {},
+      campaigns: campaigns.campaigns || []};
     renderSoc();
   } catch (e) { toast('Could not load SOC: ' + e.message, true); }
 }
@@ -2880,6 +2882,30 @@ function renderSoc() {
       ['Purple detected', cov.detected_techniques || 0],
     ].map(([k, v]) => `<div class="stat-card"><div class="stat-label">${esc(k)}</div><div class="stat-value">${esc(v)}</div></div>`).join('');
   }
+  const kpiEl = $('#soc-kpis');
+  if (kpiEl) {
+    const k = d.kpis || {};
+    const mttd = k.mttd || {};
+    const mttr = k.mttr_by_tier || {};
+    const fb = k.red_to_blue_feedback || {};
+    const rt = k.rule_totals || {};
+    const tierLine = Object.keys(mttr).map((t) => `${esc(t)}: mean=${esc(mttr[t].mean_s == null ? '-' : mttr[t].mean_s + 's')} verified=${esc(mttr[t].verified || 0)} rolled_back=${esc(mttr[t].rolled_back || 0)}`).join(' · ');
+    kpiEl.innerHTML = `<div><b>KPIs</b> — MTTD mean=${esc(mttd.mean_s == null ? '-' : mttd.mean_s + 's')} (${esc(mttd.samples || 0)} sample(s)) · red→blue feedback=${esc(fb.feedback_rate == null ? '-' : fb.feedback_rate)} (${esc(fb.findings_with_later_alert || 0)}/${esc(fb.findings_total || 0)})</div>` +
+      `<div class="muted">MTTR · ${tierLine || 'no response actions yet'}</div>` +
+      `<div class="muted">Rules ${esc(rt.rules || 0)} · purple tests ${esc(rt.purple_tests || 0)} verified-detected ${esc(rt.purple_detected || 0)} · alert TP ${esc(rt.alerts_true_positive || 0)} / FP ${esc(rt.alerts_false_positive || 0)}</div>`;
+  }
+  const campEl = $('#soc-campaigns');
+  if (campEl) {
+    const camps = d.campaigns || [];
+    campEl.innerHTML = camps.length ? camps.map((c) => {
+      const plan = c.plan || {};
+      const sps = (plan.subplans || []).map((s) => `<span class="muted">${esc(s.domain)}:${esc(s.runner || s.planner || '')}[${esc(s.status || 'pending')}]</span>`).join(' · ');
+      return `<div style="border-bottom:1px solid var(--border);padding:4px 0"><code>${esc(c.id)}</code> <b>${esc(c.mode)}</b> [${esc(c.status)}] ${esc((c.objective || '').slice(0, 90))} <span class="muted">targets=${esc((c.targets || []).join(', ').slice(0, 80))}</span><br>${sps}${(plan.replan_changes || []).length ? ` <span class="muted">replans=${esc((plan.replan_changes || []).length)}</span>` : ''}
+        <button class="btn btn-sm" data-camp-replan="${esc(c.id)}">Replan</button></div>`;
+    }).join('') : '<div class="muted small">No campaigns yet — plan one above (red-only, blue-only or combined).</div>';
+  }
+  const cc = $('#soc-campaign-count');
+  if (cc) cc.textContent = `(${(d.campaigns || []).length})`;
   const ks = $('#soc-kill-state');
   if (ks) ks.textContent = ov.kill_switch ? 'KILL SWITCH ENGAGED (observe-only)' : 'kill switch off';
   const tel = $('#soc-telemetry');
@@ -2973,6 +2999,16 @@ function bindSocUI() {
   const root = $('#view-soc');
   if (!root) return;
   root.addEventListener('click', async (ev) => {
+    const replanBtn = ev.target.closest('[data-camp-replan]');
+    if (replanBtn) {
+      try {
+        const res = await api('/api/campaigns/replan', {method: 'POST', body: {campaign_id: replanBtn.dataset.campReplan}});
+        const ch = ((res.plan || {}).replan_changes || []).length;
+        toast(`Campaign replanned (${ch} cumulative change(s))`);
+        await loadSoc();
+      } catch (e) { toast(e.message, true); }
+      return;
+    }
     const btn = ev.target.closest('[data-soc-action]');
     if (!btn) return;
     const act = btn.dataset.socAction;
@@ -3047,6 +3083,32 @@ function bindSocUI() {
       const res = await api('/api/soc/purple/simulate', {method: 'POST', body: {technique: $('#soc-sim-technique').value, asset: $('#soc-sim-asset').value}});
       const out = $('#soc-sim-result');
       if (out) out.textContent = res.out_of_scope ? (res.message || 'out of scope') : `detected=${res.detected} observed=${res.observed} alerts=${(res.alert_ids || []).join(',')}`;
+      await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  const campBody = () => ({
+    objective: $('#camp-objective').value,
+    targets: $('#camp-targets').value,
+    alert_id: $('#camp-alert-id').value,
+    incident_id: $('#camp-incident-id').value,
+    no_llm: true,
+  });
+  bind('#btn-camp-plan', async () => {
+    try {
+      const res = await api('/api/campaigns/plan', {method: 'POST', body: campBody()});
+      const out = $('#camp-result');
+      if (out) out.textContent = `campaign ${res.campaign_id} mode=${res.mode} source=${res.source} subplans=${(res.subplans || []).length}`;
+      toast(`Campaign planned: ${res.mode} (${(res.subplans || []).length} sub-plan(s))`);
+      await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-camp-run', async () => {
+    try {
+      toast('Running unified campaign…');
+      const res = await api('/api/campaigns/run', {method: 'POST', body: campBody()});
+      const out = $('#camp-result');
+      if (out) out.textContent = res.summary || `mode=${res.mode} ok=${res.ok}`;
+      toast(res.ok ? `Campaign ${res.campaign_id}: ${res.stop_reason}` : (res.message || 'failed'), !res.ok);
       await loadSoc();
     } catch (e) { toast(e.message, true); }
   });

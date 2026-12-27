@@ -1526,6 +1526,79 @@ class WebUIService:
                         use_llm=not bool(payload.get("no_llm")))
         return self.run_async(coro, timeout=90)
 
+    # ---- unified planner campaigns + blue-team KPIs ----------------------
+    def soc_kpis(self) -> dict:
+        from .metrics import collect_blue_kpis
+        return collect_blue_kpis(self.store)
+
+    def campaigns(self, status: str = "", limit: int = 50) -> list[dict]:
+        return self.store.list_campaigns(status=status,
+                                         limit=max(1, min(200, int(limit or 50))))
+
+    def campaign_show(self, campaign_id: str) -> dict:
+        c = self.store.get_campaign(campaign_id)
+        if not c:
+            raise KeyError(f"campaign not found: {campaign_id}")
+        return c
+
+    def _unified_planner(self):
+        from .unified_planner import UnifiedPlanner
+        return UnifiedPlanner.from_context(self.store, self.root_ctx)
+
+    @staticmethod
+    def _campaign_targets(payload: dict) -> list[str]:
+        raw = payload.get("targets")
+        if isinstance(raw, str):
+            raw = [x for x in raw.replace(",", " ").split() if x]
+        if not isinstance(raw, list):
+            raw = []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def campaign_plan(self, payload: dict) -> dict:
+        payload = payload or {}
+        objective = str(payload.get("objective") or "").strip()
+        if not objective:
+            raise ValueError("objective is required")
+        targets = self._campaign_targets(payload)
+        planner = self._unified_planner()
+
+        async def _go():
+            plan = await planner.propose(
+                objective, targets=targets,
+                alert_id=str(payload.get("alert_id") or ""),
+                incident_id=str(payload.get("incident_id") or ""),
+                asset_class=str(payload.get("asset_class") or "default"),
+                use_llm=not bool(payload.get("no_llm")))
+            return plan.to_dict()
+
+        return self.run_async(_go(), timeout=60)
+
+    def campaign_replan(self, campaign_id: str) -> dict:
+        if not campaign_id:
+            raise ValueError("campaign_id is required")
+        return self._unified_planner().replan(campaign_id)
+
+    def campaign_run(self, payload: dict) -> dict:
+        from .unified_planner import UnifiedLoop
+        payload = payload or {}
+        objective = str(payload.get("objective") or "").strip()
+        if not objective:
+            raise ValueError("objective is required")
+        targets = self._campaign_targets(payload)
+        max_rounds = max(1, min(5, int(payload.get("max_rounds") or 2)))
+        loop = UnifiedLoop(self.root_ctx, store=self.store,
+                           planner=self._unified_planner(), max_rounds=max_rounds)
+        return self.run_async(loop.run(
+            objective, targets,
+            alert_id=str(payload.get("alert_id") or ""),
+            incident_id=str(payload.get("incident_id") or ""),
+            asset_class=str(payload.get("asset_class") or "default"),
+            max_wall_s=float(payload.get("max_wall_s") or 0),
+            max_tokens=int(payload.get("max_tokens") or 0),
+            max_turns=int(payload.get("max_turns") or 0),
+            use_llm=not bool(payload.get("no_llm")),
+            max_rounds=max_rounds), timeout=120)
+
     # -- tools / workspace / web / shell / stats ---------------------------
     async def _tools(self) -> list[dict]:
         from . import tools_registry
@@ -1805,6 +1878,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, {"rules": svc.soc_rules()})
             elif path == "/api/soc/coverage":
                 self._json(200, svc.soc_coverage())
+            elif path == "/api/soc/kpis":
+                self._json(200, svc.soc_kpis())
+            elif path == "/api/campaigns":
+                self._json(200, {"campaigns": svc.campaigns(
+                    q.get("status") or "", int(q.get("limit") or 50))})
+            elif path.startswith("/api/campaigns/"):
+                self._json(200, svc.campaign_show(path.split("/", 3)[3]))
             elif path == "/api/soc/audit":
                 self._json(200, svc.soc_audit(int(q.get("limit") or 200)))
             elif path == "/api/soc/actions":
@@ -1984,6 +2064,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, svc.soc_patch_suggest(str(body.get("finding_id") or "")))
             elif path == "/api/soc/defend":
                 self._json(200, svc.soc_defend(body))
+            elif path == "/api/campaigns/plan":
+                self._json(200, svc.campaign_plan(body))
+            elif path == "/api/campaigns/replan":
+                self._json(200, {"plan": svc.campaign_replan(
+                    str(body.get("campaign_id") or body.get("id") or ""))})
+            elif path == "/api/campaigns/run":
+                self._json(200, svc.campaign_run(body))
             else:
                 self._error(404, "not found")
         except KeyError as e:

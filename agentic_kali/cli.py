@@ -1985,7 +1985,8 @@ def cmd_defend(args) -> int:
     loop = DefenderLoop(
         ctx.store, ctx, engine=ctx.detection_engine, executor=ctx.response_executor,
         manager=ctx.incident_manager,
-        on_event=(lambda ev, d: print(f"[{ev}] {d}", flush=True)) if not getattr(args, "quiet", False) else None,
+        on_event=((lambda ev, d: print(f"[{ev}] {d}", flush=True))
+                  if not (getattr(args, "quiet", False) or getattr(args, "json", False)) else None),
         max_turns=int(getattr(args, "max_turns", 8) or 8))
     try:
         res = asyncio.run(loop.run(args.objective, alert_id=str(getattr(args, "alert", "") or ""),
@@ -1999,6 +2000,167 @@ def cmd_defend(args) -> int:
             if res.get("out_of_scope"):
                 print(res.get("message"))
         return 0 if res.get("ok") else 1
+    finally:
+        ctx.store.close()
+
+
+def cmd_campaign(args) -> int:
+    from .unified_planner import UnifiedLoop, UnifiedPlanner
+    settings = Settings()
+    allow_ips = getattr(args, "allow_ip", []) or []
+    allow_domains = getattr(args, "allow_domain", []) or []
+    scope_file = str(getattr(args, "scope_file", "") or "")
+    targets = getattr(args, "target", []) or []
+    scope = Scope(allowed_ips=list(allow_ips), allowed_domains=list(allow_domains),
+                  allow_localhost=not bool(getattr(args, "no_localhost", False)))
+    allow_target = getattr(args, "allow_target", []) or []
+    for t in allow_target:
+        if t.startswith(("http://", "https://")):
+            if t not in scope.allowed_urls:
+                scope.allowed_urls.append(t)
+        elif t not in scope.allowed_domains:
+            scope.allowed_domains.append(t)
+    scope = _apply_scope_file(scope, scope_file)
+    # Explicit --target authorizes the target only when no narrower scope was
+    # supplied; --allow-ip/--allow-domain/--allow-target/--scope-file act as
+    # the confirmed scope boundary (targets outside it are refused fail-closed).
+    if not (allow_ips or allow_domains or allow_target or scope_file):
+        scope = _split_targets(targets, scope)
+    ctx = build_runtime(settings, scope)
+    st = ctx.store
+    sub = getattr(args, "campaign_cmd", None) or "list"
+    try:
+        if sub == "list":
+            rows = st.list_campaigns(limit=int(getattr(args, "limit", 50) or 50))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for c in rows:
+                    print(f"{c['id']} [{c.get('status'):<10}] mode={c.get('mode'):<8} "
+                          f"targets={','.join(c.get('targets') or [])[:60]} "
+                          f"subplans={len((c.get('plan') or {}).get('subplans') or [])} "
+                          f"{str(c.get('objective') or '')[:80]}")
+            return 0
+        if sub == "show":
+            camp = st.get_campaign(args.campaign_id)
+            if not camp:
+                print(f"campaign not found: {args.campaign_id}", file=sys.stderr)
+                return 1
+            if getattr(args, "json", False):
+                _print(camp)
+            else:
+                print(f"{camp['id']} status={camp.get('status')} mode={camp.get('mode')} "
+                      f"targets={camp.get('targets')} objective={camp.get('objective')}")
+                plan = camp.get("plan") or {}
+                for sp in plan.get("subplans") or []:
+                    print(f"  [{sp.get('status', 'pending'):<9}] {sp.get('domain'):<7} "
+                          f"{sp.get('runner') or sp.get('planner') or '':<18} "
+                          f"prio={sp.get('priority')} {str(sp.get('objective') or '')[:90]}")
+                if plan.get("replan_changes"):
+                    print(f"  replan changes: {len(plan['replan_changes'])}")
+                res = camp.get("result") or {}
+                if res.get("stop_reason"):
+                    print(f"  stop_reason: {res.get('stop_reason')}")
+            return 0
+        planner = UnifiedPlanner.from_context(st, ctx)
+        if sub == "plan":
+            objective = " ".join(getattr(args, "objective", []) or [])
+            if not objective:
+                print("objective is required", file=sys.stderr)
+                return 2
+            plan = asyncio.run(planner.propose(
+                objective, targets=getattr(args, "target", []) or [],
+                alert_id=str(getattr(args, "alert_id", "") or ""),
+                incident_id=str(getattr(args, "incident_id", "") or ""),
+                asset_class=str(getattr(args, "asset_class", "default") or "default"),
+                use_llm=not bool(getattr(args, "no_llm", False))))
+            if getattr(args, "json", False):
+                _print(plan.to_dict())
+            else:
+                print(f"campaign {plan.campaign_id} mode={plan.mode} source={plan.source} "
+                      f"targets={','.join(plan.targets)}")
+                if plan.reason and plan.source != "llm":
+                    print(f"  planner: {plan.reason}")
+                for sp in plan.subplans:
+                    print(f"  {sp.get('domain'):<7} {sp.get('runner') or sp.get('planner'):<18} "
+                          f"prio={sp.get('priority')} {str(sp.get('objective') or '')[:100]}")
+            return 0
+        if sub == "replan":
+            camp = planner.replan(args.campaign_id)
+            plan = camp.get("plan") or {}
+            if getattr(args, "json", False):
+                _print(plan)
+            else:
+                changes = plan.get("replan_changes") or []
+                print(f"campaign {args.campaign_id}: {len(changes)} cumulative replan change(s)")
+                for c in changes[-10:]:
+                    print(f"  {c.get('action')} {c.get('domain') or ''} {c.get('reason') or ''}")
+                for sp in plan.get("subplans") or []:
+                    print(f"  [{sp.get('status', 'pending'):<9}] {sp.get('domain'):<7} "
+                          f"{sp.get('runner') or '':<18} prio={sp.get('priority')} "
+                          f"{str(sp.get('objective') or '')[:90]}")
+            return 0
+        if sub == "run":
+            objective = " ".join(getattr(args, "objective", []) or [])
+            if not objective:
+                print("objective is required", file=sys.stderr)
+                return 2
+            loop = UnifiedLoop(
+                ctx, planner=planner,
+                on_event=(None if (getattr(args, "quiet", False) or getattr(args, "json", False))
+                          else (lambda ev, d: print(f"[{ev}] {d}", flush=True))),
+                max_rounds=int(getattr(args, "max_rounds", 2) or 2))
+            out = asyncio.run(loop.run(
+                objective, getattr(args, "target", []) or [],
+                alert_id=str(getattr(args, "alert_id", "") or ""),
+                incident_id=str(getattr(args, "incident_id", "") or ""),
+                asset_class=str(getattr(args, "asset_class", "default") or "default"),
+                max_wall_s=float(getattr(args, "max_wall_s", 0) or 0),
+                max_tokens=int(getattr(args, "max_tokens", 0) or 0),
+                max_turns=int(getattr(args, "max_turns", 0) or 0),
+                use_llm=not bool(getattr(args, "no_llm", False)),
+                max_rounds=int(getattr(args, "max_rounds", 2) or 2)))
+            if getattr(args, "json", False):
+                _print(out)
+            else:
+                print(out.get("summary") or "")
+                if out.get("out_of_scope"):
+                    print(out.get("message"))
+            return 0 if out.get("ok") else 1
+        print("unknown campaign command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_kpis(args) -> int:
+    from .metrics import collect_blue_kpis
+    ctx = _blue_runtime(args)
+    try:
+        k = collect_blue_kpis(ctx.store)
+        if getattr(args, "json", False):
+            _print(k)
+            return 0
+        print(f"alerts={k['alerts_total']} incidents={k['incidents_total']}")
+        mttd = k.get("mttd") or {}
+        print(f"MTTD mean={mttd.get('mean_s')}s samples={mttd.get('samples')}")
+        for tier, row in (k.get("mttr_by_tier") or {}).items():
+            print(f"MTTR[{tier}] mean={row.get('mean_s')}s executed={row.get('executed')} "
+                  f"verified={row.get('verified')} rolled_back={row.get('rolled_back')} "
+                  f"refused={row.get('refused')}")
+        rt = k.get("rule_totals") or {}
+        print(f"rules={rt.get('rules')} purple_tests={rt.get('purple_tests')} "
+              f"purple_detected={rt.get('purple_detected')} "
+              f"alert_tp={rt.get('alerts_true_positive')} alert_fp={rt.get('alerts_false_positive')}")
+        fb = k.get("red_to_blue_feedback") or {}
+        print(f"red->blue feedback rate={fb.get('feedback_rate')} "
+              f"({fb.get('findings_with_later_alert')}/{fb.get('findings_total')} findings)")
+        for rid, r in (k.get("rules") or {}).items():
+            if r.get("purple_tests") or r.get("alerts"):
+                print(f"  {rid:<30} purple={r.get('purple_detected')}/{r.get('purple_tests')} "
+                      f"tp={r.get('true_positive')} fp={r.get('false_positive')} "
+                      f"tp_rate={r.get('triage_precision')}")
+        return 0
     finally:
         ctx.store.close()
 
@@ -2449,6 +2611,34 @@ def build_parser() -> argparse.ArgumentParser:
     dfn.add_argument("--max-turns", type=int, default=8); dfn.add_argument("--no-llm", action="store_true")
     dfn.add_argument("--quiet", action="store_true"); dfn.add_argument("--json", action="store_true")
     _add_blue_scope_args(dfn); dfn.set_defaults(fn=cmd_defend)
+
+    cpg = sub.add_parser("campaign", help="unified Red+Blue+Purple campaign planner/executor")
+    cpgsub = cpg.add_subparsers(dest="campaign_cmd", required=True)
+    cpl = cpgsub.add_parser("list", help="list durable campaigns")
+    cpl.add_argument("--limit", type=int, default=50); cpl.add_argument("--json", action="store_true")
+    cpl.set_defaults(fn=cmd_campaign)
+    cpsh = cpgsub.add_parser("show", help="show a campaign plan/status")
+    cpsh.add_argument("campaign_id"); cpsh.add_argument("--json", action="store_true")
+    cpsh.set_defaults(fn=cmd_campaign)
+    cpp = cpgsub.add_parser("plan", help="classify + decompose an objective into sub-plans")
+    cpp.add_argument("objective", nargs="+"); cpp.add_argument("--target", action="append", default=[])
+    cpp.add_argument("--alert-id", default=""); cpp.add_argument("--incident-id", default="")
+    cpp.add_argument("--asset-class", default="default"); cpp.add_argument("--no-llm", action="store_true")
+    cpp.add_argument("--json", action="store_true"); _add_blue_scope_args(cpp); cpp.set_defaults(fn=cmd_campaign)
+    cpr = cpgsub.add_parser("run", help="run a unified campaign (red+blue siblings, closed-loop replan)")
+    cpr.add_argument("objective", nargs="+"); cpr.add_argument("--target", action="append", default=[])
+    cpr.add_argument("--alert-id", default=""); cpr.add_argument("--incident-id", default="")
+    cpr.add_argument("--asset-class", default="default"); cpr.add_argument("--max-wall-s", type=float, default=0.0)
+    cpr.add_argument("--max-tokens", type=int, default=0); cpr.add_argument("--max-turns", type=int, default=0)
+    cpr.add_argument("--max-rounds", type=int, default=2); cpr.add_argument("--no-llm", action="store_true")
+    cpr.add_argument("--quiet", action="store_true"); cpr.add_argument("--json", action="store_true")
+    _add_blue_scope_args(cpr); cpr.set_defaults(fn=cmd_campaign)
+    cprp = cpgsub.add_parser("replan", help="re-read the shared graph and update a campaign plan")
+    cprp.add_argument("campaign_id"); cprp.add_argument("--json", action="store_true")
+    _add_blue_scope_args(cprp); cprp.set_defaults(fn=cmd_campaign)
+
+    kpi = sub.add_parser("kpis", help="blue-team + purple KPIs (MTTD, MTTR/tier, rule TP/FP, red->blue)")
+    kpi.add_argument("--json", action="store_true"); _add_blue_scope_args(kpi); kpi.set_defaults(fn=cmd_kpis)
 
     db = sub.add_parser("dashboard")
     db.add_argument("--host", default="127.0.0.1"); db.add_argument("--port", type=int, default=8765)

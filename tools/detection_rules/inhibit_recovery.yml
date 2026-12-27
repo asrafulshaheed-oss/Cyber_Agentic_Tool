@@ -1,0 +1,20 @@
+title: Inhibit System Recovery - Backup or Shadow Copy Deletion
+id: sigma-inhibit-recovery-001
+description: Deletion of backups or shadow copies to prevent system recovery.
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "vssadmin delete shadows"
+      - "wbadmin delete catalog"
+      - "rm -rf /var/backups"
+      - "rm -rf /backup"
+      - "btrfs subvolume delete"
+  condition: selection
+tags:
+  - attack.impact
+  - attack.t1490

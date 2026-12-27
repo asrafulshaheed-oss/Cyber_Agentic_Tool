@@ -42,7 +42,9 @@ def env(tmp_path):
 
 
 DETECTED_TECHNIQUES = ["T1110", "T1059.004", "T1003", "T1190", "T1046", "T1071.004",
-                       "T1071", "T1548", "T1136", "T1486", "T1070", "T1562"]
+                       "T1071", "T1548", "T1136", "T1486", "T1070", "T1562", "T1053.003",
+                       "T1021", "T1041", "T1048", "T1105", "T1543", "T1547", "T1098",
+                       "T1552", "T1490", "T1222", "T1539", "T1087", "T1568.002"]
 
 
 @pytest.mark.parametrize("technique", DETECTED_TECHNIQUES)
@@ -59,10 +61,18 @@ def test_purple_simulation_detected_for_covered_techniques(env, technique):
 
 def test_purple_simulation_low_signal_observed_only_and_out_of_scope(env):
     st, ctx, scope, eng, ex = env
-    res = simulate_attack(st, eng, technique="T1053.003", asset="10.0.0.5")
-    assert res["observed"] is True
-    # cron rule is low confidence single signal: recorded but never alerts alone
-    assert res["detected"] is False
+    # A benign low-confidence single signal is recorded as observed, never alerted.
+    from agentic_kali.detect import canonical_event, event_dedupe_id
+    eng.add_rule("title: Benign Low Signal\nid: purple-low-001\nlevel: low\nlogsource:\n"
+                 "  category: process\ndetection:\n  selection:\n    category: process\n"
+                 "    action: benign_marker\n  condition: selection\n"
+                 "tags:\n  - attack.t1053.003\n", source="operator")
+    ev = canonical_event(ts=time.time(), source_id="t", host="10.0.0.5", asset="10.0.0.5",
+                         category="process", action="benign_marker", severity="low",
+                         technique="T1053.003", message="benign marker")
+    ev["id"] = event_dedupe_id("t", ev["ts"], "benign")
+    res = eng.ingest([ev])
+    assert res["detections"] and not res["alerts"]
     oos = simulate_attack(st, eng, technique="T1110", asset="198.51.100.5")
     assert oos["out_of_scope"] is True and oos["message"] == "out of scope, no action taken"
     assert not any(t["asset"] == "198.51.100.5"
@@ -110,6 +120,31 @@ def test_coverage_matrix_and_markdown(env):
     md = defense_coverage_markdown(st, eng)
     assert "Defense Coverage" in md and "| Technique |" in md and "T1110" in md
     assert "purple_test" in md
+
+
+def test_coverage_matrix_table_persists_harness_outcomes(env):
+    st, ctx, scope, eng, ex = env
+    res = simulate_attack(st, eng, technique="T1110", asset="10.0.0.5")
+    assert res["detected"] is True
+    rows = st.list_coverage_matrix(technique="T1110")
+    assert rows and rows[0]["asset"] == "10.0.0.5"
+    assert rows[0]["tested"] == 1 and rows[0]["detected"] == 1
+    assert rows[0]["evidence_id"] == res["evidence_id"]
+    # a missed simulation updates the latest outcome to detected=0
+    eng.add_rule("title: Benign Low Signal\nid: purple-low-001\nlevel: low\nlogsource:\n"
+                 "  category: process\ndetection:\n  selection:\n    category: process\n"
+                 "    action: benign_marker\n  condition: selection\n"
+                 "tags:\n  - attack.t1053.003\n", source="operator")
+    from agentic_kali.detect import canonical_event, event_dedupe_id
+    ev = canonical_event(ts=time.time(), source_id="t", host="10.0.0.5", asset="10.0.0.5",
+                         category="process", action="benign_marker", severity="low",
+                         technique="T1053.003", message="benign marker")
+    ev["id"] = event_dedupe_id("t", ev["ts"], "benign")
+    eng.ingest([ev])
+    st.upsert_coverage_test("T1053.003", "10.0.0.5", tested=True, detected=False,
+                            rule_id="purple-low-001")
+    row = st.list_coverage_matrix(technique="T1053.003", asset="10.0.0.5")[0]
+    assert row["tested"] == 1 and row["detected"] == 0
 
 
 def test_synthetic_events_are_canonical_and_safe(env):

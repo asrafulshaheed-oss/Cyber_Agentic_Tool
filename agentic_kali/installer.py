@@ -32,7 +32,8 @@ class InstallPlan:
 
 
 _PM = {"debian": ("apt-get", ["install", "-y"]), "arch": ("pacman", ["-S", "--noconfirm"]),
-       "fedora": ("dnf", ["install", "-y"]), "suse": ("zypper", ["--non-interactive", "install"])}
+       "fedora": ("dnf", ["install", "-y"]), "suse": ("zypper", ["--non-interactive", "install"]),
+       "alpine": ("apk", ["add"])}
 
 
 def plan_install(manifest: ToolManifest, info: EnvironmentInfo,

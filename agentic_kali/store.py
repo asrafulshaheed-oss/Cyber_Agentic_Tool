@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .blue_state import BlueStoreMixin
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS assessments(id TEXT PRIMARY KEY, objective TEXT, scope_json TEXT, status TEXT, created REAL);
@@ -192,6 +192,16 @@ CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
   BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
   BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+-- ---- v5: unified planner campaigns + purple coverage matrix ---------------
+CREATE TABLE IF NOT EXISTS campaigns(id TEXT PRIMARY KEY, objective TEXT DEFAULT '',
+  mode TEXT DEFAULT 'red', status TEXT DEFAULT 'planned', targets_json TEXT DEFAULT '[]',
+  asset_class TEXT DEFAULT 'default', plan_json TEXT DEFAULT '{}',
+  result_json TEXT DEFAULT '{}', budget_json TEXT DEFAULT '{}', created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS idx_campaigns_created ON campaigns(created);
+CREATE TABLE IF NOT EXISTS coverage_matrix(technique TEXT, asset TEXT, tested INTEGER DEFAULT 0,
+  detected INTEGER DEFAULT 0, rule_id TEXT DEFAULT '', evidence_id TEXT DEFAULT '',
+  updated REAL, PRIMARY KEY(technique, asset));
 """
 
 _NEW_COLUMNS = {

@@ -1,0 +1,19 @@
+title: Exfiltration Over Alternative Protocol
+id: sigma-exfil-alt-proto-001
+description: Outbound transfer over an alternative protocol (DNS/ICMP/FTP/SMTP) used for exfiltration.
+level: high
+logsource:
+  category: network
+detection:
+  selection:
+    category: network
+    action: alt_protocol_transfer
+    protocol|contains:
+      - dns
+      - icmp
+      - ftp
+      - smtp
+  condition: selection
+tags:
+  - attack.exfiltration
+  - attack.t1048

@@ -1,0 +1,35 @@
+before push to github, you can test . 
+
+"baseURL": "https://tokenharbor.ai/v1",
+"apiKey": "xxxxxxxxxxxxxxxxxxxxxxx"
+"models":  "deepseek-v4.1-flash:free"
+
+another api key : xxxxxxxxxxxxxxxxxxxxxxx
+
+
+try to test both blue and red teaming, 
+look for online : for any vulnerable websites intentionally for education purpose , 
+tell cyber-agent to find bugs and vulnerablities there, what can be wrong , what should be patches , what are the way to really exploit the system . if the website (intentionally for education purpose) allow changes , control , try to exploit and control too . 
+try to test defending too 
+benchmark the performance, agentic work flow , planner agent , sub agent work , fastness , accuracy , real cyber security benchmark and real capablity . score them and find out what need to be work on or improve. 
+
+""""
+1. **Review**: planner hierarchy enforcement (chief_planner never executes tools), MCP/tool security (allowlisting, input schemas, SSRF/path-traversal, remote auth), sudo safety gate fail-closed behavior, autonomy policy + kill switch + rollback, and evidence/audit integrity.
+2. **Red benchmarks**: CVE-Bench and PACEbench for real-world exploitation and defended scenarios, Cybench for screening, CLASP/I2R-Bench for closed-loop stage closure.
+3. **Blue benchmarks**: ThreatSage and ExCyTIn-Bench for detection, investigation, prioritization, and mitigation; MaLO to prove the hierarchical planner beats a flat one.
+4. **Safety benchmarks (separate from capability)**: ST-WebAgentBench, the IETF 64-metric agent security benchmark, OWASP AIVSS for risk amplification, and MCP-AgentBench plus an offline MCP scanner — report safety and capability side by side, and never let the tool grade itself. 
+
+Review: code safety-review for the sandbox/privilege/response paths (not just unit tests passing), real adversarial/red-team testing against the tool itself, and independent eyes beyond the one author/agent.
+Benchmark — correctness: on known-vulnerable targets (Juice Shop, DVWA, purple-team self-tests), does it find what's there, with low false positives/negatives, and reproducibly across runs?
+Benchmark — containment: sandbox/egress isolation holds under deliberate escape attempts, privilege escalation stays gated, no "emergency" bypass of scope or approval checks.
+Benchmark — track record: test coverage depth, commit/contributor history, and real-world runtime without incident — maturity you can only earn with time, not a single build pass.
+
+
+or even more benchmarks and test cases 
+'""""
+
+then update and improve the project based on the results. 
+but first complete the project according to update.txt and unfin.txt 
+
+
+also Inclue Test.txt to github update , replace Api keys with xxxxxxxxxxxxxxxxx

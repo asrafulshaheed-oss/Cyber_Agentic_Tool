@@ -135,7 +135,36 @@ change writes an audit row.
 `transition_incident` fails closed unless a valid evidence row is supplied; every timeline row carries
 observed/technique/action/tier/reversal/evidence_id.
 
-### 6.6 Blue-team test coverage
+### 6.6 Unified planner governance, continuity and KPI definitions
+- `UnifiedPlanner` is advisory + deterministic: the LLM may only propose campaign sub-plans; every
+  sub-plan is validated against the confirmed scope/declared targets, per-domain task allowlists and
+  bypass-key stripping, with deterministic sub-plans as the floor and transparent fallback. Campaign
+  creation/replan/completion are written to the append-only `audit_log`.
+- `UnifiedLoop` scope-gates every target before dispatch (out-of-scope returns `out of scope, no action
+  taken`, nothing runs). All red work still passes through the sandbox, egress guard, scope check,
+  PrivilegeGuard, approval queue and budgets; all blue response actions still pass through the
+  deterministic risk classifier, autonomy policy, kill switch and approval gate. Shared campaign budget
+  is a ceiling for all siblings; one failing sibling cannot affect another.
+- `replan` only adds/boosts sub-plans from durable graph evidence (verified finding without rule →
+  purple scenario; open alert → triage; alert on verified-finding asset → priority 0). No LLM call is
+  involved in replan.
+- **KPI definitions (`metrics.collect_blue_kpis`)** — every number is computed from stored rows:
+  - MTTD (seconds): `alert.created − min(triggering event.ts)` per in-scope alert with event IDs.
+  - MTTR per risk tier (SAFE/CAUTION/DESTRUCTIVE): mean `executed_at − created` for response actions
+    that recorded execution; counts of executed/verified/rolled_back/refused are included.
+  - Per-rule TP/FP: purple tests from `purple_test` evidence (`detected` true/false + `rule_ids`);
+    real triage TP/FP from alert status or its incident status (`false_positive` → FP; incident in
+    triaging/investigating/contained/eradicated/recovered/closed or alert true_positive/resolved → TP);
+    `triage_precision = TP/(TP+FP)` when triaged.
+  - Red→blue feedback rate: fraction of red findings whose asset has a blue alert recorded at/after the
+    finding timestamp (same asset/host matching, target-isolated).
+- **Continuity**: prior-session context is marked untrusted and never treated as verified fact; session
+  memory notes are redacted (`security.redact`), scoped per target, and never include secrets.
+- **Purple quality gate**: a rule counts as covered only when the real purple harness produces an alert;
+  `scripts/generate_defense_coverage.py` regenerates `docs/DEFENSE_COVERAGE.md` from a temp DB, and CI
+  fails if any rule is `tested_not_detected`.
+
+### 6.7 Blue-team test coverage
 `tests/test_detect.py` (connectors, Sigma, baselines, correlation, fusion, scope invariant, red-blue
 graph), `tests/test_respond.py` (must-refuse/must-allow classifier, urgency bypass, out-of-scope,
 approval gate, rollback, kill switch, audit tamper, incident lifecycle), `tests/test_purple.py`,

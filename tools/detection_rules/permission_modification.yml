@@ -1,0 +1,21 @@
+title: File Permission Modification to World-Writable or Setuid
+id: sigma-perm-mod-001
+description: chmod/chown granting world-writable or setuid privileges (privilege escalation/defense evasion).
+level: high
+logsource:
+  category: process
+detection:
+  selection:
+    category: process
+    action: execve
+    message|contains:
+      - "chmod 777"
+      - "chmod -R 777"
+      - "chmod u+s"
+      - "chmod 4755"
+      - "chmod +s"
+      - "chown root:root /tmp/"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.t1222

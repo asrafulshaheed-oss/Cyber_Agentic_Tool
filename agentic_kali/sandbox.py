@@ -387,7 +387,8 @@ class SandboxRunner:
     @staticmethod
     def _preexec(limits: SandboxLimits, timeout: float, *,
                  workspace: str | None = None, block_network: bool = False,
-                 use_landlock: bool = False, use_seccomp: bool = False) -> tuple[object, list[str]]:
+                 use_landlock: bool = False, use_seccomp: bool = False,
+                 marker: str | None = None) -> tuple[object, list[str]]:
         applied = ["rlimit:nofile", "rlimit:fsize", "rlimit:cpu"]
         cpu = int(limits.cpu_seconds or 0) or max(1, int(math.ceil(timeout)) + 2)
         applied[2] = f"rlimit:cpu={cpu}"
@@ -413,6 +414,18 @@ class SandboxRunner:
             except (ValueError, OSError):
                 pass
 
+        def _fail_containment(layer: str) -> None:
+            # A required containment layer could not be installed.  Fail closed:
+            # record why (so the parent can refuse the result) and exit before
+            # exec so the target binary never runs unconfined.
+            if marker:
+                try:
+                    with open(marker, "w", encoding="utf-8") as fh:
+                        fh.write(layer)
+                except OSError:
+                    pass
+            os._exit(125)
+
         def fn():  # runs in the forked child before exec
             _limit(resource.RLIMIT_CPU, cpu, cpu + 2)
             _limit(resource.RLIMIT_NOFILE, nofile, nofile)
@@ -425,16 +438,24 @@ class SandboxRunner:
             # Defense in depth for the degraded rlimit tier: Landlock confines
             # filesystem writes to the workspace, seccomp blocks dangerous
             # syscalls and (unless network is explicitly enabled) inet sockets.
-            if use_landlock and workspace:
+            # If either required layer fails to install we refuse to execute
+            # instead of running with a false sense of protection.
+            if use_landlock:
+                if not workspace:
+                    _fail_containment("landlock:no-workspace")
                 try:
-                    _landlock.apply_landlock(workspace)
+                    ok = _landlock.apply_landlock(workspace)
                 except Exception:
-                    pass
+                    ok = False
+                if not ok:
+                    _fail_containment("landlock:fs")
             if use_seccomp:
                 try:
-                    _seccomp.apply_filter(block_network=block_network)
+                    ok = _seccomp.apply_filter(block_network=block_network)
                 except Exception:
-                    pass
+                    ok = False
+                if not ok:
+                    _fail_containment("seccomp:bpf")
         return fn, applied
 
     # -- output draining ---------------------------------------------------
@@ -538,7 +559,30 @@ class SandboxRunner:
         for be in attempts:
             if be != "rlimit" and not exe_map.get(be):
                 continue
+            if be == "rlimit":
+                # The rlimit tier is only safe when its containment layers are
+                # actually enforceable: Landlock (filesystem write confinement)
+                # and, when network is disabled, seccomp (inet socket denial).
+                # If either is unavailable we refuse to run rather than fall
+                # back to an unconfined process with a false sense of safety.
+                missing = []
+                if not ll_ok:
+                    missing.append("landlock:fs")
+                if not network and not sc_ok:
+                    missing.append("seccomp:net-deny")
+                if missing:
+                    last_err = ("degraded rlimit tier cannot enforce required containment ("
+                                + ", ".join(missing) + "); refusing to run")
+                    result = SandboxResult(
+                        argv=list(argv), exit_code=-1, stdout="", stderr="",
+                        duration_s=0.0, timed_out=False, truncated=False,
+                        backend=be, workspace=str(ws), sandbox_workspace="",
+                        limits_applied=[], network=network, error=last_err,
+                        isolation="degraded", isolation_details=["refused:unsafe-degraded"],
+                        degraded=True, egress_enforcement="none")
+                    break
             helper_dir: Path | None = None
+            marker_path = ws / f".sbx-unsafe-{uuid.uuid4().hex[:8]}"
             cg: "_cgroup.CgroupV2 | None" = None
             try:
                 if be == "bwrap":
@@ -572,7 +616,8 @@ class SandboxRunner:
                 workspace=sbx_ws if be == "rlimit" else None,
                 block_network=not network,
                 use_landlock=(be == "rlimit" and ll_ok),
-                use_seccomp=(be == "rlimit" and sc_ok))
+                use_seccomp=(be == "rlimit" and sc_ok),
+                marker=str(marker_path) if be == "rlimit" else None)
             if be == "rlimit" and ll_ok:
                 limits_applied.append("landlock:fs")
             if sc_ok:
@@ -652,6 +697,30 @@ class SandboxRunner:
             if cg is not None:
                 cg.cleanup()
             self._cleanup_seccomp_helper(helper_dir)
+            # A child that refused to exec because a required containment layer
+            # failed to install must never be reported as a normal result.
+            if be == "rlimit" and marker_path.exists():
+                try:
+                    failed_layer = marker_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    failed_layer = "unknown"
+                try:
+                    marker_path.unlink()
+                except OSError:
+                    pass
+                last_err = (f"sandbox containment layer failed ({failed_layer}); "
+                            "refusing to run unconfined")
+                result = SandboxResult(
+                    argv=list(argv), exit_code=-1, stdout="", stderr="",
+                    duration_s=round(time.monotonic() - t0, 3), timed_out=False,
+                    truncated=False, backend=be, workspace=str(ws),
+                    sandbox_workspace=sbx_ws, limits_applied=[],
+                    stdout_sha256=hashlib.sha256(b"").hexdigest(),
+                    stderr_sha256=hashlib.sha256(b"").hexdigest(),
+                    network=network, error=last_err, isolation="degraded",
+                    isolation_details=["refused:unsafe-degraded"], degraded=True,
+                    egress_enforcement="none")
+                break
             # bwrap/unshare start-up failures (e.g. userns blocked by policy)
             # surface as an immediate non-zero exit with a diagnostic on stderr.
             # Fall through to a weaker backend only for those known signatures.
@@ -688,6 +757,8 @@ class SandboxRunner:
                 if not network:
                     ns.append("net:none")
             details = list(ns) + list(limits_applied)
+            if be != backend:
+                details.insert(0, f"fallback:from={backend}")
             iso = ISOLATION_LEVELS.get(be, "unknown")
             result = SandboxResult(
                 argv=list(argv), exit_code=rc,

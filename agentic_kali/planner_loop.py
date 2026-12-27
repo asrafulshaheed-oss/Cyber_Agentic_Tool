@@ -2144,6 +2144,14 @@ class AutonomousLoop:
                 preview=json.dumps(metrics, default=str)[:800], meta=metrics)
         except Exception:
             pass
+        # Cross-session continuity: persist a compact, redacted session summary
+        # so the next campaign against this target starts from prior knowledge.
+        try:
+            from .continuity import remember_session
+            remember_session(store, aid, objective, targets, all_findings,
+                             extra=f"verified={sum(1 for f in all_findings if f.get('status') in VERIFIED_LIFECYCLE)}")
+        except Exception:
+            pass
         return {
             "assessment_id": aid, "graph": tg, "tasks": tasks,
             "findings": all_findings, "report": report,

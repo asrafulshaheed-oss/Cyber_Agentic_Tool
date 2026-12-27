@@ -71,7 +71,7 @@ _RAW_SOCKET_TOOLS = {"nmap", "masscan", "zmap", "tcpdump", "tshark", "dumpcap",
                      "hping3", "arp-scan", "netdiscover", "wireshark", "ettercap",
                      "aircrack-ng", "reaver"}
 _PM = {"apt", "apt-get", "aptitude", "apt-cache", "dpkg", "dnf", "yum", "pacman",
-       "zypper", "rpm"}
+       "zypper", "rpm", "apk"}
 _CORE_PACKAGES = {
     "libc6", "libc-bin", "libc-dev-bin", "systemd", "systemd-sysv", "udev", "init",
     "initramfs-tools", "linux-image", "linux-headers", "linux-generic", "grub",
@@ -80,6 +80,9 @@ _CORE_PACKAGES = {
     "ufw", "iptables", "nftables", "apparmor", "dpkg", "apt", "python3", "perl",
     "login", "passwd", "util-linux", "mount", "kmod", "polkitd", "policykit-1",
     "ca-certificates", "binutils", "gcc", "libc", "glibc",
+    # Alpine / musl core packages
+    "alpine-base", "alpine-baselayout", "alpine-conf", "apk-tools", "busybox",
+    "musl", "musl-utils", "openrc", "linux-lts", "linux-virt", "initramfs-tools",
 }
 _CORE_SERVICES = {"ssh", "sshd", "networking", "networkmanager", "systemd-networkd",
                   "ufw", "nftables", "iptables", "apparmor", "auditd", "cron",
@@ -790,6 +793,17 @@ def _classify_package_manager(prog: str, args: list[str], matches: list[str]) ->
         if sub in ("search", "se", "info", "if", "repos", "lr", "packages"):
             return SAFE, f"zypper {sub} is read-only", True
         return CAUTION, "zypper operation requires approval", True
+    if prog == "apk":
+        if sub in ("del", "remove"):
+            if any(_is_core_pkg(p) for p in pkgs):
+                matches.append(f"apk:remove:{pkgs}")
+                return DESTRUCTIVE, f"removing core system package(s) {pkgs} is denied", False
+            return CAUTION, "apk removal requires approval", True
+        if sub in ("add", "upgrade", "fix", "update"):
+            return CAUTION, f"apk {sub} changes system packages (requires approval)", True
+        if sub in ("search", "info", "list", "policy", "dot", "audit", "query", "version"):
+            return SAFE, f"apk {sub} is read-only", True
+        return CAUTION, f"apk {sub or 'operation'} requires approval", True
     return CAUTION, f"{prog} operation requires approval", True
 
 

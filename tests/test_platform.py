@@ -30,8 +30,15 @@ def test_os_release_parse_and_family():
     info = detect.__wrapped__ if hasattr(detect, "__wrapped__") else None
     # real detection on this host should not crash and must report a family
     env = detect()
-    assert env.family in {"debian", "arch", "fedora", "suse", "generic"}
+    assert env.family in {"debian", "arch", "fedora", "suse", "alpine", "generic"}
     assert env.arch
+
+
+def test_os_release_alpine_family(tmp_path):
+    p = tmp_path / "os-release"
+    p.write_text('ID=alpine\nPRETTY_NAME="Alpine Linux v3.20"\nID_LIKE=alpine\n')
+    env = detect(str(p))
+    assert env.distro_id == "alpine" and env.family == "alpine"
 
 
 # --- cache ---
@@ -196,6 +203,8 @@ def test_installer_plan_verify_and_approval_gate():
                      distro_package="nmap")
     plan = plan_install(m, info)
     assert plan.action == "distro-package" and plan.commands == [["apt-get", "install", "-y", "nmap"]]
+    alpine = plan_install(m, EnvironmentInfo(distro_id="alpine", family="alpine"))
+    assert alpine.commands == [["apk", "add", "nmap"]]
     assert verify_sha256(b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     assert not verify_sha256(b"abc", "0" * 64)
 
