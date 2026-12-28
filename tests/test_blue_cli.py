@@ -77,6 +77,17 @@ def test_cli_siem_detect_incident_respond_purple_flow(blue_env, capsys):
     rc, out = _run(capsys, ["respond", "policy", "--set", "autonomous_low_risk",
                             "--threshold", "0.5", "--allow-ip", "10.0.0.0/24"])
     assert rc == 0 and "autonomous_low_risk" in out
+    # default is shadow mode -> explicit time-boxed live promotion required first
+    rc, out = _run(capsys, ["respond", "shadow", "--allow-ip", "10.0.0.0/24"])
+    assert rc == 0 and '"shadow_mode": true' in out
+    rc, out = _run(capsys, ["respond", "execute", "block_ip", "--target", "10.0.0.5",
+                            "--incident", inc_id, "--confidence", "0.95",
+                            "--params", json.dumps({"indicator": "203.0.113.9", "ttl_s": 60}),
+                            "--allow-ip", "10.0.0.0/24"])
+    assert rc == 1 and "shadow" in out
+    rc, out = _run(capsys, ["respond", "shadow", "--promote", "--ttl", "600",
+                            "--reason", "test", "--allow-ip", "10.0.0.0/24"])
+    assert rc == 0 and '"live": true' in out or "promoted" in out
     rc, out = _run(capsys, ["respond", "execute", "block_ip", "--target", "10.0.0.5",
                             "--incident", inc_id, "--confidence", "0.95",
                             "--params", json.dumps({"indicator": "203.0.113.9", "ttl_s": 60}),
@@ -214,3 +225,108 @@ def test_cli_patch_suggest_and_list(blue_env, capsys):
     assert rc == 0 and any(p["patch_id"] == patch["patch_id"] for p in json.loads(out))
     rc, out = _run(capsys, ["purple", "scenario", fid, "--allow-ip", "10.0.0.0/24", "--json"])
     assert rc == 0 and json.loads(out)["detected"] is True
+
+
+def test_cli_ingest_export_decoy_asset_workflow_integration_intel(blue_env, capsys):
+    """Operations surface: tailing + health + dead letters, rule export, decoys,
+    CMDB assets, scheduled workflows, integration allowlist and threat intel."""
+    log = blue_env / "ops.jsonl"
+    log.write_text(
+        json.dumps({"EventID": 4625, "Computer": "dc01", "TargetUserName": "admin",
+                    "IpAddress": "203.0.113.9"}) + "\n"
+        + "unparseable garbage" + "\n")
+    scope = ["--allow-ip", "10.0.0.0/24"]
+
+    rc, out = _run(capsys, ["ingest", "tail", str(log), "--kind", "windows",
+                            "--source", "ops-src", "--json"] + scope)
+    assert rc == 0
+    tail = json.loads(out)
+    assert tail["lines"] == 2 and tail["events"] == 1 and len(tail["dead_letter_ids"]) == 1
+
+    rc, out = _run(capsys, ["ingest", "health", "--json"] + scope)
+    assert rc == 0 and json.loads(out)["total"] >= 1
+    rc, out = _run(capsys, ["ingest", "lag", "--json"] + scope)
+    assert rc == 0 and "overall" in json.loads(out)
+    rc, out = _run(capsys, ["ingest", "runs", "--source", "ops-src", "--json"] + scope)
+    assert rc == 0 and json.loads(out)[0]["mode"] == "tail"
+    rc, out = _run(capsys, ["ingest", "checkpoints", "--json"] + scope)
+    assert rc == 0 and any(c["source_id"] == "ops-src" for c in json.loads(out))
+
+    dl_id = tail["dead_letter_ids"][0]
+    rc, out = _run(capsys, ["ingest", "dead-letters", "list", "--source", "ops-src",
+                            "--json"] + scope)
+    assert rc == 0 and any(d["id"] == dl_id for d in json.loads(out))
+    # a genuinely unparseable record must stay failed on replay
+    rc, out = _run(capsys, ["ingest", "dead-letters", "replay", dl_id] + scope)
+    assert rc == 1 and '"ok": false' in out
+    # a record that only failed transiently replays successfully
+    from agentic_kali.detect.pipeline import record_dead_letter
+    from agentic_kali.store import Store
+    st = Store(blue_env / "blue.db")
+    replayable = record_dead_letter(
+        st, "ops-src",
+        json.dumps({"EventID": 4625, "Computer": "dc02", "TargetUserName": "bob"}),
+        "transient failure", kind="windows")
+    st.close()
+    rc, out = _run(capsys, ["ingest", "dead-letters", "replay", replayable] + scope)
+    assert rc == 0 and '"ok": true' in out
+    rc, out = _run(capsys, ["ingest", "dead-letters", "purge", "--source", "ops-src"] + scope)
+    assert rc == 0
+
+    for fmt in ("sigma", "yara", "suricata"):
+        rc, out = _run(capsys, ["export", "rules", "--format", fmt,
+                                "--out", str(blue_env / ("out-" + fmt)), "--json"] + scope)
+        assert rc == 0
+        res = json.loads(out)
+        assert res["format"] == fmt and len(res["rules"]) >= 10 and res["written"]
+
+    rc, out = _run(capsys, ["decoy", "deploy", "--n-files", "2"] + scope)
+    assert rc == 0
+    rc, out = _run(capsys, ["decoy", "summary"] + scope)
+    assert rc == 0 and json.loads(out)["total"] >= 2
+    rc, out = _run(capsys, ["decoy", "check"] + scope)
+    assert rc == 0
+    rc, out = _run(capsys, ["decoy", "remove"] + scope)
+    assert rc == 0 and json.loads(out)["removed"] >= 0
+
+    rc, out = _run(capsys, ["asset", "set", "10.0.0.5", "--criticality", "5",
+                            "--owner", "sec", "--tags", "prod,db"] + scope)
+    assert rc == 0 and json.loads(out)["criticality"] == 5
+    rc, out = _run(capsys, ["asset", "list", "--json"] + scope)
+    assert rc == 0 and any(a["asset"] == "10.0.0.5" for a in json.loads(out))
+    rc, out = _run(capsys, ["asset", "summary"] + scope)
+    assert rc == 0 and json.loads(out)["total"] >= 1
+
+    rc, out = _run(capsys, ["workflow", "create", "sweep", "--task", "detect_sweep",
+                            "--schedule-expr", "60"] + scope)
+    assert rc == 0
+    wid = json.loads(out)["id"]
+    rc, out = _run(capsys, ["workflow", "run", wid] + scope)
+    assert rc == 0 and json.loads(out)["status"] == "success"
+    rc, out = _run(capsys, ["workflow", "runs", "--json"] + scope)
+    assert rc == 0 and any(r["workflow_id"] == wid for r in json.loads(out))
+    rc, out = _run(capsys, ["workflow", "disable", wid] + scope)
+    assert rc == 0
+    rc, out = _run(capsys, ["workflow", "stats"] + scope)
+    assert rc == 0
+
+    rc, out = _run(capsys, ["integration", "register", "mock", "--host", "api.example.com",
+                            "--capabilities", "notify,enrich", "--direction", "egress"] + scope)
+    assert rc == 0
+    rc, out = _run(capsys, ["integration", "authorize", "mock", "notify",
+                            "--host", "api.example.com", "--json"] + scope)
+    assert rc == 0 and json.loads(out)["allowed"] is True
+    rc, out = _run(capsys, ["integration", "authorize", "mock", "enrich",
+                            "--host", "other.example.com"] + scope)
+    assert rc == 1  # host drift -> default deny
+    rc, out = _run(capsys, ["integration", "summary"] + scope)
+    assert rc == 0
+
+    feed = blue_env / "feed.txt"
+    feed.write_text("1.2.3.4\nexample-bad.com\n")
+    rc, out = _run(capsys, ["intel", "import", str(feed), "--name", "feed1"] + scope)
+    assert rc == 0 and json.loads(out)["counts"]["added"] == 2
+    rc, out = _run(capsys, ["intel", "list", "--source", "feed1", "--json"] + scope)
+    assert rc == 0 and len(json.loads(out)) == 2
+    rc, out = _run(capsys, ["intel", "delete", "1.2.3.4", "--source", "feed1"] + scope)
+    assert rc == 0 and "1" in out

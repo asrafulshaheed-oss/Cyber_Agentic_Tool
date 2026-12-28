@@ -308,6 +308,17 @@ tags:
     assert all(r.id != "custom-root-login" for r in eng.rules)
 
 
+def test_add_rule_rejects_malformed_or_empty_rules(env):
+    st, ctx, scope, eng = env
+    before = {r["id"] for r in eng.list_rules()}
+    for bad in ("", "title: only a title", "detection:\n  selection:\n    a: 1",
+                "title: x\ndetection:\n  condition: selection\n", "::::\n\t- ["):
+        with pytest.raises(ValueError):
+            eng.add_rule(bad, source="operator")
+    # Nothing malformed was persisted into the active rule table.
+    assert {r["id"] for r in eng.list_rules()} == before
+
+
 def test_scope_invariant_out_of_scope_events_are_never_detected(env):
     st, ctx, scope, eng = env
     now = time.time()
@@ -323,6 +334,39 @@ def test_scope_invariant_out_of_scope_events_are_never_detected(env):
     assert len(oos_alerts) == 1 and oos_alerts[0]["in_scope"] == 0
     assert st.verify_audit_chain()["ok"]
     assert any(e["action"] == "out_of_scope_ignored" for e in st.list_audit_log(limit=20))
+
+
+def test_scope_invariant_stored_out_of_scope_events_stay_inert_on_reevaluate(env):
+    """Stored out-of-scope rows (detect run / scheduled sweep) must never detect or alert."""
+    st, ctx, scope, eng = env
+    now = time.time()
+    oos = []
+    for i in range(6):
+        oos.append(_ev(source_id="auth", ts=now + i, host="198.51.100.7", asset="198.51.100.7",
+                       category="authentication", action="ssh_failed", outcome="failure",
+                       user="root", src_ip="203.0.113.9", technique="T1110",
+                       message="Failed password"))
+    res = eng.ingest(oos)
+    assert res["in_scope"] == 0 and res["alerts"] == []
+    stored = st.list_events(limit=1000)
+    assert len(stored) == 6 and all(not e.get("in_scope") for e in stored)
+    # Re-evaluating stored rows (what `detect run` and task_detect_sweep do) is still inert.
+    again = eng.evaluate(stored)
+    assert again["detections"] == [] and again["alerts"] == [] and again["incidents"] == []
+    # Mixed in-scope + out-of-scope: only the in-scope asset is detected; the OOS
+    # events must not leak into the correlation window.
+    mixed = list(oos) + [
+        _ev(source_id="auth", ts=now + 20 + i, host="10.0.0.5", asset="10.0.0.5",
+            category="authentication", action="ssh_failed", outcome="failure",
+            user="root", src_ip="203.0.113.50", technique="T1110", message="Failed password")
+        for i in range(6)]
+    res2 = eng.ingest(mixed)
+    assert res2["in_scope"] == 6 and res2["alerts"]
+    assets = {a.get("asset") for a in res2["alerts"]}
+    assert assets == {"10.0.0.5"}
+    assert st.list_alerts(status="out_of_scope")
+    assert not [a for a in st.list_alerts(limit=100)
+                if a.get("asset") == "198.51.100.7" and a.get("status") != "out_of_scope"]
 
 
 def test_asset_graph_counts_as_confirmed_scope(env):

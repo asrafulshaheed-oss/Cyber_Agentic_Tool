@@ -34,14 +34,16 @@ from .mitre import (TECHNIQUES, coverage_table, map_rule_to_attack, normalize_te
                     primary_technique)
 from .schema import (canonical_event, event_dedupe_id, normalize_severity, severity_rank)
 from .scope import ScopeResolver
-from .sigma import SigmaRule, rule_to_dict
+from .sigma import SigmaRule, parse_sigma_yaml, rule_to_dict
+from .threat_intel import ThreatIntel
+from .behaviors import behavior_signals, rule_by_id as behavior_rule_by_id
 
 DEFAULT_RULES_DIR = Path(__file__).resolve().parent.parent.parent / "tools" / "detection_rules"
 
 _RULE_BASE_CONF = {"critical": 0.9, "high": 0.8, "medium": 0.65, "low": 0.5, "info": 0.35}
 _SEV_PRIORITY = {"critical": 1, "high": 2, "medium": 4, "low": 6, "info": 8}
 _SIGNAL_WEIGHT = {"signature": 1.0, "correlation": 0.95, "behavioral": 0.6,
-                  "threat_intel": 0.9}
+                  "threat_intel": 0.9, "behavior": 0.9}
 
 _STARTER_RULES: list[tuple[str, str]] = [
     ("ssh_bruteforce.yml", """title: SSH Brute Force - Repeated Failed Logins
@@ -584,6 +586,20 @@ def _is_private_ip(ip: str) -> bool:
         return False
 
 
+def _event_in_scope(ev: dict) -> bool:
+    """Out-of-scope telemetry is auditable but inert (never detected or acted on).
+
+    Rows persisted by ``ingest`` carry an explicit ``in_scope`` flag (0/1); synthetic
+    events that never went through the scope resolver default to in-scope.
+    """
+    val = ev.get("in_scope", True)
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "")
+    return bool(val)
+
+
 def fuse_confidence(signals: list[dict]) -> float:
     """Noisy-OR fusion of independent signals; a single signal is never inflated."""
     if not signals:
@@ -616,6 +632,7 @@ class DetectionEngine:
         self.rules: list[SigmaRule] = []
         self.iocs: set[str] = {str(x).strip().lower() for x in (iocs or []) if str(x).strip()}
         self._load_iocs_from_disk()
+        self.threat_intel = ThreatIntel(store, static_iocs=sorted(self.iocs))
         self.load_rules(sync_starter=True)
 
     # ------------------------------------------------------------------
@@ -701,6 +718,15 @@ class DetectionEngine:
             self.rules.append(rule)
 
     def add_rule(self, rule_text: str, *, source: str = "operator", auto_generated: bool = False) -> dict:
+        # Reject malformed/unusable rules before they enter the active rule set
+        # (an empty detection would silently never fire and hide the mistake).
+        parsed = parse_sigma_yaml(str(rule_text or ""))
+        if not isinstance(parsed, dict) or not str(parsed.get("title") or "").strip():
+            raise ValueError("invalid Sigma rule: missing title")
+        det = parsed.get("detection")
+        if not isinstance(det, dict) or not any(
+                k not in ("condition", "timeframe") and v for k, v in det.items()):
+            raise ValueError("invalid Sigma rule: missing detection selection")
         rule = SigmaRule.from_yaml(rule_text, source=source, auto_generated=auto_generated)
         rid = self.store.upsert_rule({
             "id": rule.id, "source": source, "rule_text": rule_text, "language": "sigma",
@@ -849,15 +875,23 @@ class DetectionEngine:
             stored = []
         by_id = {}
         for ev in stored + list(events):
+            if not _event_in_scope(ev):
+                continue
             by_id[ev.get("id") or id(ev)] = ev
         return sorted(by_id.values(), key=lambda e: float(e.get("ts") or 0))
 
     def evaluate(self, events: list[dict]) -> dict:
+        # Never detect on out-of-scope telemetry, even when re-evaluating stored rows
+        # (detect run / scheduled sweeps) rather than fresh ingest.
+        events = [ev for ev in (events or []) if isinstance(ev, dict) and _event_in_scope(ev)]
+        if not events:
+            return {"detections": [], "alerts": [], "incidents": [], "signals": 0}
         window = self._window_events(events)
         signals: list[dict] = []
         signals.extend(self._signature_signals(events, window))
         signals.extend(self._baseline_signals(events, window))
         signals.extend(self._correlation_signals(window))
+        signals.extend(self._behavior_signals(events, window))
         signals.extend(self._threat_intel_signals(events))
         fused = self._fuse(signals)
         detections, alerts, incidents = [], [], []
@@ -945,8 +979,9 @@ class DetectionEngine:
             key = (asset, category)
             if key not in prior_cache:
                 try:
-                    prior_cache[key] = self.store.list_events(
+                    prior_cache[key] = [e for e in self.store.list_events(
                         asset=asset, category=category, until=before_ts - 1, limit=1000)
+                        if _event_in_scope(e)]
                 except Exception:
                     prior_cache[key] = []
             return prior_cache[key]
@@ -1260,40 +1295,66 @@ class DetectionEngine:
         return out
 
     def _threat_intel_signals(self, events: list[dict]) -> list[dict]:
-        if not self.iocs:
+        """Match normalized events against the threat-intel store + static IOCs.
+
+        Enrichment failures are isolated per event and per batch: an unavailable
+        or corrupt indicator feed must never stop signature/behavioral/correlation
+        detection from running.
+        """
+        ti = getattr(self, "threat_intel", None)
+        if ti is None:
             return []
-        out = []
+        out: list[dict] = []
         for ev in events:
-            md = ev.get("metadata") or {}
-            indicators = [
-                ("ip", ev.get("src_ip")), ("ip", ev.get("dst_ip")),
-                ("host", ev.get("host")), ("asset", ev.get("asset")),
-                ("hash", ev.get("process_hash")), ("query", md.get("query")),
-                ("url", md.get("url")),
-            ]
-            hits = []
-            for kind, val in indicators.items():
-                if not val:
-                    continue
-                v = str(val).strip().lower()
-                if v in self.iocs:
-                    hits.append(f"{kind}:{v}")
-                else:
-                    try:
-                        host = v.split("/")[0]
-                        if host in self.iocs:
-                            hits.append(f"{kind}:{host}")
-                    except Exception:
-                        pass
-            if hits:
+            try:
+                enriched = ti.enrich_event(ev)
+            except Exception:
+                continue
+            hits = enriched.get("hits") or []
+            if not hits:
+                continue
+            try:
+                max_conf = max(float(h.get("confidence") or 0.0) for h in hits)
+                # High-confidence indicator -> single strong signal; low confidence
+                # stays below the single-signal alert threshold and needs corroboration.
+                conf = round(min(0.95, max(0.5, 0.5 + 0.45 * max_conf)), 4)
+                labels = [str(h.get("match") or f"{h.get('kind')}:{h.get('value')}") for h in hits]
+                technique = ""
+                for h in hits:
+                    for t in (h.get("techniques") or []):
+                        nt = normalize_technique(str(t))
+                        if nt:
+                            technique = nt
+                            break
+                    if technique:
+                        break
+                technique = technique or normalize_technique(str(ev.get("technique") or "")) or "T1071"
+                sources = sorted({s for h in hits for s in (h.get("sources") or [])})
                 out.append({
                     "kind": "threat_intel", "rule_id": "ti-ioc-match",
-                    "title": f"Threat-intel IOC match: {', '.join(hits[:3])}",
+                    "title": f"Threat-intel IOC match: {', '.join(labels[:3])}",
                     "asset": str(ev.get("asset") or ev.get("host") or ""),
-                    "technique": normalize_technique(str(ev.get("technique") or "")) or "T1071",
-                    "severity": "high", "confidence": 0.8,
-                    "event_ids": [ev.get("id")], "detail": {"ioc_hits": hits}})
+                    "technique": technique,
+                    "severity": "high" if max_conf >= 0.5 else "medium",
+                    "confidence": conf,
+                    "event_ids": [ev.get("id")],
+                    "detail": {
+                        "ioc_hits": labels,
+                        "hits": hits[:10],
+                        "sources": sources,
+                        "max_indicator_confidence": max_conf,
+                        "suppressed_allowlisted": int(enriched.get("suppressed_allowlisted") or 0),
+                    }})
+            except Exception:
+                continue
         return out
+
+    def _behavior_signals(self, events: list[dict], window: list[dict]) -> list[dict]:
+        """AI-agent behavioural detection axis (behaviors/ adapted from AAD)."""
+        try:
+            return behavior_signals(events, window)
+        except Exception:
+            return []
 
     # ------------------------------------------------------------------
     # fusion + persistence
@@ -1410,6 +1471,23 @@ class DetectionEngine:
         if red:
             priority = max(1, priority - 2)
             confidence = round(min(0.99, confidence + 0.1), 4)
+        # CMDB asset context: critical/valuable assets raise alert priority.
+        cmdb_asset = None
+        try:
+            cmdb_asset = self.store.get_cmdb_asset(asset)
+        except Exception:
+            cmdb_asset = None
+        if cmdb_asset:
+            from ..cmdb import criticality_priority_boost
+            crit = int(cmdb_asset.get("criticality") or 3)
+            priority = max(1, priority - criticality_priority_boost(crit))
+            detail["asset_context"] = {
+                "asset": asset, "asset_class": cmdb_asset.get("asset_class") or "default",
+                "criticality": crit, "owner": cmdb_asset.get("owner") or "",
+                "owner_team": cmdb_asset.get("owner_team") or "",
+                "environment": cmdb_asset.get("environment") or "",
+                "tags": cmdb_asset.get("tags") or [],
+            }
         alert_id = "AL-" + self._group_signature(group)
         existing = self.store.get_alert(alert_id)
         self.store.add_alert({

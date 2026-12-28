@@ -206,6 +206,7 @@ def test_defender_loop_observe_only_proposes_but_never_blocks(env):
 def test_defender_loop_autonomous_contains_incident(env):
     st, ctx, scope, eng, ex, mgr = env
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = _seed_bruteforce(st, eng)
     alert = res["alerts"][0]
     loop = DefenderLoop(st, ctx, scope=scope, engine=eng, executor=ex, manager=mgr,
@@ -223,6 +224,7 @@ def test_defender_loop_autonomous_contains_incident(env):
 def test_defender_loop_kill_switch_pauses_containment(env):
     st, ctx, scope, eng, ex, mgr = env
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     ex.policy.engage_kill_switch(reason="test")
     res = _seed_bruteforce(st, eng)
     alert = res["alerts"][0]

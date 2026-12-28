@@ -1,7 +1,13 @@
 # Implementation Status (latest round)
 
-Verified on Python 3.14.11 (Kali host), offline test suite **392 passed in ~75 s**. CI matrix:
+Verified on Python 3.14.11 (Kali host), offline test suite **503 passed in ~86 s**. CI matrix:
 Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; limitations are explicit.
+Final docs/benchmark pass: added the missing im.md/imi.md deliverables (ref architecture audit, defensive
+gap analysis, integration architecture, implementation roadmap/plan, blue/purple architecture, detection
+engineering, threat intel, telemetry integrations, SOC operations, response governance, detection coverage
+index, red regression/parity, detection map, chief planner design) plus script-generated
+`docs/ATLAS_COVERAGE.md` (`scripts/generate_atlas_coverage.py`) and `benchmarks/bench_blue.py` /
+`docs/PERFORMANCE_BENCHMARKS.md`. README restructured with quick-jump TOC and collapsible reference sections.
 
 ## Completed this round (review round: unfin/update/review1-3/next1-3)
 
@@ -102,10 +108,67 @@ Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; lim
   27/27 verified, gaps=[]); fixed planner truncation, remediation parameter, defender notify and
   `--json` pollution. Test count 390.
 
+### Full-spectrum upgrade (im.md / imm.md / imi.md round)
+
+Landed in addition to the planner/hierarchy work above, with attribution in `NOTICE`,
+`docs/AAD_ADAPTATIONS.md` (MIT) and `docs/ARGUS_ADAPTATIONS.md` (Apache-2.0):
+
+- **Threat-intel IOC subsystem** (`detect/threat_intel.py`, `threat_intel_store.py`) — JSON/STIX 2.1
+  feed parsing/normalisation, expiry/revocation, active-indicator matching in the detection engine
+  (fixed a `.items()`-on-a-list crash in the old stub path); `intel` CLI + `/api/soc/intel` API.
+- **Ingestion pipeline** (`detect/pipeline.py`) — checkpointed `tail_file` (device:inode + prefix
+  fingerprint over `min(4096, offset)`), `ingest_stream` (bounded backpressure queue, batch retries,
+  per-event fallback), `ingest_records`, `poll_source` backoff/recovery, redacted dead-letter queue with
+  replay/purge, source health/stale disconnect, lag severity, durable run ledger.
+- **Detection-content export** (`detect/export.py`) — Sigma/YARA/Suricata with provenance headers.
+- **AI-agent behaviour detection** (`detect/behaviors.py`, 20 rules + simulators, ATT&CK + MITRE ATLAS,
+  235-technique catalogue vendored at `tools/atlas/`).
+- **Decoys/honeytokens** (`decoys.py`), **CMDB** (`cmdb.py`), **persistent cases** (`blue_state.py`),
+  **scheduled workflows** (`workflow_scheduler.py`), **integration allowlist** (`integration_policy.py`),
+  **extra telemetry connectors** (`detect/connectors_ext.py`: Windows/Sysmon/WEF XML, PowerShell,
+  Defender/XDR, Entra, M365, Azure, GCP, Kubernetes audit, Docker, Splunk HEC), **Sigma corpus import**
+  (`detect/sigma_corpus.py`).
+- **Shadow-mode response** — state-changing actions default to preview-only; explicit time-boxed
+  promotion (`respond shadow --promote --ttl`, `POST /api/soc/shadow`) with auto-expiry and hourly cap.
+- **Ops surfaces** — CLI `ingest`, `export`, `decoy`, `asset`, `workflow`, `integration`, `intel`,
+  `respond shadow`; WebUI `/api/soc/{ingest/health,ingest/tail,ingest/dead-letters,export,decoys,assets,
+  workflows,integrations,intel,behaviors,shadow,sigma-corpus/import}` + SOC **Operations** card.
+- **Sandbox fail-closed fix** — the rlimit degraded tier can no longer run unconfined when Landlock /
+  seccomp / child-layer installation fails (exit 125 marker, parent returns degraded error); the
+  read-write host-`/` unshare leak was closed (only the workspace is writable).
+- **Coverage generator** — now also exercises every behaviour rule through the real purple simulator
+  (`docs/DEFENSE_COVERAGE.md`: 27/27 rule-technique tests detected, gaps=[], 20/20 behaviour rules
+  simulated, 18 direct alerts).
+- **Tests** — full suite: **503 passed** (~86 s).
+
+### Final bug-check pass (unfin.txt round)
+
+- **Out-of-scope invariant on re-evaluation** (`detect/engine.py`): stored out-of-scope
+  telemetry (rows flagged `in_scope=0`) was inert during `ingest` but got detected when
+  re-evaluated by `detect run` / `task_detect_sweep` (`engine.evaluate(store.list_events())`).
+  `evaluate()` now drops out-of-scope events before any signal producer, `_window_events()`
+  excludes them from correlation windows, baseline history ignores them, and the CLI/scheduler
+  callers filter them as well. Regression tests:
+  `test_scope_invariant_stored_out_of_scope_events_stay_inert_on_reevaluate` (includes mixed
+  in-scope + out-of-scope correlation check).
+- **Malformed rule validation** (`detect/engine.py::add_rule`): rules with no title or no
+  detection selection are rejected with `ValueError` before entering the active rule set
+  (previously accepted silently as never-firing rules). Test:
+  `test_add_rule_rejects_malformed_or_empty_rules`.
+- **WebUI local-API path confinement** (`webui.py`): `POST /api/soc/export` `out_dir` must
+  stay inside the data directory; `POST /api/soc/ingest/tail` only tails from the data dir,
+  `/var/log`, `/tmp` (or `AGENTIC_KALI_TAIL_ROOTS`) — arbitrary file read/write via the local
+  API is refused with 403. Operator CLI commands are unaffected. Assertions added to
+  `test_gui_soc_operations_surfaces`.
+
 ## Remaining gaps (honest)
 
 - **Coverage** 27/46 ATT&CK catalogued techniques; remaining gaps listed in
-  `docs/DEFENSE_COVERAGE.md` (no hand-edited claims).
+  `docs/DEFENSE_COVERAGE.md` (no hand-edited claims). Behaviour-axis rules add a separate 20-rule
+  AI-agent detection layer (18 verified by direct alert; the two weak Bedrock base rules rely on the
+  correlation rule by design).
+- **Behaviour rules marked MIT-adapted** — their upstream `source` path is recorded per rule; no
+  Argus files were copied verbatim (`docs/ARGUS_ADAPTATIONS.md`).
 - **Blue "coverage review"** in combined campaigns is advisory (reports gaps/recommendations); it does
   not auto-author Sigma rules except via the verified-finding purple scenario.
 - **Enterprise scale / multi-host**: single-host local SQLite; no distributed sensors, multi-tenant
@@ -123,4 +186,5 @@ Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; lim
 
 `docs/PLANNER_ARCHITECTURE.md`, `docs/RED_TEAM.md`, `docs/BLUE_TEAM.md`, `docs/PURPLE_TEAM.md`,
 `docs/SECURITY_ARCHITECTURE.md`, `docs/DEFENSE_COVERAGE.md`, `docs/PARITY.md`,
-`docs/FEATURE_PARITY.md`, `docs/ARCHITECTURE.md`, `README.md`.
+`docs/FEATURE_PARITY.md`, `docs/ARCHITECTURE.md`, `docs/AAD_ADAPTATIONS.md`,
+`docs/ARGUS_ADAPTATIONS.md`, `NOTICE`, `README.md`.

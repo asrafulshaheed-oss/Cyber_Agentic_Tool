@@ -23,6 +23,27 @@ Cyber_Agentic_Tool source distribution remains under Apache-2.0. The
 reference projects' own licenses continue to govern their respective
 repositories.
 
+Adapted third-party content (included)
+--------------------------------------
+
+Two additional reference projects contributed adapted content that is included in
+this distribution. Full per-area provenance is recorded in
+docs/ARGUS_ADAPTATIONS.md and docs/AAD_ADAPTATIONS.md.
+
+- agentic-attack-detections (MIT, Copyright (c) 2026 ThreatDefence Pty Ltd and
+  contributors, https://github.com/ThreatDefence/agentic-attack-detections):
+  vendored ATLAS technique catalogue (tools/atlas/atlas-techniques.json), adapted
+  AI-agent behaviour detection rules (agentic_kali/detect/behaviors.py), adapted
+  honeytoken word pools (agentic_kali/decoys.py), and the external Sigma corpus
+  import concept (agentic_kali/detect/sigma_corpus.py). The MIT license text is
+  reproduced in docs/AAD_ADAPTATIONS.md and remains in force for those portions.
+- Argus Agentic SOC Platform (Apache-2.0, Copyright 2026 SECLINK): clean-room
+  re-implementation of the CMDB asset-inventory pattern
+  (agentic_kali/cmdb.py), external-integration allowlist policy
+  (agentic_kali/integration_policy.py), persistent case model and scheduled SOC
+  workflows (agentic_kali/workflow_scheduler.py). Apache-2.0 notice reproduced in
+  docs/ARGUS_ADAPTATIONS.md.
+
 Other references
 ----------------
 

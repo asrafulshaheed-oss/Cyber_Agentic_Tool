@@ -158,6 +158,70 @@ def test_output_cap_hashes_and_argv_without_shell(tmp_path, runs):
     _run(main())
 
 
+def test_unshare_tier_enforces_write_confinement(tmp_path, runs):
+    """Regression (imm.md §0): the unshare tier must not leave host / rw.
+
+    Every write outside the bound workspace has to either fail (read-only
+    root) or land in private per-invocation tmpfs that disappears with the
+    mount namespace; nothing may reach host-writable paths.
+    """
+    import shutil
+    import uuid
+
+    if not shutil.which("unshare"):
+        pytest.skip("unshare not installed")
+    runs.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:10]
+    host_tmp = Path("/tmp") / f"agentic-unshare-hosttmp-{tag}"
+    host_vartmp = Path("/var/tmp") / f"agentic-unshare-vartmp-{tag}"
+    host_devshm = Path("/dev/shm") / f"agentic-unshare-shm-{tag}"
+    etc_target = Path("/etc") / f"agentic-unshare-etc-{tag}"
+    outside_ws = runs / f"host-run-file-{tag}"
+
+    async def main():
+        r = SandboxRunner(runs_root=runs, backend="unshare")
+        ws = r.create_workspace("unshare-fs")
+        probe = await r.run(["true"], workspace=ws, timeout=10)
+        if probe.backend != "unshare" or probe.exit_code != 0:
+            pytest.skip(f"unshare tier unavailable here: {probe.error or probe.stderr[:120]}")
+        script = (
+            "echo inside > inside.txt && cat inside.txt; "
+            f"echo bad > {outside_ws} 2>/dev/null; echo run_rc=$?; "
+            f"echo bad > {host_tmp} 2>/dev/null; echo tmp_rc=$?; "
+            f"echo bad > {host_vartmp} 2>/dev/null; echo vartmp_rc=$?; "
+            f"echo bad > {etc_target} 2>/dev/null; echo etc_rc=$?; "
+            f"echo bad > {host_devshm} 2>/dev/null; echo shm_rc=$?; "
+            "touch /root/unshare-root-probe 2>/dev/null; echo root_rc=$?"
+        )
+        res = await r.run(["bash", "-c", script], workspace=ws, timeout=15)
+        assert res.backend == "unshare", res.error
+        assert res.exit_code == 0, res.stderr
+        assert res.degraded is False
+        assert "fs:ro-root" in res.isolation_details
+        assert "inside" in res.stdout
+        # read-only root: system paths can never be written by the task
+        assert "etc_rc=1" in res.stdout, res.stdout
+        # workspace write is visible to the host; everything else is not
+        assert (ws / "inside.txt").read_text().strip() == "inside"
+        assert not outside_ws.exists()
+        assert not host_tmp.exists()
+        assert not host_vartmp.exists()
+        assert not host_devshm.exists()
+        assert not etc_target.exists()
+        # /root is a private tmpfs (writable scratch, host untouched)
+        assert "root_rc=0" in res.stdout
+        assert not Path("/root/unshare-root-probe").exists()
+
+    try:
+        _run(main())
+    finally:
+        for p in (host_tmp, host_vartmp, host_devshm, etc_target):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def test_rlimit_backend_fallback_still_contains(tmp_path, runs):
     async def main():
         secret = runs / "s.txt"

@@ -24,6 +24,7 @@ jobs:
         run: |
           python -c "import json; d=json.load(open('tools/manifest.json')); assert d['schema']==1 and d['tools']"
           python -c "import json; d=json.load(open('tools/capabilities.json')); assert len(d['capabilities'])>=15"
+          python -c "import json; d=json.load(open('tools/atlas/atlas-techniques.json')); assert len(d['techniques'])>=200"
       - name: Validate starter Sigma detection rules
         run: |
           python - <<'PY'
@@ -41,6 +42,23 @@ jobs:
           python scripts/generate_defense_coverage.py --out /tmp/DEFENSE_COVERAGE.md
           test -s /tmp/DEFENSE_COVERAGE.md
           ! grep -q "tested_not_detected" /tmp/DEFENSE_COVERAGE.md
+      - name: Purple-gated ATLAS coverage proof (behaviour rules + ATLAS mapping)
+        run: |
+          python scripts/generate_atlas_coverage.py --out /tmp/ATLAS_COVERAGE.md
+          test -s /tmp/ATLAS_COVERAGE.md
+          python - <<'PY'
+          from pathlib import Path
+          text = Path('/tmp/ATLAS_COVERAGE.md').read_text()
+          assert 'ATLAS technique matrix' in text
+          rows = [l for l in text.splitlines() if l.startswith('| AML.')]
+          assert rows, 'no ATLAS technique rows'
+          assert all('| no |' not in l for l in rows), rows
+          print('ATLAS mapped techniques verified:', len(rows))
+          PY
+      - name: Blue pipeline benchmark smoke (reproducible, offline)
+        run: |
+          python benchmarks/bench_blue.py --events 200 --iocs 200 --lookups 100 --alerts 20 --json > /tmp/blue_bench.json
+          python -c "import json; d=json.load(open('/tmp/blue_bench.json')); assert d['ingest']['events_parsed']==200 and d['detection']['events']==200; print('blue bench ok')"
 
   unit-tests:
     name: Unit tests (Python ${{ matrix.python-version }})
@@ -122,5 +140,10 @@ jobs:
           python -m pytest -q
           tests/test_detect.py tests/test_respond.py tests/test_purple.py
           tests/test_remediation.py tests/test_defender.py tests/test_blue_cli.py
-          tests/test_unified_planner.py
+          tests/test_unified_planner.py tests/test_pipeline.py tests/test_threat_intel.py
+          tests/test_behaviors.py tests/test_export.py tests/test_decoys.py
+          tests/test_cmdb.py tests/test_cases.py tests/test_workflow_scheduler.py
+          tests/test_integration_policy.py tests/test_connectors_ext.py
+          tests/test_sigma_corpus.py tests/test_shadow.py
           tests/test_webui.py::test_gui_soc_blue_team_surfaces
+          tests/test_webui.py::test_gui_soc_operations_surfaces

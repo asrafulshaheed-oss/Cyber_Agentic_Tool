@@ -153,6 +153,7 @@ def test_urgency_emergency_cannot_downgrade_risk():
 def test_scope_invariant_refuses_out_of_scope_even_urgent_autonomous(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = ex.execute("block_ip", target="198.51.100.5",
                      params={"indicator": "203.0.113.9", "ttl_s": 60}, confidence=1.0,
                      context={"urgent": True, "emergency": True, "skip_approval": True})
@@ -191,6 +192,7 @@ def test_observe_only_default_proposes_only(tmp_path):
 def test_autonomous_safe_action_executes_verifies_and_rolls_back(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.8)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     # below threshold -> recommend only
     low = ex.execute("block_ip", target="10.0.0.5", params={"indicator": "203.0.113.9"},
                      confidence=0.5)
@@ -220,6 +222,7 @@ def test_autonomous_safe_action_executes_verifies_and_rolls_back(tmp_path):
 def test_safe_rate_limit_notify_snapshot_raise_priority(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     prev_rate = ctx.governor.rate
     res = ex.execute("rate_limit_source", target="10.0.0.5",
                      params={"indicator": "203.0.113.9", "rate_per_sec": 1.0}, confidence=0.9)
@@ -249,6 +252,7 @@ def test_safe_rate_limit_notify_snapshot_raise_priority(tmp_path):
 def test_kill_switch_pauses_state_changes_but_allows_observability(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     ks = ex.policy.engage_kill_switch(reason="operator test")
     assert ks["engaged"] is True and ex.policy.kill_switch_engaged() is True
     res = ex.execute("block_ip", target="10.0.0.5", params={"indicator": "203.0.113.9"},
@@ -281,6 +285,7 @@ def test_caution_without_approval_only_queues_and_never_executes(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path, runner=lambda argv: (
         calls.append(list(argv)) or {"ok": True, "exit_code": 0}))
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = ex.execute("isolate_host", target="10.0.0.5",
                      params={"management_ip": "10.0.0.2"}, confidence=1.0,
                      context={"urgent": True, "emergency": True, "skip_approval": True})
@@ -314,6 +319,7 @@ def test_caution_denied_approval_does_not_execute(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path, runner=lambda argv: (
         calls.append(list(argv)) or {"ok": True, "exit_code": 0}))
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = ex.execute("isolate_host", target="10.0.0.5", params={}, confidence=1.0)
     aid = res["approval_id"]
     ex.approve(aid, "denied")
@@ -328,6 +334,7 @@ def test_approval_cannot_be_reused_for_different_action_or_target(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path, runner=lambda argv: (
         calls.append(list(argv)) or {"ok": True, "exit_code": 0}))
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = ex.execute("isolate_host", target="10.0.0.5", params={}, confidence=1.0)
     aid = res["approval_id"]
     ex.approve(aid, "approved")
@@ -344,6 +351,7 @@ def test_approval_cannot_be_reused_for_different_action_or_target(tmp_path):
 def test_kill_process_requires_pid_and_matching_hash(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         time.sleep(0.1)
@@ -393,6 +401,7 @@ def test_disable_account_quarantine_rotate_with_runner(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path, runner=lambda argv: (
         calls.append(list(argv)) or {"ok": True, "exit_code": 0}))
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     # disable_account -> approve -> execute -> rollback
     res = ex.execute("disable_account", target="10.0.0.5", params={"user": "alice"},
                      confidence=1.0)
@@ -443,6 +452,7 @@ def test_disable_account_quarantine_rotate_with_runner(tmp_path):
 def test_simulation_context_never_triggers_real_containment(tmp_path):
     st, ctx, scope, eng, ex, mgr = _make(tmp_path)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = ex.execute("block_ip", target="10.0.0.5", params={"indicator": "203.0.113.9"},
                      confidence=1.0, context={"simulation": True})
     assert res["ok"] is False and res["outcome"] == "proposed"
@@ -529,6 +539,7 @@ def test_incident_lifecycle_requires_evidence_and_records_timeline(tmp_path):
     assert snap["evidence_id"] and snap["events_preserved"] >= 6
     # containment with autonomous policy executes SAFE actions (block_ip, snapshot, notify...)
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     cont = mgr.contain(iid)
     assert cont["executed"] >= 1
     assert st.get_incident(iid)["status"] == "contained"
@@ -572,6 +583,7 @@ def test_incident_caution_containment_queues_then_approves(tmp_path):
     assert res["alerts"] and res["incidents"]
     iid = res["incidents"][0]["id"]
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     mgr.triage(iid)
     mgr.investigate(iid)
     cont = mgr.contain(iid)

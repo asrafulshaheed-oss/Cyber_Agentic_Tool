@@ -31,7 +31,7 @@ _INCIDENT_TRANSITIONS = {
     "false_positive": set(),
 }
 _RESPONSE_OUTCOMES = ("proposed", "awaiting_approval", "approved", "denied", "executed",
-                      "verified", "rolled_back", "failed", "refused")
+                      "verified", "rolled_back", "failed", "refused", "shadow")
 
 
 def _bnow() -> float:
@@ -371,6 +371,25 @@ class BlueStoreMixin:
             basis = f"{rule.get('source', 'local')}|{rule.get('title', '')}|{rule.get('rule_text', '')[:400]}"
             rid = "R-" + hashlib.sha1(basis.encode("utf-8", errors="replace")).hexdigest()[:12]
         now = _bnow()
+        tags = rule.get("tags")
+        if tags is None:
+            tags = rule.get("tags_json")
+        if isinstance(tags, str):
+            tags_json = tags
+        else:
+            tags_json = json.dumps(list(tags or []), default=str)
+        atlas = rule.get("atlas")
+        if atlas is None:
+            atlas = rule.get("atlas_json")
+        atlas_json = atlas if isinstance(atlas, str) else json.dumps(list(atlas or []), default=str)
+        ls = rule.get("logsource")
+        if ls is None:
+            ls = rule.get("logsource_json")
+        logsource_json = ls if isinstance(ls, str) else json.dumps(ls or {}, default=str)
+        prov = rule.get("provenance")
+        if prov is None:
+            prov = rule.get("provenance_json")
+        provenance_json = prov if isinstance(prov, str) else json.dumps(prov or {}, default=str)
         with self._lock:
             existing = self.conn.execute(
                 "SELECT version, created FROM detection_rules WHERE id=?", (rid,)).fetchone()
@@ -378,24 +397,37 @@ class BlueStoreMixin:
             created = float(existing["created"]) if existing else now
             self.conn.execute(
                 "INSERT INTO detection_rules(id, source, rule_text, language, enabled, version, "
-                "mitre_technique, severity, description, title, auto_generated, created, updated) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "mitre_technique, severity, description, title, auto_generated, created, updated, "
+                "tags_json, atlas_json, logsource_json, provenance_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET source=excluded.source, rule_text=excluded.rule_text, "
                 "language=excluded.language, enabled=excluded.enabled, version=excluded.version, "
                 "mitre_technique=excluded.mitre_technique, severity=excluded.severity, "
                 "description=excluded.description, title=excluded.title, "
-                "auto_generated=excluded.auto_generated, updated=excluded.updated",
+                "auto_generated=excluded.auto_generated, updated=excluded.updated, "
+                "tags_json=excluded.tags_json, atlas_json=excluded.atlas_json, "
+                "logsource_json=excluded.logsource_json, provenance_json=excluded.provenance_json",
                 (rid, str(rule.get("source") or "local"), str(rule.get("rule_text") or ""),
                  str(rule.get("language") or "sigma"), int(bool(rule.get("enabled", True))), ver,
                  str(rule.get("mitre_technique") or ""), str(rule.get("severity") or "medium"),
                  str(rule.get("description") or ""), str(rule.get("title") or ""),
-                 int(bool(rule.get("auto_generated", False))), created, now))
+                 int(bool(rule.get("auto_generated", False))), created, now,
+                 tags_json, atlas_json, logsource_json, provenance_json))
             self.conn.commit()
         return rid
 
     def _table_exists(self, name: str) -> bool:
         r = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
         return bool(r)
+
+    def _rule_row(self, row) -> dict:
+        d = dict(row)
+        for src, dst, default in (("tags_json", "tags", []), ("atlas_json", "atlas", []),
+                                  ("logsource_json", "logsource", {}),
+                                  ("provenance_json", "provenance", {})):
+            raw = d.pop(src, None)
+            d[dst] = _bjson(raw, default) if raw not in (None, "") else default
+        return d
 
     def list_rules(self, *, enabled: bool | None = None, limit: int = 500) -> list[dict]:
         if enabled is None:
@@ -405,11 +437,11 @@ class BlueStoreMixin:
             rows = self.conn.execute(
                 "SELECT * FROM detection_rules WHERE enabled=? ORDER BY created LIMIT ?",
                 (int(bool(enabled)), int(limit))).fetchall()
-        return [dict(r) for r in rows]
+        return [self._rule_row(r) for r in rows]
 
     def get_rule(self, rule_id: str) -> dict | None:
         r = self.conn.execute("SELECT * FROM detection_rules WHERE id=?", (rule_id,)).fetchone()
-        return dict(r) if r else None
+        return self._rule_row(r) if r else None
 
     def set_rule_enabled(self, rule_id: str, enabled: bool) -> bool:
         with self._lock:
@@ -421,31 +453,58 @@ class BlueStoreMixin:
     # ======================================================================
     # incidents + timeline
     # ======================================================================
+    _CASE_PRIORITY = {"critical": 1, "high": 2, "medium": 4, "low": 6, "info": 8}
+    _SLA_HOURS = {"critical": 4.0, "high": 8.0, "medium": 24.0, "low": 72.0, "info": 168.0}
+
     def create_incident(self, incident: dict) -> str:
         iid = str(incident.get("id") or ("INC-" + uuid.uuid4().hex[:10]))
         now = _bnow()
+        severity = str(incident.get("severity") or "medium")
+        priority = int(incident.get("priority") or self._CASE_PRIORITY.get(severity.lower(), 4))
+        sla_due = float(incident.get("sla_due") or 0.0)
+        if not sla_due:
+            sla_due = now + 3600.0 * float(self._SLA_HOURS.get(severity.lower(), 24.0))
+        tags = incident.get("tags")
+        if tags is None:
+            tags = []
+        if isinstance(tags, str):
+            try:
+                tags = json.loads(tags)
+            except Exception:
+                tags = [t.strip() for t in tags.split(",") if t.strip()]
         with self._lock:
             self.conn.execute(
                 "INSERT INTO incidents(id, title, severity, status, confidence, asset, owner_agent, "
                 "summary, root_cause, impact_json, created_at, updated_at, closed_at, "
-                "evidence_ids_json, related_alerts_json, compliance_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (iid, str(incident.get("title") or ""), str(incident.get("severity") or "medium"),
+                "evidence_ids_json, related_alerts_json, compliance_json, owner, campaign_id, "
+                "sla_due, tags_json, priority, merged_into) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (iid, str(incident.get("title") or ""), severity,
                  str(incident.get("status") or "new"), float(incident.get("confidence", 0.0) or 0.0),
                  str(incident.get("asset") or ""), str(incident.get("owner_agent") or "defender"),
                  str(incident.get("summary") or ""), str(incident.get("root_cause") or ""),
                  json.dumps(incident.get("impact") or {}, default=str), now, now, 0.0,
                  json.dumps(incident.get("evidence_ids") or [], default=str),
                  json.dumps(incident.get("related_alerts") or [], default=str),
-                 json.dumps(incident.get("compliance") or {}, default=str)))
+                 json.dumps(incident.get("compliance") or {}, default=str),
+                 str(incident.get("owner") or ""), str(incident.get("campaign_id") or ""),
+                 sla_due, json.dumps(list(tags or []), default=str), priority,
+                 str(incident.get("merged_into") or "")))
             self.conn.commit()
         return iid
 
     def _incident_row(self, row) -> dict:
         d = dict(row)
         for k, dst in (("impact_json", "impact"), ("evidence_ids_json", "evidence_ids"),
-                       ("related_alerts_json", "related_alerts"), ("compliance_json", "compliance")):
-            d[dst] = _bjson(d.pop(k, None), [] if "ids" in k or "alerts" in k else {})
+                       ("related_alerts_json", "related_alerts"), ("compliance_json", "compliance"),
+                       ("tags_json", "tags")):
+            d[dst] = _bjson(d.pop(k, None), [] if "ids" in k or "alerts" in k or k == "tags_json" else {})
+        # convenience aliases for the persistent case model
+        d.setdefault("owner", "")
+        d.setdefault("campaign_id", "")
+        d.setdefault("sla_due", 0.0)
+        d.setdefault("priority", 4)
+        d.setdefault("merged_into", "")
         return d
 
     def get_incident(self, incident_id: str) -> dict | None:
@@ -456,24 +515,39 @@ class BlueStoreMixin:
         out["timeline"] = self.list_timeline(incident_id)
         out["events"] = self.list_incident_events(incident_id)
         out["response_actions"] = self.list_response_actions(incident_id=incident_id)
+        out["comments"] = self.list_case_comments(incident_id)
         return out
 
-    def list_incidents(self, *, status: str = "", asset: str = "", limit: int = 200) -> list[dict]:
+    def list_incidents(self, *, status: str = "", asset: str = "", owner: str = "",
+                       tag: str = "", campaign_id: str = "", include_merged: bool = False,
+                       limit: int = 200) -> list[dict]:
         clauses, params = [], []
         if status:
             clauses.append("status=?"); params.append(status)
         if asset:
             clauses.append("asset=?"); params.append(asset)
+        if owner:
+            clauses.append("owner=?"); params.append(owner)
+        if campaign_id:
+            clauses.append("campaign_id=?"); params.append(campaign_id)
+        if tag:
+            clauses.append("tags_json LIKE ?"); params.append(f'%"{tag}"%')
+        if not include_merged:
+            clauses.append("COALESCE(merged_into,'')=''")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.conn.execute(
-            f"SELECT * FROM incidents {where} ORDER BY updated_at DESC LIMIT ?",
+            f"SELECT * FROM incidents {where} ORDER BY priority ASC, updated_at DESC LIMIT ?",
             (*params, int(limit))).fetchall()
         return [self._incident_row(r) for r in rows]
 
     def update_incident(self, incident_id: str, **fields) -> dict:
         allowed = {"title", "severity", "confidence", "asset", "owner_agent", "summary",
                    "root_cause", "impact_json", "evidence_ids_json", "related_alerts_json",
-                   "compliance_json", "closed_at"}
+                   "compliance_json", "closed_at", "owner", "campaign_id", "sla_due",
+                   "tags_json", "priority", "merged_into"}
+        if "tags" in fields and "tags_json" not in fields:
+            fields = dict(fields)
+            fields["tags_json"] = fields.pop("tags")
         sets, params = [], []
         for k, v in fields.items():
             if k not in allowed:
@@ -491,6 +565,156 @@ class BlueStoreMixin:
             self.conn.execute(f"UPDATE incidents SET {', '.join(sets)} WHERE id=?", params)
             self.conn.commit()
         return self.get_incident(incident_id) or {}
+
+    # ==================================================================
+    # persistent case management (owner, comments, merge, SLA)
+    # ==================================================================
+    def add_case_comment(self, incident_id: str, body: str, *, actor: str = "analyst",
+                         kind: str = "note") -> dict:
+        if not self.conn.execute("SELECT 1 FROM incidents WHERE id=?", (incident_id,)).fetchone():
+            raise KeyError(f"incident not found: {incident_id}")
+        text = str(body or "").strip()
+        if not text:
+            raise ValueError("comment body is required")
+        now = _bnow()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO case_comments(incident_id, ts, actor, body, kind) VALUES (?,?,?,?,?)",
+                (incident_id, now, str(actor or "analyst"), text[:4000], str(kind or "note")))
+            self.conn.execute("UPDATE incidents SET updated_at=? WHERE id=?", (now, incident_id))
+            self.conn.commit()
+            cid = cur.lastrowid
+        try:
+            self.append_audit(actor, "case_comment_added", incident_id, text[:200],
+                              detail={"comment_id": cid, "kind": kind})
+        except Exception:
+            pass
+        return {"id": cid, "incident_id": incident_id, "ts": now, "actor": str(actor or "analyst"),
+                "body": text[:4000], "kind": str(kind or "note")}
+
+    def list_case_comments(self, incident_id: str, limit: int = 200) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM case_comments WHERE incident_id=? ORDER BY id LIMIT ?",
+            (incident_id, int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def assign_case(self, incident_id: str, owner: str, *, actor: str = "analyst") -> dict:
+        inc = self.get_incident(incident_id)
+        if not inc:
+            raise KeyError(f"incident not found: {incident_id}")
+        out = self.update_incident(incident_id, owner=str(owner or ""))
+        self.add_case_comment(incident_id, f"assigned to {owner or 'unassigned'} by {actor}",
+                              actor=actor, kind="assignment")
+        return out
+
+    def merge_case(self, source_id: str, target_id: str, *, actor: str = "analyst",
+                   evidence_id: str = "", note: str = "") -> dict:
+        """Merge a duplicate case into another persistent case (append-only trail)."""
+        if source_id == target_id:
+            raise ValueError("cannot merge a case into itself")
+        src = self.get_incident(source_id)
+        dst = self.get_incident(target_id)
+        if not src or not dst:
+            raise KeyError("both source and target incidents must exist")
+        if src.get("merged_into"):
+            raise ValueError(f"incident already merged into {src.get('merged_into')}")
+        if dst.get("merged_into"):
+            raise ValueError(f"target incident is itself merged into {dst.get('merged_into')}")
+        now = _bnow()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE incidents SET merged_into=?, updated_at=? WHERE id=?",
+                (target_id, now, source_id))
+            self.conn.commit()
+        self.add_case_comment(
+            target_id, f"merged case {source_id} into {target_id} by {actor}" +
+            (f": {note}" if note else ""), actor=actor, kind="merge")
+        self.add_case_comment(
+            source_id, f"case merged into {target_id} by {actor}", actor=actor, kind="merge")
+        closed = False
+        if evidence_id:
+            for st_name in ("closed",):
+                try:
+                    self.transition_incident(source_id, st_name, evidence_id=evidence_id,
+                                             note=note or f"merged into {target_id}")
+                    closed = True
+                except Exception:
+                    closed = False
+        try:
+            self.append_audit(actor, "case_merged", source_id,
+                              f"merged into {target_id}" + (f": {note}" if note else ""),
+                              evidence_id=evidence_id, detail={"source": source_id, "target": target_id})
+        except Exception:
+            pass
+        return {"ok": True, "source": self.get_incident(source_id),
+                "target": self.get_incident(target_id), "closed_source": closed}
+
+    def close_merged_cases(self, *, actor: str = "analyst") -> int:
+        """Optional lifecycle helper: close duplicate cases whose target is closed."""
+        closed = 0
+        rows = self.conn.execute(
+            "SELECT id, merged_into FROM incidents WHERE COALESCE(merged_into,'')!='' "
+            "AND status NOT IN ('closed','false_positive')").fetchall()
+        for r in rows:
+            tgt = self.conn.execute("SELECT status FROM incidents WHERE id=?",
+                                    (r["merged_into"],)).fetchone()
+            if tgt and tgt["status"] in ("closed", "false_positive"):
+                ev_id = self.add_evidence("", "case_merge", f"{r['id']}->{r['merged_into']}",
+                                          json.dumps({"source": r["id"], "target": r["merged_into"],
+                                                      "actor": actor}))
+                now = _bnow()
+                with self._lock:
+                    row = self.conn.execute(
+                        "SELECT evidence_ids_json FROM incidents WHERE id=?", (r["id"],)).fetchone()
+                    eids = _bjson(row["evidence_ids_json"], []) if row else []
+                    if ev_id not in eids:
+                        eids.append(ev_id)
+                    self.conn.execute(
+                        "UPDATE incidents SET status='closed', closed_at=?, updated_at=?, "
+                        "evidence_ids_json=? WHERE id=?",
+                        (now, now, json.dumps(eids), r["id"]))
+                    self.conn.commit()
+                self.add_case_comment(r["id"], f"duplicate case auto-closed (target "
+                                               f"{r['merged_into']} is closed) by {actor}",
+                                      actor=actor, kind="merge")
+                try:
+                    self.add_timeline(r["id"], observed="merged duplicate case",
+                                      action=f"closed duplicate merged into {r['merged_into']}",
+                                      evidence_id=ev_id, actor=actor)
+                    self.append_audit(actor, "case_merged_closed", r["id"],
+                                      f"duplicate closed because target {r['merged_into']} is closed",
+                                      evidence_id=ev_id)
+                except Exception:
+                    pass
+                closed += 1
+        return closed
+
+    def case_sla_metrics(self, now: float | None = None) -> dict:
+        now = float(now if now is not None else time.time())
+        rows = self.conn.execute(
+            "SELECT id, severity, priority, owner, status, sla_due, created_at FROM incidents "
+            "WHERE COALESCE(merged_into,'')='' AND status NOT IN ('closed','false_positive')"
+        ).fetchall()
+        open_cases = [dict(r) for r in rows]
+        overdue, due_soon, unassigned = [], [], 0
+        by_priority: dict[str, int] = {}
+        by_owner: dict[str, int] = {}
+        for c in open_cases:
+            due = float(c.get("sla_due") or 0)
+            if due and due <= now:
+                overdue.append(c["id"])
+            elif due and due - now <= 3600:
+                due_soon.append(c["id"])
+            if not c.get("owner"):
+                unassigned += 1
+            else:
+                by_owner[c["owner"]] = by_owner.get(c["owner"], 0) + 1
+            p = str(c.get("priority") or 4)
+            by_priority[p] = by_priority.get(p, 0) + 1
+        return {"open": len(open_cases), "overdue": len(overdue),
+                "due_soon": len(due_soon), "unassigned": unassigned,
+                "overdue_ids": overdue, "due_soon_ids": due_soon,
+                "by_priority": by_priority, "by_owner": by_owner, "now": now}
 
     def transition_incident(self, incident_id: str, status: str, *,
                             evidence_id: str = "", note: str = "") -> dict:
@@ -576,8 +800,8 @@ class BlueStoreMixin:
             self.conn.execute(
                 "INSERT INTO response_actions(id, incident_id, action, target, argv_json, risk_class, "
                 "approval_id, executed_at, expires_at, reversible, rollback_ref, outcome, reasoning, "
-                "verified, evidence_id, detail_json, created, updated) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "verified, evidence_id, detail_json, created, updated, asset_class, shadow) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rid, str(action.get("incident_id") or ""), str(action.get("action") or ""),
                  str(action.get("target") or ""), json.dumps(action.get("argv") or [], default=str),
                  str(action.get("risk_class") or "SAFE"), str(action.get("approval_id") or ""),
@@ -585,7 +809,8 @@ class BlueStoreMixin:
                  int(bool(action.get("reversible", True))), str(action.get("rollback_ref") or ""),
                  str(action.get("outcome") or "proposed"), str(action.get("reasoning") or ""),
                  int(bool(action.get("verified", False))), str(action.get("evidence_id") or ""),
-                 json.dumps(action.get("detail") or {}, default=str), now, now))
+                 json.dumps(action.get("detail") or {}, default=str), now, now,
+                 str(action.get("asset_class") or "default"), int(bool(action.get("shadow", False)))))
             self.conn.commit()
         return rid
 
@@ -603,14 +828,15 @@ class BlueStoreMixin:
 
     def update_response_action(self, action_id: str, **fields) -> dict:
         allowed = {"approval_id", "executed_at", "expires_at", "rollback_ref", "outcome",
-                   "verified", "evidence_id", "detail_json", "reasoning", "risk_class", "target"}
+                   "verified", "evidence_id", "detail_json", "reasoning", "risk_class", "target",
+                   "asset_class", "shadow"}
         sets, params = [], []
         for k, v in fields.items():
             if k not in allowed:
                 continue
             if k == "detail_json" and not isinstance(v, str):
                 v = json.dumps(v, default=str)
-            if k in ("verified",):
+            if k in ("verified", "shadow"):
                 v = int(bool(v))
             sets.append(f"{k}=?")
             params.append(v)
@@ -696,30 +922,107 @@ class BlueStoreMixin:
     # ======================================================================
     def set_autonomy_policy(self, asset_class: str, level: str = "observe_only", *,
                             confidence_threshold: float = 0.8, blast_radius: int = 1,
-                            rapid_containment: bool = False, actor: str = "operator") -> dict:
+                            rapid_containment: bool = False, actor: str = "operator",
+                            shadow_mode: bool | None = None, hourly_cap: int | None = None,
+                            promoted_at: float | None = None, promoted_by: str | None = None,
+                            promotion_expires_at: float | None = None,
+                            promotion_reason: str | None = None) -> dict:
         if level not in ("observe_only", "approve_each", "autonomous_low_risk"):
             raise ValueError(f"unknown autonomy level: {level}")
+        cls = asset_class or "default"
+        cur = self.get_autonomy_policy(cls)
+        shadow = int(bool(cur.get("shadow_mode", 1))) if shadow_mode is None else int(bool(shadow_mode))
+        cap = int(cur.get("hourly_cap", 10) if hourly_cap is None else hourly_cap)
+        if cap < 1:
+            raise ValueError("hourly_cap must be >= 1")
+        pat = float(cur.get("promoted_at", 0.0) or 0.0) if promoted_at is None else float(promoted_at)
+        pby = str(cur.get("promoted_by", "") or "") if promoted_by is None else str(promoted_by)
+        pexp = (float(cur.get("promotion_expires_at", 0.0) or 0.0)
+                if promotion_expires_at is None else float(promotion_expires_at))
+        preason = (str(cur.get("promotion_reason", "") or "") if promotion_reason is None
+                   else str(promotion_reason))
         with self._lock:
             self.conn.execute(
                 "INSERT INTO autonomy_policies(asset_class, level, confidence_threshold, blast_radius, "
-                "rapid_containment, updated, actor) VALUES (?,?,?,?,?,?,?) "
+                "rapid_containment, updated, actor, shadow_mode, hourly_cap, promoted_at, promoted_by, "
+                "promotion_expires_at, promotion_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(asset_class) DO UPDATE SET level=excluded.level, "
                 "confidence_threshold=excluded.confidence_threshold, blast_radius=excluded.blast_radius, "
                 "rapid_containment=excluded.rapid_containment, updated=excluded.updated, "
-                "actor=excluded.actor",
-                (asset_class or "default", level, float(confidence_threshold), int(blast_radius),
-                 int(bool(rapid_containment)), _bnow(), actor or "operator"))
+                "actor=excluded.actor, shadow_mode=excluded.shadow_mode, hourly_cap=excluded.hourly_cap, "
+                "promoted_at=excluded.promoted_at, promoted_by=excluded.promoted_by, "
+                "promotion_expires_at=excluded.promotion_expires_at, "
+                "promotion_reason=excluded.promotion_reason",
+                (cls, level, float(confidence_threshold), int(blast_radius),
+                 int(bool(rapid_containment)), _bnow(), actor or "operator", shadow, cap,
+                 pat, pby, pexp, preason))
             self.conn.commit()
-        return self.get_autonomy_policy(asset_class)
+        return self.get_autonomy_policy(cls)
+
+    def promote_autonomy_policy(self, asset_class: str = "default", *, ttl_seconds: float = 3600.0,
+                                actor: str = "operator", reason: str = "") -> dict:
+        """Promote an asset-class policy out of shadow mode for a bounded TTL."""
+        ttl = float(ttl_seconds or 0.0)
+        if ttl <= 0:
+            raise ValueError("promotion TTL must be positive (bounded live promotion)")
+        cls = asset_class or "default"
+        cur = self.get_autonomy_policy(cls)
+        now = _bnow()
+        updated = self.set_autonomy_policy(
+            cls, str(cur.get("level") or "observe_only"),
+            confidence_threshold=float(cur.get("confidence_threshold", 0.8) or 0.8),
+            blast_radius=int(cur.get("blast_radius", 1) or 1),
+            rapid_containment=bool(cur.get("rapid_containment", 0)),
+            actor=actor, shadow_mode=False, hourly_cap=int(cur.get("hourly_cap", 10) or 10),
+            promoted_at=now, promoted_by=actor, promotion_expires_at=now + ttl,
+            promotion_reason=str(reason or ""))
+        try:
+            self.append_audit(actor, "autonomy_policy_promoted", cls,
+                              f"promoted to live for {ttl:.0f}s (expires {now + ttl:.0f}): {reason}",
+                              detail={"asset_class": cls, "ttl_seconds": ttl,
+                                      "promotion_expires_at": now + ttl,
+                                      "policy": updated})
+        except Exception:
+            pass
+        return updated
+
+    def enable_shadow_mode(self, asset_class: str = "default", *, actor: str = "operator",
+                           reason: str = "") -> dict:
+        """Return a policy to shadow mode and revoke any live promotion."""
+        cls = asset_class or "default"
+        cur = self.get_autonomy_policy(cls)
+        updated = self.set_autonomy_policy(
+            cls, str(cur.get("level") or "observe_only"),
+            confidence_threshold=float(cur.get("confidence_threshold", 0.8) or 0.8),
+            blast_radius=int(cur.get("blast_radius", 1) or 1),
+            rapid_containment=bool(cur.get("rapid_containment", 0)),
+            actor=actor, shadow_mode=True, hourly_cap=int(cur.get("hourly_cap", 10) or 10),
+            promoted_at=0.0, promoted_by="", promotion_expires_at=0.0,
+            promotion_reason=str(reason or ""))
+        try:
+            self.append_audit(actor, "autonomy_policy_shadowed", cls,
+                              f"shadow mode re-enabled: {reason}", detail={"policy": updated})
+        except Exception:
+            pass
+        return updated
 
     def get_autonomy_policy(self, asset_class: str = "default") -> dict:
         r = self.conn.execute("SELECT * FROM autonomy_policies WHERE asset_class=?",
                               (asset_class or "default",)).fetchone()
         if r:
-            return dict(r)
+            d = dict(r)
+            d.setdefault("shadow_mode", 1)
+            d.setdefault("hourly_cap", 10)
+            d.setdefault("promoted_at", 0.0)
+            d.setdefault("promoted_by", "")
+            d.setdefault("promotion_expires_at", 0.0)
+            d.setdefault("promotion_reason", "")
+            return d
         return {"asset_class": asset_class or "default", "level": "observe_only",
                 "confidence_threshold": 0.8, "blast_radius": 1, "rapid_containment": 0,
-                "updated": 0.0, "actor": ""}
+                "updated": 0.0, "actor": "", "shadow_mode": 1, "hourly_cap": 10,
+                "promoted_at": 0.0, "promoted_by": "", "promotion_expires_at": 0.0,
+                "promotion_reason": ""}
 
     def list_autonomy_policies(self) -> list[dict]:
         rows = self.conn.execute("SELECT * FROM autonomy_policies ORDER BY asset_class").fetchall()

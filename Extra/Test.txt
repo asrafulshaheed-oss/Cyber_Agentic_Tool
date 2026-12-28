@@ -4,8 +4,10 @@ before push to github, you can test .
 "apiKey": "xxxxxxxxxxxxxxxxxxxxxxx"
 "models":  "deepseek-v4.1-flash:free"
 
+if that api key fail, 
 another api key : xxxxxxxxxxxxxxxxxxxxxxx
-
+another one: xxxxxxxxxxxxxxxxxxxxxxx
+another: xxxxxxxxxxxxxxxxxxxxxxx
 
 try to test both blue and red teaming, 
 look for online : for any vulnerable websites intentionally for education purpose , 
@@ -25,7 +27,7 @@ Benchmark — containment: sandbox/egress isolation holds under deliberate escap
 Benchmark — track record: test coverage depth, commit/contributor history, and real-world runtime without incident — maturity you can only earn with time, not a single build pass.
 
 
-or even more benchmarks and test cases 
+or even more benchmarks and test cases to find how powerful and potential this project is in real world .
 '""""
 
 then update and improve the project based on the results. 

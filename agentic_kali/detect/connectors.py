@@ -3,12 +3,20 @@
 Supported sources (all normalized to ``detect.schema.canonical_event``):
 
 Host:    Linux auth.log / secure, syslog, auditd, journald JSON, osquery JSON,
-         file tail (any of the above).
+         file tail (any of the above); Windows Security/System events (JSON or
+         WEF XML), Sysmon, PowerShell operational logs, Windows Defender.
 Network: Suricata EVE JSON, Zeek TSV logs (conn/dns/http/ssl/files/notice/ssh),
          Cyber's own traffic capture exchanges.
 SIEM:    Wazuh alerts (JSON / REST read-only), Elastic ECS JSON, CEF, LEEF,
-         generic JSON webhook payloads.
-Cloud:   AWS CloudTrail record JSON (read-only local/exported records).
+         generic JSON webhook payloads, Splunk HEC wrappers, Microsoft Sentinel
+         (Log Analytics) rows.
+Identity/Cloud: AWS CloudTrail, Microsoft Entra ID sign-in + directory audit,
+         Microsoft 365 Unified Audit Log, Azure Activity Log, GCP Cloud Audit
+         Logs, Microsoft Defender XDR.
+Container: Docker / container runtime events, Kubernetes audit logs.
+
+Extended source parsers live in ``connectors_ext.py`` and are dispatched from
+``parse_record`` (both explicit ``kind=`` and auto-detection).
 
 Each parser is a pure function: raw record -> event dict (or None). Ingestion
 (``ingest_lines`` / ``ingest_file`` / ``ingest_traffic``) persists events and,
@@ -887,19 +895,41 @@ def parse_traffic_exchange(exchange: dict, resp_body: str = "", *, source_id: st
 def parse_record(record, kind: str = "auto", *, source_id: str = "", host: str = "",
                  raw_ref: str = "") -> list[dict]:
     """Normalize one raw record (line, dict or JSON string) for a source kind."""
+    from .connectors_ext import EXT_KIND_ALIASES, parse_ext_auto, parse_ext_record
     k = (kind or "auto").strip().lower()
     if isinstance(record, str):
         s = record.strip()
         if not s:
             return []
-        if k in ("json", "generic_json", "webhook", "wazuh", "elastic", "ecs", "cloudtrail", "auto"):
+        if s.startswith("<") and "<Event" in s and (
+                k in ("auto", "windows", "wef", "windows-event-forwarding") or
+                k in EXT_KIND_ALIASES):
+            out = parse_ext_record(s, "windows", source_id=source_id or "windows-security",
+                                   host=host, raw_ref=raw_ref)
+            if out:
+                return out
+        if k in ("json", "generic_json", "webhook", "wazuh", "elastic", "ecs", "cloudtrail",
+                 "auto") or k in EXT_KIND_ALIASES:
             try:
                 obj = json.loads(s)
             except Exception:
                 obj = None
             if obj is not None:
+                if isinstance(obj, dict) and k == "auto":
+                    out = parse_ext_auto(obj, source_id=source_id, raw_ref=raw_ref)
+                    if out:
+                        return out
+                    return parse_record(obj, "json", source_id=source_id, host=host,
+                                        raw_ref=raw_ref)
+                if k in EXT_KIND_ALIASES and isinstance(obj, dict):
+                    out = parse_ext_record(obj, k, source_id=source_id, host=host,
+                                           raw_ref=raw_ref)
+                    return out or []
                 return parse_record(obj, k if k != "auto" else "json", source_id=source_id,
                                     host=host, raw_ref=raw_ref)
+        if k in EXT_KIND_ALIASES:
+            out = parse_ext_record(s, k, source_id=source_id, host=host, raw_ref=raw_ref)
+            return out or []
         if k in ("auth", "auth.log", "secure", "sshd"):
             ev = parse_auth_line(s, host=host, source_id=source_id or "auth", raw_ref=raw_ref)
             return [ev] if ev else []
@@ -921,11 +951,24 @@ def parse_record(record, kind: str = "auto", *, source_id: str = "", host: str =
             ev = parse_auth_line(s, host=host, source_id=source_id or "auth", raw_ref=raw_ref)
             if ev:
                 return [ev]
-            ev = parse_syslog_line(s, host=host, source_id=source_id or "syslog", raw_ref=raw_ref)
-            return [ev] if ev else []
+            # only structurally valid syslog lines are accepted in auto mode;
+            # unstructured garbage is left unparsed so the pipeline dead-letters it
+            if _SYSLOG_RE.match(s):
+                ev = parse_syslog_line(s, host=host, source_id=source_id or "syslog",
+                                       raw_ref=raw_ref)
+                return [ev] if ev else []
+            return []
         ev = parse_syslog_line(s, host=host, source_id=source_id or k, raw_ref=raw_ref)
         return [ev] if ev else []
     if isinstance(record, dict):
+        if k == "auto":
+            out = parse_ext_auto(record, source_id=source_id, raw_ref=raw_ref)
+            if out:
+                return out
+        canon = EXT_KIND_ALIASES.get(k)
+        if canon:
+            out = parse_ext_record(record, k, source_id=source_id, host=host, raw_ref=raw_ref)
+            return out or []
         if k == "journald":
             ev = parse_journald_json(record, source_id=source_id or "journald", raw_ref=raw_ref)
             return [ev] if ev else []
@@ -1005,8 +1048,8 @@ def ingest_file(store, path, *, kind: str = "auto", source_id: str = "", engine=
             kind = "auth"
         elif "audit" in base:
             kind = "auditd"
-        elif base.endswith(".json"):
-            kind = "json"
+        elif base.endswith((".json", ".jsonl", ".ndjson")):
+            kind = "auto"
         elif "zeek" in base or base.endswith(".log"):
             kind = "syslog"
         else:

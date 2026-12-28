@@ -28,7 +28,7 @@ from pathlib import Path
 
 from ..detect.scope import ScopeResolver
 from .policy import AutonomyPolicy
-from .risk import (CAUTION, DESTRUCTIVE, SAFE, classify_response_action)
+from .risk import (CAUTION, DESTRUCTIVE, SAFE, classify_response_action, cmdb_risk_context)
 
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
@@ -380,15 +380,25 @@ class ResponseExecutor:
     def _record(self, action: str, *, incident_id: str, target: str, risk, approval_id: str,
                 outcome: str, reasoning: str, reversible: bool, rollback_ref: str,
                 expires_at: float, detail: dict | None = None, verified: bool = False,
-                evidence_id: str = "") -> str:
-        return self.store.add_response_action({
+                evidence_id: str = "", asset_class: str = "", shadow: bool = False) -> str:
+        d = dict(detail or {})
+        if asset_class:
+            d.setdefault("asset_class", asset_class)
+        rid = self.store.add_response_action({
             "incident_id": incident_id or "", "action": action, "target": target,
             "argv": [action, target], "risk_class": risk.level,
             "approval_id": approval_id or "", "executed_at": 0.0, "expires_at": expires_at,
             "reversible": reversible, "rollback_ref": rollback_ref, "outcome": outcome,
             "reasoning": reasoning, "verified": verified, "evidence_id": evidence_id,
-            "detail": detail or {},
+            "detail": d,
         })
+        if asset_class or shadow:
+            try:
+                self.store.update_response_action(rid, asset_class=asset_class or "default",
+                                                 shadow=bool(shadow))
+            except Exception:
+                pass
+        return rid
 
     # ------------------------------------------------------------------
     # execute
@@ -401,6 +411,21 @@ class ResponseExecutor:
         params = dict(params or {})
         ctx = dict(context or {})
         act = str(action or "").strip().lower()
+        # CMDB enrichment: criticality/owner/tags/class feed risk + policy selection.
+        cmdb_ctx: dict = {}
+        try:
+            cmdb_ctx = cmdb_risk_context(self.store, target)
+            if not cmdb_ctx and "://" in str(target):
+                from urllib.parse import urlsplit
+                host = urlsplit(str(target)).hostname or ""
+                if host:
+                    cmdb_ctx = cmdb_risk_context(self.store, host)
+        except Exception:
+            cmdb_ctx = {}
+        merged_ctx = dict(cmdb_ctx)
+        merged_ctx.update(ctx)
+        ctx = merged_ctx
+        resolved_class = str(asset_class or cmdb_ctx.get("asset_class") or "default")
         risk = classify_response_action(act, target=target, params=params, context=ctx)
 
         # --- 1) Section 0 scope invariant (always, no bypass) -----------
@@ -410,7 +435,8 @@ class ResponseExecutor:
             rid = self._record(act, incident_id=incident_id, target=target, risk=risk,
                                approval_id=approval_id, outcome="refused", reasoning=reason,
                                reversible=risk.reversible, rollback_ref="", expires_at=0.0,
-                               detail={"scope": scope_res, "risk": risk.to_dict()})
+                               detail={"scope": scope_res, "risk": risk.to_dict()},
+                               asset_class=resolved_class)
             self._audit(actor, "response_refused_out_of_scope", target, reason,
                         detail={"action": act, "action_id": rid, "scope": scope_res})
             self._timeline(incident_id, observed=observed or f"response requested: {act}",
@@ -426,7 +452,8 @@ class ResponseExecutor:
             rid = self._record(act, incident_id=incident_id, target=target, risk=risk,
                                approval_id=approval_id, outcome="refused", reasoning=reason,
                                reversible=risk.reversible, rollback_ref=risk.rollback_hint,
-                               expires_at=0.0, detail={"risk": risk.to_dict()})
+                               expires_at=0.0, detail={"risk": risk.to_dict()},
+                               asset_class=resolved_class)
             self._audit(actor, "response_refused_destructive", target, reason,
                         detail={"action": act, "action_id": rid, "risk": risk.to_dict()})
             self._timeline(incident_id, observed=observed or f"response requested: {act}",
@@ -440,7 +467,7 @@ class ResponseExecutor:
         approval_ok = self._approval_ok(approval_id, act, target)
         is_approved = bool(approved or approval_ok)
         pol = self.policy.decide(risk, confidence=confidence,
-                                 asset_class=asset_class or "default",
+                                 asset_class=resolved_class,
                                  target_count=risk.blast_radius,
                                  simulation=bool(ctx.get("simulation")),
                                  approved=is_approved)
@@ -448,7 +475,8 @@ class ResponseExecutor:
             rid = self._record(act, incident_id=incident_id, target=target, risk=risk,
                                approval_id=approval_id, outcome="refused", reasoning=pol.reason,
                                reversible=risk.reversible, rollback_ref=risk.rollback_hint,
-                               expires_at=0.0, detail={"risk": risk.to_dict(), "policy": pol.to_dict()})
+                               expires_at=0.0, detail={"risk": risk.to_dict(), "policy": pol.to_dict()},
+                               asset_class=resolved_class)
             self._audit(actor, "response_refused_policy", target, pol.reason,
                         detail={"action": act, "action_id": rid, "policy": pol.to_dict()})
             self._timeline(incident_id, observed=observed or f"response requested: {act}",
@@ -473,7 +501,8 @@ class ResponseExecutor:
                                rollback_ref=risk.rollback_hint,
                                expires_at=time.time() + float(risk.ttl_default or 0),
                                detail={"risk": risk.to_dict(), "policy": pol.to_dict(),
-                                       "params": params})
+                                       "params": params},
+                               asset_class=resolved_class)
             self._audit(actor, f"response_{outcome}", target, reasoning or pol.reason,
                         detail={"action": act, "action_id": rid, "approval_id": aid,
                                 "risk": risk.to_dict(), "policy": pol.to_dict()})
@@ -485,6 +514,34 @@ class ResponseExecutor:
             return {"ok": False, "outcome": outcome, "reason": pol.reason, "action_id": rid,
                     "approval_id": aid, "risk": risk.to_dict(), "policy": pol.to_dict()}
 
+        if pol.decision == "shadow":
+            expires_preview = (time.time() + float(risk.ttl_default or 0)
+                               if risk.ttl_default else 0.0)
+            preview = {"action": act, "target": target, "risk": risk.to_dict(),
+                       "params": params, "would_execute": True,
+                       "would_expire_at": expires_preview,
+                       "shadow_status": self.policy.shadow_status(resolved_class),
+                       "asset_class": resolved_class}
+            rid = self._record(act, incident_id=incident_id, target=target, risk=risk,
+                               approval_id=approval_id, outcome="shadow",
+                               reasoning=reasoning or pol.reason, reversible=risk.reversible,
+                               rollback_ref=risk.rollback_hint, expires_at=0.0,
+                               detail={"shadow": True, "preview": preview,
+                                       "risk": risk.to_dict(), "policy": pol.to_dict(),
+                                       "params": params},
+                               asset_class=resolved_class, shadow=True)
+            self._audit(actor, "response_shadowed", target,
+                        reasoning or pol.reason,
+                        detail={"action": act, "action_id": rid, "preview": preview,
+                                "policy": pol.to_dict()})
+            self._timeline(incident_id, observed=observed or f"response requested: {act}",
+                           technique=technique,
+                           action=f"shadow mode preview (not executed): {act} on {target}",
+                           tier=risk.level, reversal=risk.rollback_hint, evidence_id="", actor=actor)
+            return {"ok": False, "outcome": "shadow", "shadow": True, "reason": pol.reason,
+                    "action_id": rid, "risk": risk.to_dict(), "policy": pol.to_dict(),
+                    "preview": preview, "action_record": self.store.get_response_action(rid)}
+
         # --- 4) allowed: execute with rollback recorded first -----------
         expires_at = time.time() + float(risk.ttl_default or 0) if risk.ttl_default else 0.0
         rollback_ref = risk.rollback_hint
@@ -492,7 +549,8 @@ class ResponseExecutor:
         rid = self._record(act, incident_id=incident_id, target=target, risk=risk,
                            approval_id=approval_id if approval_ok else "", outcome="executing",
                            reasoning=reasoning or pol.reason, reversible=risk.reversible,
-                           rollback_ref=rollback_ref, expires_at=expires_at, detail=pre_detail)
+                           rollback_ref=rollback_ref, expires_at=expires_at, detail=pre_detail,
+                           asset_class=resolved_class)
         try:
             result = self._perform(act, target, params, risk, incident_id=incident_id, rid=rid)
         except Exception as e:
@@ -762,6 +820,10 @@ class ResponseExecutor:
         ra = self.store.get_response_action(action_id)
         if not ra:
             raise KeyError(f"response action not found: {action_id}")
+        if int(ra.get("shadow") or 0) or str(ra.get("outcome") or "") == "shadow":
+            return {"ok": False, "outcome": "shadow",
+                    "error": "shadow preview was never executed; nothing to roll back",
+                    "action": ra}
         if ra.get("outcome") not in ("executed", "verified"):
             return {"ok": False, "outcome": str(ra.get("outcome") or ""),
                     "error": f"action outcome '{ra.get('outcome')}' is not rollback-able",

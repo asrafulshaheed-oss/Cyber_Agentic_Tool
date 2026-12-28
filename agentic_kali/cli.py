@@ -1620,7 +1620,8 @@ def cmd_detect(args) -> int:
                 _print({"rule_id": args.rule_id, "enabled": sub2 == "enable", "updated": ok})
                 return 0 if ok else 1
         if sub == "run":
-            events = st.list_events(limit=int(getattr(args, "limit", 1000) or 1000))
+            events = [e for e in st.list_events(limit=int(getattr(args, "limit", 1000) or 1000))
+                      if e.get("in_scope", 1) not in (0, False)]
             res = engine.evaluate(events)
             out = {"detections": res.get("detections"), "alerts": res.get("alerts"),
                    "incidents": res.get("incidents"), "signals": res.get("signals")}
@@ -1845,6 +1846,25 @@ def cmd_respond(args) -> int:
                 _print(p)
             else:
                 _print(st.list_autonomy_policies())
+            return 0
+        if sub == "shadow":
+            pol = ex.policy
+            cls = str(getattr(args, "asset_class", "default") or "default")
+            if getattr(args, "promote", False):
+                ttl = float(getattr(args, "ttl", 3600) or 3600)
+                if ttl <= 0 or ttl > 7 * 24 * 3600:
+                    print("ttl must be within (0, 604800]", file=sys.stderr)
+                    return 2
+                out = pol.promote_to_live(ttl_seconds=ttl, asset_class=cls,
+                                          actor="operator-cli",
+                                          reason=str(getattr(args, "reason", "") or "CLI promotion"))
+                _print(out)
+            elif getattr(args, "enable", False):
+                out = pol.enable_shadow_mode(asset_class=cls, actor="operator-cli",
+                                             reason=str(getattr(args, "reason", "") or "CLI shadow re-enable"))
+                _print(out)
+            else:
+                _print(pol.shadow_status(cls))
             return 0
         if sub == "killswitch":
             if getattr(args, "engage", False):
@@ -2178,6 +2198,399 @@ def cmd_kpis(args) -> int:
         return 0
     finally:
         ctx.store.close()
+
+
+def cmd_ingest(args) -> int:
+    """Tailing, dead-letter and source-health operations for the ingestion pipeline."""
+    from .detect import pipeline as pl
+    ctx = _blue_runtime(args)
+    st, engine = ctx.store, ctx.detection_engine
+    sub = getattr(args, "ingest_cmd", None) or "health"
+    try:
+        if sub == "tail":
+            res = pl.tail_file(st, args.path, kind=str(getattr(args, "kind", "auto") or "auto"),
+                               source_id=str(getattr(args, "source", "") or ""),
+                               engine=engine, host=str(getattr(args, "host", "") or ""),
+                               max_lines=int(getattr(args, "max_lines", 0) or 0),
+                               consume_partial=bool(getattr(args, "consume_partial", False)))
+            if getattr(args, "json", False):
+                _print({k: v for k, v in res.items() if k != "checkpoint"})
+            else:
+                print(f"tail {res.get('source_id')}: lines={res.get('lines')} "
+                      f"events={res.get('events')} new={res.get('new_events')} "
+                      f"malformed={res.get('malformed')} offset={res.get('offset')} "
+                      f"rotated={res.get('rotated')} partial_bytes={res.get('partial_bytes')} "
+                      f"alerts={len(res.get('alerts') or [])}")
+                for dl in res.get("dead_letter_ids") or []:
+                    print(f"  DEAD-LETTER {dl}")
+            return 0
+        if sub == "health":
+            h = pl.source_health(st, stale_after=float(getattr(args, "stale_after", 300) or 300))
+            if getattr(args, "json", False):
+                _print(h)
+            else:
+                print(f"sources={h['total']} counts={h['counts']}")
+                for s in h["sources"]:
+                    print(f"  {s['source_id']:<24} {s['health']:<9} lag={s['lag_seconds']} "
+                          f"events={s['events_count']} failures={s['consecutive_failures']}")
+            return 0
+        if sub == "lag":
+            lag = pl.ingestion_lag(st)
+            if getattr(args, "json", False):
+                _print(lag)
+            else:
+                print(f"overall={lag['overall']['level']} lag={lag['overall']['lag_seconds']}s")
+                for s in lag["sources"]:
+                    print(f"  {s['source_id']:<24} {s['level']:<9} lag={s['lag_seconds']}")
+            return 0
+        if sub == "runs":
+            rows = pl.list_ingest_runs(st, source_id=str(getattr(args, "source", "") or ""),
+                                       limit=int(getattr(args, "limit", 50) or 50))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('source_id'):<20} {r.get('mode'):<7} status={r.get('status'):<8} "
+                          f"lines={r.get('lines')} events={r.get('events')} new={r.get('new_events')}")
+            return 0
+        if sub == "checkpoints":
+            if getattr(args, "delete", ""):
+                print("deleted" if pl.delete_checkpoint(st, args.delete) else "not found")
+                return 0
+            rows = pl.list_checkpoints(st, limit=int(getattr(args, "limit", 200) or 200))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('source_id'):<20} offset={r.get('offset')} "
+                          f"line_no={r.get('line_no')} path={r.get('path')}")
+            return 0
+        if sub == "dead-letters":
+            action = str(getattr(args, "dl_action", "") or "list")
+            if action == "list":
+                rows = pl.list_dead_letters(st, source_id=str(getattr(args, "source", "") or ""),
+                                            status=str(getattr(args, "status", "") or ""),
+                                            limit=int(getattr(args, "limit", 100) or 100))
+                if getattr(args, "json", False):
+                    _print(rows)
+                else:
+                    for r in rows:
+                        print(f"  {r.get('id')} {r.get('status'):<9} src={r.get('source_id')} "
+                              f"err={str(r.get('error') or '')[:60]} "
+                              f"preview={str(r.get('raw_preview') or '')[:60]}")
+                return 0
+            if action == "replay":
+                res = pl.replay_dead_letter(st, args.dl_id, engine=engine)
+                _print(res)
+                return 0 if res.get("ok", True) else 1
+            if action == "purge":
+                res = pl.purge_dead_letters(
+                    st, older_than_seconds=(float(args.older_than)
+                                            if getattr(args, "older_than", None) else None),
+                    source_id=str(getattr(args, "source", "") or ""))
+                _print(res)
+                return 0
+            print("unknown dead-letters action", file=sys.stderr)
+            return 2
+        print("unknown ingest command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_export(args) -> int:
+    """Export detection content as Sigma, YARA or Suricata rules."""
+    from .detect.export import export_rules
+    ctx = _blue_runtime(args)
+    try:
+        res = export_rules(ctx.store, str(getattr(args, "format", "sigma") or "sigma"),
+                           out_dir=str(getattr(args, "out", "") or "") or None)
+        if getattr(args, "json", False):
+            _print(res)
+        else:
+            print(f"format={res.get('format')} rules={len(res.get('rules') or [])}")
+            for w in res.get("written") or []:
+                print(f"  wrote {w}")
+        return 0
+    finally:
+        ctx.store.close()
+
+
+def cmd_decoy(args) -> int:
+    """Honey-file / honeytoken management (workspace-confined decoys)."""
+    from . import decoys as dc
+    ctx = _blue_runtime(args)
+    st = ctx.store
+    sub = getattr(args, "decoy_cmd", None) or "summary"
+    try:
+        if sub == "deploy":
+            res = dc.deploy(st, n_files=int(getattr(args, "n_files", 3) or 3),
+                            seed=str(getattr(args, "seed", "") or "") or None)
+            _print(res)
+            return 0
+        if sub == "list":
+            rows = dc.list_decoys(st, kind=str(getattr(args, "kind", "") or ""))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('id')} {r.get('kind')} {r.get('path')} "
+                          f"touched={r.get('touched')}")
+            return 0
+        if sub == "check":
+            res = dc.check_touches(st, engine=ctx.detection_engine)
+            _print(res)
+            return 0
+        if sub == "remove":
+            res = dc.remove_decoys(st, actor="operator-cli")
+            _print(res)
+            return 0
+        if sub == "summary":
+            res = dc.decoy_summary(st)
+            _print(res)
+            return 0
+        print("unknown decoy command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_asset(args) -> int:
+    """CMDB asset inventory: criticality, ownership, class and tags."""
+    ctx = _blue_runtime(args)
+    st = ctx.store
+    sub = getattr(args, "asset_cmd", None) or "list"
+    try:
+        if sub == "set":
+            tags = [t.strip() for t in str(getattr(args, "tags", "") or "").split(",")
+                    if t.strip()]
+            res = st.upsert_cmdb_asset(
+                args.asset, name=(getattr(args, "name", None) or None),
+                owner=(getattr(args, "owner", None) or None),
+                owner_team=(getattr(args, "team", None) or None),
+                criticality=(int(args.criticality) if getattr(args, "criticality", None) else None),
+                asset_class=(getattr(args, "asset_class", None) or None),
+                environment=(getattr(args, "environment", None) or None),
+                tags=tags or None,
+                description=(getattr(args, "description", None) or None))
+            _print(res)
+            return 0
+        if sub == "get":
+            res = st.get_cmdb_asset(args.asset)
+            if not res:
+                print("asset not found", file=sys.stderr)
+                return 1
+            _print(res)
+            return 0
+        if sub == "delete":
+            print("deleted" if st.delete_cmdb_asset(args.asset) else "not found")
+            return 0
+        if sub == "summary":
+            _print(st.cmdb_summary())
+            return 0
+        rows = st.list_cmdb_assets(
+            asset_class=str(getattr(args, "asset_class", "") or ""),
+            criticality=(int(args.criticality) if getattr(args, "criticality", None) else None),
+            environment=str(getattr(args, "environment", "") or ""),
+            limit=int(getattr(args, "limit", 200) or 200))
+        if getattr(args, "json", False):
+            _print(rows)
+        else:
+            for r in rows:
+                print(f"  {r.get('asset'):<20} crit={r.get('criticality')} "
+                      f"class={r.get('asset_class'):<12} owner={r.get('owner')} "
+                      f"tags={','.join(r.get('tags') or [])}")
+        return 0
+    finally:
+        st.close()
+
+
+def cmd_workflow(args) -> int:
+    """Scheduled blue-team workflows (detection sweeps, decoy checks, SLA escalations)."""
+    from . import workflow_scheduler as wf
+    ctx = _blue_runtime(args)
+    st, engine = ctx.store, ctx.detection_engine
+    sub = getattr(args, "workflow_cmd", None) or "list"
+    try:
+        if sub == "create":
+            params = json.loads(getattr(args, "params", "{}") or "{}")
+            res = wf.create_workflow(st, args.name, args.task,
+                                     schedule_kind=str(getattr(args, "schedule_kind", "interval") or "interval"),
+                                     schedule_expr=str(getattr(args, "schedule_expr", "300") or "300"),
+                                     params=params, enabled=not bool(getattr(args, "disabled", False)),
+                                     actor="operator-cli")
+            _print(res)
+            return 0
+        if sub == "list":
+            rows = wf.list_workflows(st, limit=int(getattr(args, "limit", 200) or 200))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('id'):<14} {r.get('name'):<24} task={r.get('task'):<16} "
+                          f"enabled={r.get('enabled')} next={r.get('next_run')}")
+            return 0
+        if sub == "run":
+            res = wf.run_workflow(st, args.workflow_id, engine=engine, actor="operator-cli")
+            _print(res)
+            return 0 if res.get("status") == "success" else 1
+        if sub == "run-due":
+            res = wf.run_due(st, engine=engine, max_workflows=int(getattr(args, "max", 50) or 50))
+            _print(res)
+            return 0
+        if sub == "runs":
+            rows = wf.workflow_runs(st, str(getattr(args, "workflow_id", "") or ""),
+                                    limit=int(getattr(args, "limit", 100) or 100))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('workflow_id')} {r.get('status'):<8} "
+                          f"started={r.get('started')} result={str(r.get('result') or '')[:80]}")
+            return 0
+        if sub in ("enable", "disable"):
+            res = wf.update_workflow(st, args.workflow_id, enabled=(sub == "enable"),
+                                     actor="operator-cli")
+            _print(res)
+            return 0
+        if sub == "delete":
+            print("deleted" if wf.delete_workflow(st, args.workflow_id, actor="operator-cli") else "not found")
+            return 0
+        if sub == "stats":
+            _print(wf.workflow_stats(st))
+            return 0
+        print("unknown workflow command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_integration(args) -> int:
+    """External system allowlist + capability authorization (default deny)."""
+    from . import integration_policy as ip
+    ctx = _blue_runtime(args)
+    st = ctx.store
+    sub = getattr(args, "integration_cmd", None) or "list"
+    try:
+        if sub == "register":
+            caps = [c.strip() for c in str(getattr(args, "capabilities", "") or "").split(",")
+                    if c.strip()]
+            res = ip.register_system(
+                st, args.system, kind=str(getattr(args, "kind", "generic") or "generic"),
+                endpoint=str(getattr(args, "endpoint", "") or ""),
+                host=str(getattr(args, "host", "") or ""), capabilities=caps,
+                direction=str(getattr(args, "direction", "egress") or "egress"),
+                state_changing=bool(getattr(args, "state_changing", False)),
+                enabled=True, added_by="operator-cli",
+                note=str(getattr(args, "note", "") or ""))
+            _print(res)
+            return 0
+        if sub == "list":
+            rows = ip.list_systems(st, limit=int(getattr(args, "limit", 200) or 200))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('system'):<20} kind={r.get('kind'):<10} "
+                          f"host={r.get('host')} dir={r.get('direction')} "
+                          f"enabled={r.get('enabled')} state_changing={r.get('state_changing')} "
+                          f"caps={','.join(r.get('capabilities') or [])}")
+            return 0
+        if sub == "authorize":
+            res = ip.authorize(
+                st, args.system, args.capability,
+                endpoint=str(getattr(args, "endpoint", "") or ""),
+                host=str(getattr(args, "host", "") or ""),
+                direction=str(getattr(args, "direction", "egress") or "egress"),
+                state_changing=bool(getattr(args, "state_changing", False)),
+                approved=bool(getattr(args, "approved", False)),
+                actor="operator-cli")
+            _print(res)
+            return 0 if res.get("allowed") else 1
+        if sub == "revoke":
+            res = ip.revoke_system(st, args.system, actor="operator-cli",
+                                   reason=str(getattr(args, "reason", "") or ""))
+            _print(res)
+            return 0
+        if sub == "unregister":
+            print("removed" if ip.unregister_system(st, args.system, actor="operator-cli") else "not found")
+            return 0
+        if sub == "drift":
+            _print(ip.check_drift(st, args.system,
+                                  endpoint=str(getattr(args, "endpoint", "") or ""),
+                                  host=str(getattr(args, "host", "") or "")))
+            return 0
+        if sub == "summary":
+            _print(ip.integration_summary(st))
+            return 0
+        print("unknown integration command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
+
+
+def cmd_intel(args) -> int:
+    """Threat-intel IOC feeds: import, list, match, purge."""
+    from . import threat_intel_store as tis
+    ctx = _blue_runtime(args)
+    st = ctx.store
+    sub = getattr(args, "intel_cmd", None) or "list"
+    try:
+        if sub == "import":
+            text = open(args.file, "r", encoding="utf-8", errors="replace").read()
+            fmt = str(getattr(args, "format", "auto") or "auto").strip().lower()
+            try:
+                payload = json.loads(text)
+            except Exception:
+                # plain line-oriented blocklist (one IOC per line, '#' comments)
+                payload = [ln.strip() for ln in text.splitlines()
+                           if ln.strip() and not ln.lstrip().startswith("#")]
+                if fmt == "auto":
+                    fmt = "ioc_json"
+            items, errors, used_fmt = tis.parse_feed(payload, fmt)
+            source = str(getattr(args, "name", "") or os.path.basename(args.file) or "feed")
+            counts = {"added": 0, "updated": 0, "unchanged": 0, "revoked": 0, "skipped": 0}
+            for it in items or []:
+                if not isinstance(it, dict) or not it.get("value"):
+                    counts["skipped"] += 1
+                    continue
+                status = st.upsert_threat_indicator(
+                    it["value"], it.get("kind") or "ip", source,
+                    confidence=it.get("confidence", 0.5),
+                    first_seen=it.get("first_seen", 0.0), last_seen=it.get("last_seen", 0.0),
+                    expires_at=it.get("expires_at", 0.0), revoked=bool(it.get("revoked")),
+                    tags=it.get("tags") or [], techniques=it.get("techniques") or [],
+                    description=it.get("description") or "")
+                counts[status] = counts.get(status, 0) + 1
+            _print({"source": source, "format": used_fmt, "items": len(items or []),
+                    "counts": counts, "errors": errors[:20]})
+            return 0
+        if sub == "list":
+            rows = st.list_threat_indicators(
+                active_only=bool(getattr(args, "active_only", False)),
+                kind=str(getattr(args, "kind", "") or ""),
+                source=str(getattr(args, "source", "") or ""),
+                limit=int(getattr(args, "limit", 200) or 200))
+            if getattr(args, "json", False):
+                _print(rows)
+            else:
+                for r in rows:
+                    print(f"  {r.get('value'):<44} {r.get('kind'):<8} src={r.get('source')} "
+                          f"conf={r.get('confidence')} revoked={r.get('revoked')}")
+            return 0
+        if sub == "delete":
+            n = st.delete_threat_indicator(args.value, kind=str(getattr(args, "kind", "") or ""),
+                                           source=str(getattr(args, "source", "") or ""))
+            print(f"deleted {n} indicator(s)")
+            return 0
+        if sub == "purge":
+            from . import workflow_scheduler as wf
+            _print(wf.task_purge_threat_intel(st, {"older_than_seconds": float(getattr(args, "older_than", 0) or 0)}))
+            return 0
+        print("unknown intel command", file=sys.stderr)
+        return 2
+    finally:
+        st.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2591,10 +3004,122 @@ def build_parser() -> argparse.ArgumentParser:
     rpol.add_argument("--asset-class", default="default"); rpol.add_argument("--threshold", type=float, default=None)
     rpol.add_argument("--blast-radius", type=int, default=None); rpol.add_argument("--rapid-containment", action="store_true")
     _add_blue_scope_args(rpol); rpol.set_defaults(fn=cmd_respond)
+    rsh = respsub.add_parser("shadow", help="shadow-mode status / time-boxed live promotion")
+    rsh.add_argument("--promote", action="store_true"); rsh.add_argument("--enable", action="store_true")
+    rsh.add_argument("--ttl", type=float, default=3600); rsh.add_argument("--reason", default="")
+    rsh.add_argument("--asset-class", default="default"); rsh.add_argument("--json", action="store_true")
+    _add_blue_scope_args(rsh); rsh.set_defaults(fn=cmd_respond)
     rks = respsub.add_parser("killswitch"); rks.add_argument("--engage", action="store_true")
     rks.add_argument("--release", action="store_true"); _add_blue_scope_args(rks); rks.set_defaults(fn=cmd_respond)
     rau = respsub.add_parser("audit"); rau.add_argument("--limit", type=int, default=100)
     rau.add_argument("--json", action="store_true"); _add_blue_scope_args(rau); rau.set_defaults(fn=cmd_respond)
+
+    ing = sub.add_parser("ingest", help="tailing, ingestion health, dead letters, checkpoints")
+    ingsub = ing.add_subparsers(dest="ingest_cmd", required=True)
+    ig_t = ingsub.add_parser("tail"); ig_t.add_argument("path"); ig_t.add_argument("--kind", default="auto")
+    ig_t.add_argument("--source", default=""); ig_t.add_argument("--host", default="")
+    ig_t.add_argument("--max-lines", type=int, default=0); ig_t.add_argument("--consume-partial", action="store_true")
+    ig_t.add_argument("--json", action="store_true"); _add_blue_scope_args(ig_t); ig_t.set_defaults(fn=cmd_ingest)
+    ig_h = ingsub.add_parser("health"); ig_h.add_argument("--stale-after", type=float, default=300.0)
+    ig_h.add_argument("--json", action="store_true"); _add_blue_scope_args(ig_h); ig_h.set_defaults(fn=cmd_ingest)
+    ig_l = ingsub.add_parser("lag"); ig_l.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ig_l); ig_l.set_defaults(fn=cmd_ingest)
+    ig_r = ingsub.add_parser("runs"); ig_r.add_argument("--source", default="")
+    ig_r.add_argument("--limit", type=int, default=50); ig_r.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ig_r); ig_r.set_defaults(fn=cmd_ingest)
+    ig_c = ingsub.add_parser("checkpoints"); ig_c.add_argument("--limit", type=int, default=200)
+    ig_c.add_argument("--delete", default=""); ig_c.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ig_c); ig_c.set_defaults(fn=cmd_ingest)
+    ig_d = ingsub.add_parser("dead-letters"); ig_d.add_argument("dl_action", nargs="?", default="list",
+                                                                choices=["list", "replay", "purge"])
+    ig_d.add_argument("dl_id", nargs="?", default=""); ig_d.add_argument("--source", default="")
+    ig_d.add_argument("--status", default=""); ig_d.add_argument("--older-than", type=float, default=None)
+    ig_d.add_argument("--limit", type=int, default=100); ig_d.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ig_d); ig_d.set_defaults(fn=cmd_ingest)
+
+    exp = sub.add_parser("export", help="export detection content as Sigma / YARA / Suricata")
+    expsub = exp.add_subparsers(dest="export_cmd", required=True)
+    ex_r = expsub.add_parser("rules"); ex_r.add_argument("--format", default="sigma",
+                                                          choices=["sigma", "yara", "suricata"])
+    ex_r.add_argument("--out", default=""); ex_r.add_argument("--json", action="store_true")
+    _add_blue_scope_args(ex_r); ex_r.set_defaults(fn=cmd_export)
+
+    dc_ = sub.add_parser("decoy", help="honey-file / honeytoken deployment and touch detection")
+    dcsub = dc_.add_subparsers(dest="decoy_cmd", required=True)
+    dcd = dcsub.add_parser("deploy"); dcd.add_argument("--n-files", type=int, default=3)
+    dcd.add_argument("--seed", default=""); _add_blue_scope_args(dcd); dcd.set_defaults(fn=cmd_decoy)
+    dcl = dcsub.add_parser("list"); dcl.add_argument("--kind", default="")
+    dcl.add_argument("--json", action="store_true"); _add_blue_scope_args(dcl); dcl.set_defaults(fn=cmd_decoy)
+    dcc = dcsub.add_parser("check"); _add_blue_scope_args(dcc); dcc.set_defaults(fn=cmd_decoy)
+    dcr = dcsub.add_parser("remove"); _add_blue_scope_args(dcr); dcr.set_defaults(fn=cmd_decoy)
+    dcs = dcsub.add_parser("summary"); _add_blue_scope_args(dcs); dcs.set_defaults(fn=cmd_decoy)
+
+    ast = sub.add_parser("asset", help="CMDB asset inventory: criticality, ownership, class, tags")
+    astsub = ast.add_subparsers(dest="asset_cmd", required=True)
+    a_set = astsub.add_parser("set"); a_set.add_argument("asset")
+    a_set.add_argument("--name", default=""); a_set.add_argument("--owner", default="")
+    a_set.add_argument("--team", default=""); a_set.add_argument("--criticality", type=int, default=None)
+    a_set.add_argument("--asset-class", default=""); a_set.add_argument("--environment", default="")
+    a_set.add_argument("--tags", default=""); a_set.add_argument("--description", default="")
+    _add_blue_scope_args(a_set); a_set.set_defaults(fn=cmd_asset)
+    a_get = astsub.add_parser("get"); a_get.add_argument("asset"); _add_blue_scope_args(a_get); a_get.set_defaults(fn=cmd_asset)
+    a_del = astsub.add_parser("delete"); a_del.add_argument("asset"); _add_blue_scope_args(a_del); a_del.set_defaults(fn=cmd_asset)
+    a_ls = astsub.add_parser("list"); a_ls.add_argument("--asset-class", default="")
+    a_ls.add_argument("--criticality", type=int, default=None); a_ls.add_argument("--environment", default="")
+    a_ls.add_argument("--limit", type=int, default=200); a_ls.add_argument("--json", action="store_true")
+    _add_blue_scope_args(a_ls); a_ls.set_defaults(fn=cmd_asset)
+    a_s = astsub.add_parser("summary"); _add_blue_scope_args(a_s); a_s.set_defaults(fn=cmd_asset)
+
+    wf_ = sub.add_parser("workflow", help="scheduled blue-team workflows (sweeps, decoys, SLA, purge)")
+    wfsub = wf_.add_subparsers(dest="workflow_cmd", required=True)
+    w_c = wfsub.add_parser("create"); w_c.add_argument("name"); w_c.add_argument("--task", required=True)
+    w_c.add_argument("--schedule-kind", default="interval"); w_c.add_argument("--schedule-expr", default="300")
+    w_c.add_argument("--params", default="{}"); w_c.add_argument("--disabled", action="store_true")
+    _add_blue_scope_args(w_c); w_c.set_defaults(fn=cmd_workflow)
+    w_l = wfsub.add_parser("list"); w_l.add_argument("--limit", type=int, default=200)
+    w_l.add_argument("--json", action="store_true"); _add_blue_scope_args(w_l); w_l.set_defaults(fn=cmd_workflow)
+    w_r = wfsub.add_parser("run"); w_r.add_argument("workflow_id"); _add_blue_scope_args(w_r); w_r.set_defaults(fn=cmd_workflow)
+    w_rd = wfsub.add_parser("run-due"); w_rd.add_argument("--max", type=int, default=50)
+    _add_blue_scope_args(w_rd); w_rd.set_defaults(fn=cmd_workflow)
+    w_runs = wfsub.add_parser("runs"); w_runs.add_argument("workflow_id", nargs="?", default="")
+    w_runs.add_argument("--limit", type=int, default=100); w_runs.add_argument("--json", action="store_true")
+    _add_blue_scope_args(w_runs); w_runs.set_defaults(fn=cmd_workflow)
+    for _n in ("enable", "disable", "delete"):
+        w_e = wfsub.add_parser(_n); w_e.add_argument("workflow_id"); _add_blue_scope_args(w_e); w_e.set_defaults(fn=cmd_workflow)
+    w_s = wfsub.add_parser("stats"); _add_blue_scope_args(w_s); w_s.set_defaults(fn=cmd_workflow)
+
+    intg = sub.add_parser("integration", help="external system allowlist + capability authorization")
+    intsub = intg.add_subparsers(dest="integration_cmd", required=True)
+    i_reg = intsub.add_parser("register"); i_reg.add_argument("system")
+    i_reg.add_argument("--kind", default="generic"); i_reg.add_argument("--endpoint", default="")
+    i_reg.add_argument("--host", default=""); i_reg.add_argument("--capabilities", default="")
+    i_reg.add_argument("--direction", default="egress"); i_reg.add_argument("--state-changing", action="store_true")
+    i_reg.add_argument("--note", default=""); _add_blue_scope_args(i_reg); i_reg.set_defaults(fn=cmd_integration)
+    i_ls = intsub.add_parser("list"); i_ls.add_argument("--limit", type=int, default=200)
+    i_ls.add_argument("--json", action="store_true"); _add_blue_scope_args(i_ls); i_ls.set_defaults(fn=cmd_integration)
+    i_au = intsub.add_parser("authorize"); i_au.add_argument("system"); i_au.add_argument("capability")
+    i_au.add_argument("--endpoint", default=""); i_au.add_argument("--host", default="")
+    i_au.add_argument("--direction", default="egress"); i_au.add_argument("--state-changing", action="store_true")
+    i_au.add_argument("--approved", action="store_true"); i_au.add_argument("--json", action="store_true")
+    _add_blue_scope_args(i_au); i_au.set_defaults(fn=cmd_integration)
+    i_rv = intsub.add_parser("revoke"); i_rv.add_argument("system"); i_rv.add_argument("--reason", default="")
+    _add_blue_scope_args(i_rv); i_rv.set_defaults(fn=cmd_integration)
+    i_un = intsub.add_parser("unregister"); i_un.add_argument("system"); _add_blue_scope_args(i_un); i_un.set_defaults(fn=cmd_integration)
+    i_dr = intsub.add_parser("drift"); i_dr.add_argument("system"); i_dr.add_argument("--endpoint", default="")
+    i_dr.add_argument("--host", default=""); _add_blue_scope_args(i_dr); i_dr.set_defaults(fn=cmd_integration)
+    i_sm = intsub.add_parser("summary"); _add_blue_scope_args(i_sm); i_sm.set_defaults(fn=cmd_integration)
+
+    itl = sub.add_parser("intel", help="threat-intel IOC feeds: import, list, delete, purge")
+    itlsub = itl.add_subparsers(dest="intel_cmd", required=True)
+    i_imp = itlsub.add_parser("import"); i_imp.add_argument("file"); i_imp.add_argument("--format", default="auto")
+    i_imp.add_argument("--name", default=""); _add_blue_scope_args(i_imp); i_imp.set_defaults(fn=cmd_intel)
+    i_lst = itlsub.add_parser("list"); i_lst.add_argument("--kind", default=""); i_lst.add_argument("--source", default="")
+    i_lst.add_argument("--active-only", action="store_true"); i_lst.add_argument("--limit", type=int, default=200)
+    i_lst.add_argument("--json", action="store_true"); _add_blue_scope_args(i_lst); i_lst.set_defaults(fn=cmd_intel)
+    i_del = itlsub.add_parser("delete"); i_del.add_argument("value"); i_del.add_argument("--kind", default="")
+    i_del.add_argument("--source", default=""); _add_blue_scope_args(i_del); i_del.set_defaults(fn=cmd_intel)
+    i_pg = itlsub.add_parser("purge"); i_pg.add_argument("--older-than", type=float, default=0)
+    _add_blue_scope_args(i_pg); i_pg.set_defaults(fn=cmd_intel)
 
     pur = sub.add_parser("purple", help="purple-team simulation, red-finding scenario, MITRE coverage")
     pursub = pur.add_subparsers(dest="purple_cmd", required=True)

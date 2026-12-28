@@ -624,6 +624,14 @@ def test_gui_soc_blue_team_surfaces(gui_server):
     code, pol = _req(base, "POST", "/api/soc/policy",
                      {"level": "autonomous_low_risk", "confidence_threshold": 0.5})
     assert code == 200 and pol["policy"]["level"] == "autonomous_low_risk"
+    # shadow mode is the default -> preview only until an explicit live promotion
+    code, exec_shadow = _req(base, "POST", "/api/soc/response/execute", {
+        "action": "block_ip", "target": "127.0.0.1", "incident_id": inc_id,
+        "params": {"indicator": "203.0.113.9", "ttl_s": 60}, "confidence": 0.95})
+    assert code == 200 and exec_shadow["outcome"] == "shadow"
+    code, promo = _req(base, "POST", "/api/soc/shadow",
+                       {"action": "promote", "ttl_seconds": 600, "reason": "test"})
+    assert code == 200 and promo["shadow"]["live"] is True
     code, exec_res = _req(base, "POST", "/api/soc/response/execute", {
         "action": "block_ip", "target": "127.0.0.1", "incident_id": inc_id,
         "params": {"indicator": "203.0.113.9", "ttl_s": 60}, "confidence": 0.95})
@@ -711,3 +719,85 @@ def test_gui_soc_blue_team_surfaces(gui_server):
     assert ran["rounds"] and ran["rounds"][0]["results"]
     assert ran["rounds"][0]["results"][0]["domain"] == "blue"
     assert ran["kpis"]["alerts_total"] >= 1
+
+
+def test_gui_soc_operations_surfaces(gui_server):
+    """Ingestion health/tail, dead letters, export, decoys, CMDB, workflows,
+    integration allowlist, threat intel and behavior rules are exposed and
+    default-deny / fail-closed where required."""
+    base, aid, tmp_path, _ = gui_server
+
+    code, h = _req(base, "GET", "/api/soc/ingest/health")
+    assert code == 200 and "health" in h and "lag" in h
+
+    log = tmp_path / "events.jsonl"
+    log.write_text(json.dumps({"EventID": 4625, "Computer": "dc01",
+                               "TargetUserName": "admin", "IpAddress": "203.0.113.9"}) + "\n"
+                   + "not-json-syslog-garbage" + "\n")
+    code, tail = _req(base, "POST", "/api/soc/ingest/tail",
+                      {"path": str(log), "kind": "windows", "source_id": "gui-src"})
+    assert code == 200 and tail["events"] == 1 and tail["lines"] == 2
+
+    code, dl = _req(base, "GET", "/api/soc/ingest/dead-letters?source=gui-src")
+    assert code == 200  # dead letters listing always succeeds
+
+    code, exp = _req(base, "POST", "/api/soc/export", {"format": "sigma"})
+    assert code == 200 and exp["format"] == "sigma" and exp["count"] >= 10
+
+    # Local API path confinement: no arbitrary file read (tail) or write (export).
+    code, _ = _req(base, "POST", "/api/soc/ingest/tail", {"path": "/etc/passwd"})
+    assert code == 403
+    code, _ = _req(base, "POST", "/api/soc/export",
+                   {"format": "sigma", "out_dir": "/tmp/cyber-export-escape"})
+    assert code == 403
+    code, exp2 = _req(base, "POST", "/api/soc/export",
+                      {"format": "sigma", "out_dir": "exports/sigma"})
+    assert code == 200 and exp2["written"]
+
+    code, dec = _req(base, "POST", "/api/soc/decoys", {"action": "deploy", "n_files": 2})
+    assert code == 200 and dec["summary"]["total"] >= 2
+    code, dec_list = _req(base, "GET", "/api/soc/decoys")
+    assert code == 200 and len(dec_list["decoys"]) >= 2
+    code, removed = _req(base, "POST", "/api/soc/decoys", {"action": "remove"})
+    assert code == 200 and removed["summary"]["total"] == 0
+
+    code, asset = _req(base, "POST", "/api/soc/assets", {
+        "asset": "10.0.0.5", "criticality": 5, "owner": "sec",
+        "asset_class": "database", "tags": ["prod"]})
+    assert code == 200 and asset["asset"]["criticality"] == 5
+    code, assets = _req(base, "GET", "/api/soc/assets")
+    assert code == 200 and any(a["asset"] == "10.0.0.5" for a in assets["assets"])
+
+    code, wf = _req(base, "POST", "/api/soc/workflows", {
+        "action": "create", "name": "sweep", "task": "detect_sweep",
+        "schedule_kind": "interval", "schedule_expr": "60"})
+    assert code == 200 and wf["workflow"]["task"] == "detect_sweep"
+    wid = wf["workflow"]["id"]
+    code, run = _req(base, "POST", "/api/soc/workflows",
+                     {"action": "run", "workflow_id": wid})
+    assert code == 200 and run["run"]["status"] == "success"
+
+    code, bad_int = _req(base, "POST", "/api/soc/workflows",
+                         {"action": "create", "name": "bad", "task": "nope"})
+    assert code == 400
+
+    code, reg = _req(base, "POST", "/api/soc/integrations", {
+        "action": "register", "system": "mock", "host": "api.example.com",
+        "capabilities": ["notify"], "direction": "egress"})
+    assert code == 200 and reg["system"]["system"] == "mock"
+    code, allowed = _req(base, "POST", "/api/soc/integrations", {
+        "action": "authorize", "system": "mock", "capability": "notify",
+        "host": "api.example.com"})
+    assert code == 200 and allowed["decision"]["allowed"] is True
+    code, denied = _req(base, "POST", "/api/soc/integrations", {
+        "action": "authorize", "system": "unknown-sys", "capability": "notify"})
+    assert code == 200 and denied["decision"]["allowed"] is False
+
+    code, imp = _req(base, "POST", "/api/soc/intel", {
+        "action": "import", "source": "feed1", "payload": "1.2.3.4\nexample-bad.com\n"})
+    assert code == 200 and imp["counts"]["added"] == 2
+    code, intel = _req(base, "GET", "/api/soc/intel?source=feed1")
+    assert code == 200 and len(intel["indicators"]) == 2
+
+    code, beh = _req(base, "GET", "/api/soc/behaviors")
+    assert code == 200 and beh["count"] >= 1

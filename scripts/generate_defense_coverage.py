@@ -59,10 +59,20 @@ def main() -> int:
                     techniques.append(t)
             for t in techniques:
                 simulate_attack(st, eng, technique=t, asset=LAB_ASSET)
+            # Rule-matrix gaps are captured BEFORE the behaviour axis runs, so a
+            # behaviour rule's ATT&CK tag never looks like a missing Sigma rule.
             cov = coverage_matrix(st, eng)
+            s = cov["summary"]
+            # Behaviour-axis rules (AAD-adapted, MIT) also go through the real
+            # purple simulator so the doc shows what was actually exercised.
+            from agentic_kali.detect.behaviors import BEHAVIOR_RULES
+            for br in BEHAVIOR_RULES:
+                try:
+                    simulate_attack(st, eng, technique=br.id, asset=LAB_ASSET)
+                except Exception:
+                    pass
             md = defense_coverage_markdown(st, eng)
             Path(args.out).write_text(md)
-            s = cov["summary"]
             print(f"wrote {args.out}: rules={s['with_rules']} tested={s['tested_techniques']} "
                   f"detected={s['detected_techniques']} gaps={s['gaps']}")
             return 0

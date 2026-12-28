@@ -280,6 +280,9 @@ def _matches(result: dict, technique: str, asset: str) -> tuple[bool, bool, list
 def simulate_attack(store, engine, *, technique: str, asset: str, ts: float | None = None,
                     events: list[dict] | None = None) -> dict:
     """Run a safe simulated technique and assert whether blue detection fired."""
+    from ..detect.behaviors import BEHAVIOR_RULES_BY_ID, simulate_behavior
+    if str(technique or "") in BEHAVIOR_RULES_BY_ID:
+        return simulate_behavior(store, engine, str(technique), asset, ts=ts)
     t = normalize_technique(technique)
     if not t:
         raise ValueError("technique must be a MITRE ATT&CK ID (e.g. T1110)")
@@ -419,8 +422,15 @@ def coverage_matrix(store, engine=None) -> dict:
         })
     tested = [r for r in techniques if r["tests"] > 0]
     detected = [r for r in tested if r["detected"] > 0]
+    behavior_cov = {}
+    try:
+        from ..detect.behaviors import atlas_coverage
+        behavior_cov = atlas_coverage(store)
+    except Exception:
+        behavior_cov = {}
     return {
         "techniques": techniques, "matrix": matrix_rows,
+        "behavior": behavior_cov,
         "summary": {
             "catalog_techniques": len(TECHNIQUES),
             "with_rules": len(covered_rules),
@@ -429,6 +439,12 @@ def coverage_matrix(store, engine=None) -> dict:
             "purple_tests": len(tests),
             "gaps": [r["technique"] for r in techniques
                      if r["gap"] in ("no_detection_rule", "tested_not_detected")],
+            "behavior_rules": int(behavior_cov.get("rules_total") or 0),
+            "behavior_tested": int(behavior_cov.get("rules_tested") or 0),
+            "behavior_detected": int(behavior_cov.get("rules_detected") or 0),
+            "atlas_covered": int(behavior_cov.get("covered_count") or 0),
+            "atlas_tested": int(behavior_cov.get("tested_count") or 0),
+            "atlas_detected": int(behavior_cov.get("detected_count") or 0),
         },
     }
 
@@ -451,4 +467,25 @@ def defense_coverage_markdown(store, engine=None) -> str:
                      f"{'yes' if r['has_rule'] else 'no'} | {r['tests']} | {r['detected']} | "
                      f"{', '.join(r['tested_assets']) or '-'} | {r['gap']} |")
     lines.append("")
+    b = cov.get("behavior") or {}
+    if b:
+        bs = b.get("rules") or []
+        tested = sum(1 for r in bs if (r.get("purple") or {}).get("tested"))
+        detected = sum(1 for r in bs if (r.get("purple") or {}).get("detected"))
+        lines += ["## AI-Agent Behaviour Detection (AAD-adapted, MIT)", "",
+                  f"- Behaviour rules: {len(bs)}; purple-simulated: {tested}; direct alert verified: {detected}",
+                  f"- ATLAS techniques mapped: {b.get('covered_count', 0)}; purple-tested: {b.get('tested_count', 0)}; "
+                  f"verified: {b.get('detected_count', 0)} (ATLAS {b.get('version', '')}; {b.get('license', '')})",
+                  "- Weak base rules (`beh-agent-cloud-bedrock-enum`, `beh-agent-cloud-bedrock-invoke`) intentionally "
+                  "stay below the single-signal alert threshold; their purple scenario records a detection record "
+                  "and the correlation rule raises the alert.",
+                  "", "| Rule | Title | ATT&CK | ATLAS | Severity | Purple tested | Alert verified | Upstream (MIT) |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for r in bs:
+            pu = r.get("purple") or {}
+            lines.append(f"| {r['id']} | {r['title']} | {r['technique']} | "
+                         f"{', '.join(r.get('atlas') or []) or '-'} | {r['severity']} | "
+                         f"{'yes' if pu.get('tested') else 'no'} | {'yes' if pu.get('detected') else 'no'} | "
+                         f"{r.get('source', '')} |")
+        lines.append("")
     return "\n".join(lines)

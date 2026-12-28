@@ -2849,16 +2849,22 @@ async function doShell() {
 /* ------------------------------ SOC / blue team ------------------------------ */
 async function loadSoc() {
   try {
-    const [overview, alerts, incidents, actions, rules, coverage, audit, kpis, campaigns] = await Promise.all([
+    const [overview, alerts, incidents, actions, rules, coverage, audit, kpis, campaigns,
+           opsHealth, opsDecoys, opsAssets, opsWorkflows, opsIntegrations, opsIntel] = await Promise.all([
       api('/api/soc/overview'), api('/api/soc/alerts?limit=100'),
       api('/api/soc/incidents?limit=100'), api('/api/soc/actions?limit=100'),
       api('/api/soc/rules'), api('/api/soc/coverage'), api('/api/soc/audit?limit=60'),
       api('/api/soc/kpis'), api('/api/campaigns?limit=20'),
+      api('/api/soc/ingest/health'), api('/api/soc/decoys'), api('/api/soc/assets'),
+      api('/api/soc/workflows'), api('/api/soc/integrations'), api('/api/soc/intel?limit=50'),
     ]);
     S.soc = {overview, alerts: alerts.alerts || [], alertCounts: alerts.counts || {},
       incidents: incidents.incidents || [], actions: actions.actions || [],
       rules: rules.rules || [], coverage, audit, kpis: kpis || {},
-      campaigns: campaigns.campaigns || []};
+      campaigns: campaigns.campaigns || [],
+      ops: {health: opsHealth || {}, decoys: opsDecoys || {}, assets: opsAssets || {},
+            workflows: opsWorkflows || {}, integrations: opsIntegrations || {},
+            intel: opsIntel || {}}};
     renderSoc();
   } catch (e) { toast('Could not load SOC: ' + e.message, true); }
 }
@@ -2906,6 +2912,30 @@ function renderSoc() {
   }
   const cc = $('#soc-campaign-count');
   if (cc) cc.textContent = `(${(d.campaigns || []).length})`;
+  const opsEl = $('#soc-ops');
+  if (opsEl) {
+    const o = d.ops || {};
+    const h = o.health || {};
+    const counts = (h.health || {}).counts || {};
+    const lag = (h.lag || {}).overall || {};
+    const dec = o.decoys || {};
+    const decSum = dec.summary || {};
+    const assets = o.assets || {};
+    const assetSum = assets.summary || {};
+    const wfs = o.workflows || {};
+    const ints = o.integrations || {};
+    const intSum = ints.summary || {};
+    const iocs = (o.intel || {}).indicators || [];
+    const wfList = (wfs.workflows || []).slice(0, 6).map((w) =>
+      `<div><code>${esc(w.id)}</code> ${esc(w.name)} task=${esc(w.task)} enabled=${esc(w.enabled)} next=${esc(w.next_run || '-')} <button class="btn btn-sm" data-ops-action="run-workflow" data-wf="${esc(w.id)}">Run</button></div>`).join('');
+    opsEl.innerHTML =
+      `<div><b>Ingestion</b> — sources=${esc((h.health || {}).total || 0)} healthy=${esc(counts.healthy || 0)} stale=${esc(counts.stale || 0)} error=${esc(counts.error || 0)} retrying=${esc(counts.retrying || 0)} · lag=${esc(lag.level || 'unknown')}</div>` +
+      `<div><b>Decoys</b> — total=${esc(decSum.total || 0)}</div>` +
+      `<div><b>CMDB assets</b> — total=${esc(assetSum.total || 0)} critical=${esc(assetSum.critical_assets || 0)}</div>` +
+      `<div><b>Integrations</b> — systems=${esc(intSum.total || 0)} enabled=${esc(intSum.enabled || 0)}</div>` +
+      `<div><b>Threat intel</b> — indicators=${esc(iocs.length)}</div>` +
+      `<div><b>Workflows</b>${wfList || ' <span class="muted">none</span>'}</div>`;
+  }
   const ks = $('#soc-kill-state');
   if (ks) ks.textContent = ov.kill_switch ? 'KILL SWITCH ENGAGED (observe-only)' : 'kill switch off';
   const tel = $('#soc-telemetry');
@@ -3025,6 +3055,10 @@ function bindSocUI() {
         toast(`Incident ${btn.dataset.op}: ${res.status || res.error || 'ok'}`, !!res.error);
         await loadSoc();
         await loadSocIncident(btn.dataset.incidentId);
+      } else if (act === 'run-workflow') {
+        const res = await api('/api/soc/workflows', {method: 'POST', body: {action: 'run', workflow_id: btn.dataset.wf}});
+        toast(`Workflow: ${(res.run || {}).status || 'done'}`, ((res.run || {}).status !== 'success'));
+        await loadSoc();
       } else if (act === 'approve' || act === 'deny') {
         const res = await api('/api/soc/response/approve', {method: 'POST', body: {approval_id: btn.dataset.approvalId, decision: act === 'approve' ? 'approved' : 'denied'}});
         toast(`Response ${act}: ${res.ok ? 'ok' : (res.error || 'done')}`);
@@ -3041,6 +3075,32 @@ function bindSocUI() {
   });
   const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
   bind('#btn-refresh-soc', () => loadSoc());
+  bind('#btn-ops-health', () => loadSoc());
+  bind('#btn-ops-decoy-deploy', async () => {
+    try {
+      const r = await api('/api/soc/decoys', {method: 'POST', body: {action: 'deploy', n_files: 3}});
+      toast(`Decoys deployed (total ${(r.summary || {}).total || 0})`); await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-ops-decoy-check', async () => {
+    try {
+      const r = await api('/api/soc/decoys', {method: 'POST', body: {action: 'check'}});
+      toast(`Decoy touches: ${(r.check || {}).touches || 0}`); await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-ops-export', async () => {
+    try {
+      const r = await api('/api/soc/export', {method: 'POST', body: {format: 'sigma'}});
+      toast(`Exported ${r.count || 0} Sigma rule(s)`);
+    } catch (e) { toast(e.message, true); }
+  });
+  bind('#btn-ops-run-due', async () => {
+    try {
+      const r = await api('/api/soc/workflows', {method: 'POST', body: {action: 'run_due'}});
+      const ran = (r.run_due || {}).ran || [];
+      toast(`Workflows run: ${ran.length}`); await loadSoc();
+    } catch (e) { toast(e.message, true); }
+  });
   bind('#btn-soc-policy', async () => {
     try {
       await api('/api/soc/policy', {method: 'POST', body: {level: $('#soc-policy-level').value, confidence_threshold: Number($('#soc-policy-threshold').value || 0.8)}});

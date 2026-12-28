@@ -1477,6 +1477,28 @@ class WebUIService:
             return {"policy": pol, "policies": self.store.list_autonomy_policies()}
         return {"policies": self.store.list_autonomy_policies()}
 
+    def soc_shadow(self, payload: dict | None = None) -> dict:
+        """Shadow-mode status / promotion.  Promote with {"action":"promote"} or
+        revert with {"action":"enable"}; a change needs an explicit ttl_seconds."""
+        ex = self._soc_executor()
+        payload = payload or {}
+        cls = str(payload.get("asset_class") or "default")
+        action = str(payload.get("action") or "").strip().lower()
+        if action == "promote":
+            ttl = float(payload.get("ttl_seconds") or 3600)
+            if ttl <= 0 or ttl > 7 * 24 * 3600:
+                raise ValueError("ttl_seconds must be within (0, 604800]")
+            res = ex.policy.promote_to_live(
+                ttl_seconds=ttl, asset_class=cls, actor="operator-gui",
+                reason=str(payload.get("reason") or "GUI shadow promotion"))
+            return {"promotion": res, "shadow": ex.policy.shadow_status(cls)}
+        if action in ("enable", "shadow", "revoke"):
+            res = ex.policy.enable_shadow_mode(
+                asset_class=cls, actor="operator-gui",
+                reason=str(payload.get("reason") or "GUI shadow re-enable"))
+            return {"promotion": res, "shadow": ex.policy.shadow_status(cls)}
+        return {"shadow": ex.policy.shadow_status(cls)}
+
     def soc_killswitch(self, engaged: bool) -> dict:
         ex = self._soc_executor()
         if engaged:
@@ -1530,6 +1552,246 @@ class WebUIService:
     def soc_kpis(self) -> dict:
         from .metrics import collect_blue_kpis
         return collect_blue_kpis(self.store)
+
+    # ---- SOC operations: ingestion, decoys, CMDB, workflows, integrations ----
+    def soc_ingest_health(self) -> dict:
+        from .detect import pipeline as pl
+        return {"health": pl.source_health(self.store),
+                "lag": pl.ingestion_lag(self.store),
+                "runs": pl.list_ingest_runs(self.store, limit=20)}
+
+    def soc_ingest_tail(self, payload: dict) -> dict:
+        from .detect import pipeline as pl
+        payload = payload or {}
+        path = str(payload.get("path") or "").strip()
+        if not path:
+            raise ValueError("path is required")
+        # Local WebUI API: only tail from the data dir, /var/log or /tmp
+        # (operator CLI `ingest tail` is unaffected and takes any path).
+        resolved = Path(path).expanduser().resolve()
+        roots = [Path(self.store.path).resolve().parent, Path("/var/log"), Path("/tmp")]
+        extra = os.environ.get("AGENTIC_KALI_TAIL_ROOTS", "")
+        roots += [Path(p).expanduser().resolve() for p in extra.split(":") if p.strip()]
+        allowed = False
+        for root in roots:
+            try:
+                resolved.relative_to(root)
+                allowed = True
+                break
+            except ValueError:
+                continue
+        if not allowed:
+            raise PermissionError(
+                "tail path is outside the allowed log roots (data dir, /var/log, /tmp); "
+                "set AGENTIC_KALI_TAIL_ROOTS to add one")
+        res = pl.tail_file(
+            self.store, str(resolved), kind=str(payload.get("kind") or "auto"),
+            source_id=str(payload.get("source_id") or ""),
+            engine=self._soc_engine(), host=str(payload.get("host") or ""),
+            max_lines=int(payload.get("max_lines") or 0))
+        return {k: v for k, v in res.items() if k != "checkpoint"}
+
+    def soc_dead_letters(self, payload: dict | None = None) -> dict:
+        from .detect import pipeline as pl
+        payload = payload or {}
+        action = str(payload.get("action") or "list").strip().lower()
+        if action == "replay":
+            dl_id = str(payload.get("id") or "").strip()
+            if not dl_id:
+                raise ValueError("id is required")
+            return {"replay": pl.replay_dead_letter(self.store, dl_id,
+                                                    engine=self._soc_engine())}
+        if action == "purge":
+            older = payload.get("older_than_seconds")
+            return {"purge": pl.purge_dead_letters(
+                self.store, older_than_seconds=(float(older) if older else None),
+                source_id=str(payload.get("source_id") or ""))}
+        return {"dead_letters": pl.list_dead_letters(
+            self.store, source_id=str(payload.get("source_id") or ""),
+            status=str(payload.get("status") or ""),
+            limit=int(payload.get("limit") or 100))}
+
+    def soc_export(self, payload: dict) -> dict:
+        from .detect.export import export_rules
+        payload = payload or {}
+        fmt = str(payload.get("format") or "sigma").strip().lower()
+        out_dir = str(payload.get("out_dir") or "").strip() or None
+        if out_dir:
+            base = Path(self.store.path).resolve().parent
+            candidate = Path(out_dir).expanduser()
+            if not candidate.is_absolute():
+                candidate = base / candidate
+            candidate = candidate.resolve()
+            try:
+                candidate.relative_to(base)
+            except ValueError:
+                raise PermissionError("export out_dir must stay inside the data directory")
+            out_dir = str(candidate)
+        res = export_rules(self.store, fmt, out_dir=out_dir,
+                           include_behavior=not bool(payload.get("no_behavior")))
+        return {"format": res.get("format"), "count": len(res.get("rules") or []),
+                "written": res.get("written") or [],
+                "rules": res.get("rules") if payload.get("include_rules") else []}
+
+    def soc_decoys(self, payload: dict | None = None) -> dict:
+        from . import decoys as dc
+        payload = payload or {}
+        action = str(payload.get("action") or "summary").strip().lower()
+        if action == "deploy":
+            res = dc.deploy(self.store, n_files=int(payload.get("n_files") or 3),
+                            seed=payload.get("seed"), actor="operator-gui")
+            return {"deploy": res, "summary": dc.decoy_summary(self.store)}
+        if action == "check":
+            res = dc.check_touches(self.store, engine=self._soc_engine())
+            return {"check": res, "summary": dc.decoy_summary(self.store)}
+        if action == "remove":
+            res = dc.remove_decoys(self.store, actor="operator-gui")
+            return {"remove": res, "summary": dc.decoy_summary(self.store)}
+        return {"decoys": dc.list_decoys(self.store, kind=str(payload.get("kind") or "")),
+                "summary": dc.decoy_summary(self.store)}
+
+    def soc_assets(self, payload: dict | None = None) -> dict:
+        payload = payload or {}
+        if payload.get("asset") and not payload.get("action"):
+            row = self.store.upsert_cmdb_asset(
+                str(payload["asset"]), name=(payload.get("name") or None),
+                owner=(payload.get("owner") or None),
+                owner_team=(payload.get("owner_team") or None),
+                criticality=(int(payload["criticality"])
+                             if payload.get("criticality") not in (None, "") else None),
+                asset_class=(payload.get("asset_class") or None),
+                environment=(payload.get("environment") or None),
+                tags=(payload.get("tags") if isinstance(payload.get("tags"), list) else None),
+                description=(payload.get("description") or None))
+            return {"asset": row, "summary": self.store.cmdb_summary()}
+        return {"assets": self.store.list_cmdb_assets(
+                    asset_class=str(payload.get("asset_class") or ""),
+                    environment=str(payload.get("environment") or ""),
+                    limit=int(payload.get("limit") or 200)),
+                "summary": self.store.cmdb_summary()}
+
+    def soc_workflows(self, payload: dict | None = None) -> dict:
+        from . import workflow_scheduler as wf
+        payload = payload or {}
+        action = str(payload.get("action") or "list").strip().lower()
+        if action == "create":
+            row = wf.create_workflow(
+                self.store, str(payload.get("name") or payload.get("task") or "workflow"),
+                str(payload.get("task") or "detect_sweep"),
+                schedule_kind=str(payload.get("schedule_kind") or "interval"),
+                schedule_expr=str(payload.get("schedule_expr") or "300"),
+                params=(payload.get("params") if isinstance(payload.get("params"), dict) else {}),
+                enabled=not bool(payload.get("disabled")), actor="operator-gui")
+            return {"workflow": row, "workflows": wf.list_workflows(self.store)}
+        if action == "run":
+            wid = str(payload.get("workflow_id") or payload.get("id") or "").strip()
+            if not wid:
+                raise ValueError("workflow_id is required")
+            return {"run": wf.run_workflow(self.store, wid, engine=self._soc_engine(),
+                                           actor="operator-gui")}
+        if action == "run_due":
+            return {"run_due": wf.run_due(self.store, engine=self._soc_engine(),
+                                          max_workflows=int(payload.get("max") or 50))}
+        if action == "enable" or action == "disable":
+            wid = str(payload.get("workflow_id") or payload.get("id") or "").strip()
+            return {"workflow": wf.update_workflow(self.store, wid,
+                                                  enabled=(action == "enable"),
+                                                  actor="operator-gui")}
+        if action == "delete":
+            wid = str(payload.get("workflow_id") or payload.get("id") or "").strip()
+            return {"deleted": wf.delete_workflow(self.store, wid, actor="operator-gui")}
+        return {"workflows": wf.list_workflows(self.store, limit=int(payload.get("limit") or 200)),
+                "runs": wf.workflow_runs(self.store, limit=50),
+                "stats": wf.workflow_stats(self.store)}
+
+    def soc_integrations(self, payload: dict | None = None) -> dict:
+        from . import integration_policy as ip
+        payload = payload or {}
+        action = str(payload.get("action") or "list").strip().lower()
+        if action == "register":
+            row = ip.register_system(
+                self.store, str(payload.get("system") or "").strip(),
+                kind=str(payload.get("kind") or "generic"),
+                endpoint=str(payload.get("endpoint") or ""),
+                host=str(payload.get("host") or ""),
+                capabilities=payload.get("capabilities"),
+                direction=str(payload.get("direction") or "egress"),
+                state_changing=bool(payload.get("state_changing")),
+                added_by="operator-gui", note=str(payload.get("note") or ""))
+            return {"system": row, "systems": ip.list_systems(self.store)}
+        if action == "authorize":
+            return {"decision": ip.authorize(
+                self.store, str(payload.get("system") or ""),
+                str(payload.get("capability") or ""),
+                endpoint=str(payload.get("endpoint") or ""),
+                host=str(payload.get("host") or ""),
+                direction=str(payload.get("direction") or "egress"),
+                state_changing=bool(payload.get("state_changing")),
+                approved=bool(payload.get("approved")), actor="operator-gui")}
+        if action == "revoke":
+            return {"revoked": ip.revoke_system(
+                self.store, str(payload.get("system") or ""), actor="operator-gui",
+                reason=str(payload.get("reason") or ""))}
+        return {"systems": ip.list_systems(self.store),
+                "summary": ip.integration_summary(self.store)}
+
+    def soc_intel(self, payload: dict | None = None) -> dict:
+        from . import threat_intel_store as tis
+        payload = payload or {}
+        action = str(payload.get("action") or "list").strip().lower()
+        if action == "import":
+            raw = payload.get("payload")
+            if raw is None:
+                raise ValueError("payload is required")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except Exception:
+                    raw = [ln.strip() for ln in raw.splitlines()
+                           if ln.strip() and not ln.lstrip().startswith("#")]
+            items, errors, fmt = tis.parse_feed(raw, str(payload.get("format") or "auto"))
+            source = str(payload.get("source") or "feed")
+            counts = {"added": 0, "updated": 0, "unchanged": 0, "revoked": 0}
+            for it in items:
+                status = self.store.upsert_threat_indicator(
+                    it["value"], it.get("kind") or "ip", source,
+                    confidence=it.get("confidence", 0.5),
+                    first_seen=it.get("first_seen", 0.0), last_seen=it.get("last_seen", 0.0),
+                    expires_at=it.get("expires_at", 0.0), revoked=bool(it.get("revoked")),
+                    tags=it.get("tags") or [], techniques=it.get("techniques") or [],
+                    description=it.get("description") or "")
+                counts[status] = counts.get(status, 0) + 1
+            return {"format": fmt, "items": len(items), "counts": counts,
+                    "errors": errors[:20]}
+        if action == "delete":
+            n = self.store.delete_threat_indicator(
+                str(payload.get("value") or ""),
+                kind=str(payload.get("kind") or ""),
+                source=str(payload.get("source") or ""))
+            return {"deleted": n}
+        return {"indicators": self.store.list_threat_indicators(
+                    active_only=bool(payload.get("active_only")),
+                    kind=str(payload.get("kind") or ""),
+                    source=str(payload.get("source") or ""),
+                    limit=int(payload.get("limit") or 200))}
+
+    def soc_behavior_rules(self) -> dict:
+        from .detect import behaviors
+        rules = behaviors.BEHAVIOR_RULES if hasattr(behaviors, "BEHAVIOR_RULES") else []
+        return {"count": len(rules), "rules": [
+            {"id": getattr(r, "id", ""), "title": getattr(r, "title", ""),
+             "technique": getattr(r, "technique", ""),
+             "severity": getattr(r, "severity", "")}
+            for r in rules]}
+
+    def soc_sigma_corpus_import(self, payload: dict) -> dict:
+        from .detect.sigma_corpus import import_sigma_corpus, corpus_stats
+        payload = payload or {}
+        directory = str(payload.get("directory") or "").strip()
+        if not directory:
+            raise ValueError("directory is required")
+        res = import_sigma_corpus(self.store, directory, source=str(payload.get("source") or "corpus"))
+        return {"import": res, "stats": corpus_stats(self.store)}
 
     def campaigns(self, status: str = "", limit: int = 50) -> list[dict]:
         return self.store.list_campaigns(status=status,
@@ -1907,6 +2169,33 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, {"patches": svc.soc_patches(int(q.get("limit") or 100))})
             elif path == "/api/soc/policy":
                 self._json(200, svc.soc_policy())
+            elif path == "/api/soc/shadow":
+                self._json(200, svc.soc_shadow(
+                    {"asset_class": q.get("asset_class") or "default"}))
+            elif path == "/api/soc/ingest/health":
+                self._json(200, svc.soc_ingest_health())
+            elif path == "/api/soc/ingest/dead-letters":
+                self._json(200, svc.soc_dead_letters({
+                    "source_id": q.get("source") or "", "status": q.get("status") or "",
+                    "limit": int(q.get("limit") or 100)}))
+            elif path == "/api/soc/decoys":
+                self._json(200, svc.soc_decoys({"action": "list"}))
+            elif path == "/api/soc/assets":
+                self._json(200, svc.soc_assets({
+                    "asset_class": q.get("asset_class") or "",
+                    "environment": q.get("environment") or "",
+                    "limit": int(q.get("limit") or 200)}))
+            elif path == "/api/soc/workflows":
+                self._json(200, svc.soc_workflows({"action": "list"}))
+            elif path == "/api/soc/integrations":
+                self._json(200, svc.soc_integrations({"action": "list"}))
+            elif path == "/api/soc/intel":
+                self._json(200, svc.soc_intel({
+                    "active_only": q.get("active_only") in ("1", "true", "yes"),
+                    "kind": q.get("kind") or "", "source": q.get("source") or "",
+                    "limit": int(q.get("limit") or 200)}))
+            elif path == "/api/soc/behaviors":
+                self._json(200, svc.soc_behavior_rules())
             elif path == "/api/soc/response/plan":
                 self._json(200, {"plan": svc.soc_response_plan(
                     q.get("alert") or "", q.get("incident") or "")})
@@ -2068,6 +2357,26 @@ class _Handler(BaseHTTPRequestHandler):
                     str(body.get("action_id") or body.get("id") or "")))
             elif path == "/api/soc/policy":
                 self._json(200, svc.soc_policy(body))
+            elif path == "/api/soc/shadow":
+                self._json(200, svc.soc_shadow(body))
+            elif path == "/api/soc/ingest/tail":
+                self._json(200, svc.soc_ingest_tail(body))
+            elif path == "/api/soc/ingest/dead-letters":
+                self._json(200, svc.soc_dead_letters(body))
+            elif path == "/api/soc/export":
+                self._json(200, svc.soc_export(body))
+            elif path == "/api/soc/decoys":
+                self._json(200, svc.soc_decoys(body))
+            elif path == "/api/soc/assets":
+                self._json(200, svc.soc_assets(body))
+            elif path == "/api/soc/workflows":
+                self._json(200, svc.soc_workflows(body))
+            elif path == "/api/soc/integrations":
+                self._json(200, svc.soc_integrations(body))
+            elif path == "/api/soc/intel":
+                self._json(200, svc.soc_intel(body))
+            elif path == "/api/soc/sigma-corpus/import":
+                self._json(200, svc.soc_sigma_corpus_import(body))
             elif path == "/api/soc/killswitch":
                 self._json(200, svc.soc_killswitch(bool(body.get("engaged"))))
             elif path == "/api/soc/purple/simulate":

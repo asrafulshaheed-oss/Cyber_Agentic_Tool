@@ -20,8 +20,10 @@ import uuid
 from pathlib import Path
 
 from .blue_state import BlueStoreMixin
+from .cmdb import CmdbMixin
+from .threat_intel_store import ThreatIntelStoreMixin
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS assessments(id TEXT PRIMARY KEY, objective TEXT, scope_json TEXT, status TEXT, created REAL);
@@ -202,6 +204,62 @@ CREATE INDEX IF NOT EXISTS idx_campaigns_created ON campaigns(created);
 CREATE TABLE IF NOT EXISTS coverage_matrix(technique TEXT, asset TEXT, tested INTEGER DEFAULT 0,
   detected INTEGER DEFAULT 0, rule_id TEXT DEFAULT '', evidence_id TEXT DEFAULT '',
   updated REAL, PRIMARY KEY(technique, asset));
+
+-- ---- v7: decoys, CMDB, persistent cases, blue workflows, integration policy ---
+CREATE TABLE IF NOT EXISTS decoys(id TEXT PRIMARY KEY, kind TEXT DEFAULT '', label TEXT DEFAULT '',
+  path TEXT DEFAULT '', user_name TEXT DEFAULT '', sha256 TEXT DEFAULT '', meta_json TEXT DEFAULT '{}',
+  created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS idx_decoys_kind ON decoys(kind);
+CREATE TABLE IF NOT EXISTS cmdb_assets(asset TEXT PRIMARY KEY, name TEXT DEFAULT '', owner TEXT DEFAULT '',
+  owner_team TEXT DEFAULT '', criticality INT DEFAULT 3, asset_class TEXT DEFAULT 'default',
+  environment TEXT DEFAULT '', tags_json TEXT DEFAULT '[]', description TEXT DEFAULT '',
+  created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS case_comments(id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id TEXT,
+  ts REAL, actor TEXT DEFAULT 'analyst', body TEXT DEFAULT '', kind TEXT DEFAULT 'note');
+CREATE INDEX IF NOT EXISTS idx_case_comments ON case_comments(incident_id, id);
+CREATE TABLE IF NOT EXISTS blue_workflows(id TEXT PRIMARY KEY, name TEXT DEFAULT '', task TEXT DEFAULT '',
+  schedule_kind TEXT DEFAULT 'interval', schedule_expr TEXT DEFAULT '300', params_json TEXT DEFAULT '{}',
+  enabled INTEGER DEFAULT 1, last_run REAL DEFAULT 0, next_run REAL DEFAULT 0, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS blue_workflow_runs(id TEXT PRIMARY KEY, workflow_id TEXT, started REAL,
+  finished REAL, status TEXT DEFAULT 'running', attempts INT DEFAULT 0, result_json TEXT DEFAULT '{}',
+  error TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_blue_runs_wf ON blue_workflow_runs(workflow_id, started);
+CREATE TABLE IF NOT EXISTS integration_allowlist(system TEXT PRIMARY KEY, kind TEXT DEFAULT '',
+  endpoint TEXT DEFAULT '', host TEXT DEFAULT '', capabilities_json TEXT DEFAULT '[]',
+  direction TEXT DEFAULT 'egress', state_changing INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1,
+  created REAL, updated REAL, added_by TEXT DEFAULT 'operator', note TEXT DEFAULT '');
+
+-- ---- v6: threat intelligence (indicators, allowlist, feed registry) -------
+CREATE TABLE IF NOT EXISTS threat_indicators(value TEXT, kind TEXT, source TEXT DEFAULT 'manual',
+  confidence REAL DEFAULT 0.5, first_seen REAL, last_seen REAL, expires_at REAL DEFAULT 0,
+  revoked INTEGER DEFAULT 0, tags_json TEXT DEFAULT '[]', techniques_json TEXT DEFAULT '[]',
+  description TEXT DEFAULT '', updated REAL, PRIMARY KEY(value, kind, source));
+CREATE INDEX IF NOT EXISTS idx_ti_lookup ON threat_indicators(value, kind);
+CREATE INDEX IF NOT EXISTS idx_ti_source ON threat_indicators(source, updated);
+CREATE TABLE IF NOT EXISTS ioc_allowlist(value TEXT PRIMARY KEY, kind TEXT DEFAULT '',
+  reason TEXT DEFAULT '', created REAL);
+CREATE TABLE IF NOT EXISTS ti_feeds(source TEXT PRIMARY KEY, kind TEXT DEFAULT 'ioc_json',
+  url TEXT DEFAULT '', enabled INTEGER DEFAULT 1, last_run REAL DEFAULT 0, status TEXT DEFAULT '',
+  error TEXT DEFAULT '', count INT DEFAULT 0, config_json TEXT DEFAULT '{}', updated REAL);
+
+-- ---- v8: production ingestion pipeline (checkpoints, dead letters, health) -
+CREATE TABLE IF NOT EXISTS ingest_checkpoints(source_id TEXT PRIMARY KEY, path TEXT DEFAULT '',
+  inode TEXT DEFAULT '', offset INTEGER DEFAULT 0, line_no INTEGER DEFAULT 0,
+  fingerprint TEXT DEFAULT '', updated REAL DEFAULT 0, last_error TEXT DEFAULT '',
+  events_count INTEGER DEFAULT 0, malformed_count INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ingest_dead_letters(id TEXT PRIMARY KEY, source_id TEXT DEFAULT '',
+  kind TEXT DEFAULT '', raw_ref TEXT DEFAULT '', raw_text TEXT DEFAULT '',
+  error TEXT DEFAULT '', created REAL DEFAULT 0, updated REAL DEFAULT 0,
+  status TEXT DEFAULT 'open', attempts INTEGER DEFAULT 1, replayed_at REAL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_dead_letters_source ON ingest_dead_letters(source_id, status);
+CREATE INDEX IF NOT EXISTS idx_dead_letters_status ON ingest_dead_letters(status, created);
+CREATE TABLE IF NOT EXISTS ingest_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_id TEXT DEFAULT '', mode TEXT DEFAULT '', started REAL DEFAULT 0,
+  finished REAL DEFAULT 0, lines INT DEFAULT 0, events INT DEFAULT 0,
+  new_events INT DEFAULT 0, malformed INT DEFAULT 0, retries INT DEFAULT 0,
+  out_of_order INT DEFAULT 0, lag_seconds REAL DEFAULT 0, status TEXT DEFAULT 'ok',
+  detail_json TEXT DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS idx_ingest_runs_source ON ingest_runs(source_id, started);
 """
 
 _NEW_COLUMNS = {
@@ -222,6 +280,30 @@ _NEW_COLUMNS = {
         "expires_at": "REAL DEFAULT 0", "target": "TEXT DEFAULT ''",
         "use_count": "INTEGER DEFAULT 0", "last_used": "REAL DEFAULT 0",
         "content_hash": "TEXT DEFAULT ''", "client": "TEXT DEFAULT ''",
+    },
+    "detection_rules": {
+        "tags_json": "TEXT DEFAULT '[]'", "atlas_json": "TEXT DEFAULT '[]'",
+        "logsource_json": "TEXT DEFAULT '{}'", "provenance_json": "TEXT DEFAULT '{}'",
+    },
+    "incidents": {
+        "owner": "TEXT DEFAULT ''", "campaign_id": "TEXT DEFAULT ''",
+        "sla_due": "REAL DEFAULT 0", "tags_json": "TEXT DEFAULT '[]'",
+        "priority": "INTEGER DEFAULT 4", "merged_into": "TEXT DEFAULT ''",
+    },
+    "autonomy_policies": {
+        "shadow_mode": "INTEGER DEFAULT 1", "promoted_at": "REAL DEFAULT 0",
+        "promoted_by": "TEXT DEFAULT ''", "promotion_expires_at": "REAL DEFAULT 0",
+        "promotion_reason": "TEXT DEFAULT ''", "hourly_cap": "INTEGER DEFAULT 10",
+    },
+    "response_actions": {
+        "asset_class": "TEXT DEFAULT ''", "shadow": "INTEGER DEFAULT 0",
+    },
+    "telemetry_sources": {
+        "last_event_ts": "REAL DEFAULT 0", "last_ingest_ts": "REAL DEFAULT 0",
+        "out_of_order_count": "INTEGER DEFAULT 0", "malformed_count": "INTEGER DEFAULT 0",
+        "consecutive_failures": "INTEGER DEFAULT 0", "next_retry_at": "REAL DEFAULT 0",
+        "lag_seconds": "REAL DEFAULT 0", "last_ok_ts": "REAL DEFAULT 0",
+        "disconnected_at": "REAL DEFAULT 0", "checkpoint_offset": "INTEGER DEFAULT 0",
     },
 }
 
@@ -261,7 +343,7 @@ def _sha(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-class Store(BlueStoreMixin):
+class Store(BlueStoreMixin, ThreatIntelStoreMixin, CmdbMixin):
     def __init__(self, db_path: str | Path):
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)

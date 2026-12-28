@@ -8,8 +8,11 @@ Backends are probed once and chosen in order of containment strength:
    ``/tmp/work``, all capabilities dropped, ``--die-with-parent``.
 2. ``firejail``: seccomp + capability drop + private home/scratch (when the
    host has a working setuid firejail).
-3. ``unshare`` (util-linux): user+mount+pid(+net) namespaces with tmpfs
-   over /tmp, /home, /root and the scratch dir bind-mounted at /mnt.
+3. ``unshare`` (util-linux): user+mount+pid(+net) namespaces with the root
+   filesystem remounted read-only inside the namespace, private tmpfs over
+   /tmp, /home, /root, /var/tmp, /run and /dev/shm, and the scratch dir
+   bind-mounted read/write at /mnt. Writes outside the workspace either fail
+   or land in per-invocation tmpfs that disappears with the namespace.
 4. ``rlimit``: last-resort process isolation — private scratch cwd/HOME/TMPDIR,
    ``resource.setrlimit`` caps, new session, process-group kill.  Used only
    when the kernel forbids unprivileged namespaces (e.g. userns disabled).
@@ -342,17 +345,34 @@ class SandboxRunner:
 
     def _unshare_argv(self, exe: str, argv: list[str], *, workspace: Path,
                       network: bool, ro_binds: list[tuple[str, str]]) -> tuple[list[str], str]:
-        # Bind the scratch dir to a stable mountpoint (/mnt); hide /home & /tmp;
-        # optionally expose the managed tool root read-only at /opt.
+        # Enforce real filesystem write confinement inside the mount namespace:
+        #   1. make the mount tree private so read-only remounts never propagate
+        #      back to the host namespace;
+        #   2. overlay host scratch/home trees with fresh per-invocation tmpfs
+        #      (open the workspace fd first so it survives the /tmp overlay);
+        #   3. bind the workspace fd rw at /mnt and the managed tool root ro at
+        #      /opt;
+        #   4. remount the root, /dev and /sys read-only.
+        # Any step that cannot be enforced exits 111, which the parent treats as
+        # a startup failure and falls through to the Landlock-backed rlimit tier
+        # (or refuses to run) rather than silently running under-contained.
         script = (
             'ws="$1"; tools="$2"; shift 2; '
             'exec 3< "$ws" || exit 111; '
-            'mount -t tmpfs tmpfs /tmp || exit 111; '
-            'mount -t tmpfs tmpfs /home || exit 111; '
-            'mount -t tmpfs tmpfs /root || exit 111; '
+            'mount --make-rprivate / || exit 111; '
+            'for d in /tmp /home /root /var/tmp /run /dev/shm; do '
+            'if [ -d "$d" ] && [ ! -L "$d" ]; then '
+            'mount -t tmpfs -o mode=1777 tmpfs "$d" || exit 111; fi; done; '
             'mount --bind /proc/self/fd/3 /mnt || exit 111; '
-            'if [ -n "$tools" ]; then mount --bind "$tools" /opt && '
-            'mount -o remount,ro,bind /opt; fi; '
+            'if [ -n "$tools" ]; then '
+            'if [ ! -d /opt ] || [ -L /opt ]; then exit 111; fi; '
+            'mount --bind "$tools" /opt || exit 111; '
+            'mount -o remount,bind,ro /opt || exit 111; fi; '
+            'mount --make-rprivate /dev 2>/dev/null; '
+            'mount -o remount,bind,ro /dev 2>/dev/null || exit 111; '
+            'mount --make-rprivate /sys 2>/dev/null; '
+            'mount -o remount,bind,ro /sys 2>/dev/null || true; '
+            'mount -o remount,bind,ro / || exit 111; '
             'cd /mnt || exit 111; exec "$@"'
         )
         tools = self.tools_root if (self.tools_root and os.path.isdir(self.tools_root)) else ""
@@ -749,7 +769,8 @@ class SandboxRunner:
                 if not network:
                     ns.append("ns:net")
             elif be == "unshare":
-                ns = ["ns:user", "ns:mount", "ns:pid"]
+                ns = ["ns:user", "ns:mount", "ns:pid", "fs:ro-root",
+                      "fs:writes=workspace+private-tmpfs"]
                 if not network:
                     ns.append("ns:net")
             elif be == "firejail":

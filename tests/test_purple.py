@@ -82,6 +82,7 @@ def test_purple_simulation_low_signal_observed_only_and_out_of_scope(env):
 def test_purple_simulation_never_executes_real_containment(env):
     st, ctx, scope, eng, ex = env
     ex.policy.set_policy("autonomous_low_risk", confidence_threshold=0.5)
+    ex.policy.promote_to_live(ttl_seconds=3600, reason="test")
     res = simulate_attack(st, eng, technique="T1110", asset="10.0.0.5")
     assert res["detected"] is True
     assert st.list_response_actions() == [], "simulation must not execute response actions"

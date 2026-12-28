@@ -40,10 +40,10 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 | ARTEX capability | Cyber_Agentic_Tool equivalent | Status |
 |---|---|---|
 | Container sandbox, uid drop, cap drop, read-only root, pids/mem/cpu limits | `sandbox.py`: auto-select `bwrap` → `firejail` → `unshare -r -m -n -p` → rlimit fallback. Read-only root, hidden home/root, tmpfs /tmp, per-run scratch, `--cap-drop ALL`, no-network default, rlimits (CPU/AS/NOFILE/FSIZE/NPROC), process-group kill, output cap + streaming sha256 | ✅ (native namespaces instead of Docker) |
-| Seccomp-bpf default profile | Used with `firejail --seccomp` when that backend is selected; the bwrap/unshare/rlimit paths rely on namespace isolation + cap drop (bwrap seccomp fd injection not implemented) | ◐ |
+| Seccomp-bpf default profile | Applied via `seccomp.py` on the rlimit pre-exec path and through an in-workspace helper for bwrap/unshare (syscall deny-list + inet-socket block when `network=False`); firejail `--seccomp` when selected. Full bwrap `--seccomp-fd` injection not implemented | ◐ |
 | cgroup v2 CPU/mem/pids limits | Not delegated automatically; rlimits + wall-clock timeout + process-group kill bound runaway tools. Rootless cgroup delegation is not available on every target distro | ◐ |
 | Sandbox cannot be disabled for convenience | `AGENTIC_KALI_SANDBOX_BACKEND=off` and invalid values are ignored; `Supervisor` and every shell path route through `SandboxRunner` | ✅ |
-| Firejail/Landlock-specific profiles | Firejail backend supported when installed; Landlock not used | ◐ |
+| Firejail/Landlock-specific profiles | Firejail backend supported when installed; `landlock.py` applies filesystem write confinement on the rlimit tier (fail-closed if unavailable) | ✅ / ◐ |
 
 ## 4. Egress control, noise governance, traffic capture & evidence
 
@@ -53,12 +53,12 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 | Per-task network namespace + nftables rules | Sandboxed tools get their own netns by default (`network=False`); network tools explicitly opt in. Per-task nftables rules inside a netns require root — not used; HTTP-layer allowlist + netns isolation instead | ◐ |
 | Denials surfaced as signal | `egress_denials` table + audit log + GUI Autonomy panel | ✅ |
 | Noise governor (token bucket, jitter, 429/503 backoff, dedupe, host concurrency) | `NoiseGovernor` in `egress_guard.py`, wired into `HttpSession` and recording proxy | ✅ |
-| Recording HTTP(S) proxy + local CA MITM | `traffic.py` stdlib asyncio CONNECT/HTTP recording proxy with allowlist, pacing and raw masked logging; Cyber's own HTTP traffic captured directly in `HttpSession`. A generated local CA for decrypting third-party TLS clients is not implemented — CONNECT tunnels are policy-checked and logged, not decrypted | ◐ |
+| Recording HTTP(S) proxy + local CA MITM | `traffic.py` stdlib asyncio CONNECT/HTTP recording proxy with allowlist, pacing and raw masked logging; with `mitm=True` + `openssl` generates a local CA (`proxy_ca/`, 0700/0600) and per-host leaf certs to record allowlisted HTTPS exchanges; without openssl CONNECT tunnels are allowlist-checked and logged only (never opened). Cyber's own HTTP traffic is captured directly in `HttpSession` | ✅ (requires openssl) |
 | Content-addressed masked evidence blobs | `BlobStore` sha256 paths 0600, masking at write time (`Authorization`, `Cookie`, `Set-Cookie`, keys/tokens), `verify_evidence` re-hash | ✅ |
 | Evidence bound to findings; fail-closed lifecycle | `evidence_links`, `evidence` rows with `trace_id`/`sha256`/`path`; `transition_finding` refuses `verified` without replayable evidence | ✅ |
 | Replay with edits | `traffic.replay_exchange` re-issues captured request through scope+egress client with header/body overrides, re-records exchange | ✅ |
 | Retest & finding lifecycle | `retest_finding` replays exact proof, diffs status/body, updates `still_present` / `fixed`; CLI `retest`, GUI Retest button, planner verify/retest intents | ✅ |
-| Authenticated sessions / browser takeover | `auth_sessions` table + `put/list/delete_auth_session` exist; cookie/header import into `HttpSession` and Chromium CDP takeover are not wired | ◐ |
+| Authenticated sessions / browser takeover | `auth_sessions.py`: Netscape/JSON cookie import (target-filtered, expired dropped) or headless Chromium through the recording proxy with stdlib WebSocket CDP cookie capture; wired into `HttpSession`, planner probes and replay (live capture requires Chromium) | ✅ / ◐ |
 
 ## 5. Native + portable tool ecosystem
 
@@ -68,7 +68,7 @@ No Docker, PostgreSQL, Kubernetes, GPU, or mandatory root.
 | Portable tool manifest (name/version/url/sha256/size/extract/bin/verify/license/trust) | `tools/manifest.json` with 22 candidate tools; versioned, hashable (`manifest_hash()` recorded in task payloads) | ✅ |
 | Verified download & extraction | `tool_manager.py`: HTTPS trusted hosts only, redirect host check, size cap, re-hash on disk before extraction, safe zip/tar extraction (traversal/symlink/device reject), explicit approval gate, install/verify/remove, rollback on failure | ✅ |
 | Hardcoded release checksums | Manifest ships entries **unpinned** (`sha256=""`) because checksums were not independently verified in this environment; unpinned entries are refused. Pin a direct release URL + sha256 via `data/tool_manifest_override.json` (or `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`) to enable install — never fetches "latest" silently | ◐ |
-| GPG signature verification | Not implemented; sha256 pin + HTTPS host allowlist only | ◐ |
+| GPG signature verification | Optional per manifest entry (`signature_url`, `gpg_key_url`, `gpg_key_fingerprint`): detached signature verified in isolated temporary GNUPGHOME (0700) with fingerprint pin, fail closed, result recorded in `.installed.json` and rechecked by `verify`; requires `gpg`. Entries without signature fields rely on sha256 pin + HTTPS allowlist | ✅ (optional) |
 | Per-task PATH assembled from declared tools, sandbox-mapped | `ToolManager.sandbox_env/path_env` maps managed bins into bwrap/unshare view; `Supervisor` applies it per run | ✅ |
 | CLI + GUI tool manager | `tools search/install/verify/list/remove`, `tools resolve <name> [--capability] [--arg ...] [--approved-install] [--approved-sudo] [--needs-root]`, `tools package-search <q>`, `tools capabilities`; GUI Tools → Portable tool manager + `/api/tools/capabilities|package-search|resolve` | ✅ |
 | 5-rung deterministic tool-resolution ladder (T0-T4) | `tool_resolver.ToolResolver.resolve`: (1) PATH non-root → sandbox; (2) pinned portable → verified download → sandbox (unpinned refused with missing pin fields); (3) installed-but-root → risk classifier → native-TTY `sudo -- <argv>` through sandbox interactive containment; no TTY → skip rung; (4) read-only package-manager search (apt-cache/dnf/pacman/zypper) → show candidates → install only on explicit confirmation through same risk gate; (5) unavailable → report + capability-map alternative. Every rung is logged as audit + `tool_resolution` trace with `meta.rung` | ✅ (Cyber design — exceeds ARTEX's single Docker model) |
@@ -153,9 +153,9 @@ state and asset graph, no Docker / no new SIEM infrastructure).
 | Compliance mapping (NIST CSF 2.0 / SP 800-61 / ISO 27001 / PCI-DSS / GDPR) | `respond/compliance.py` (guidance only, explicit disclaimer) | ✅ |
 | SOC UI (incident board, timeline, rule manager, response queue, telemetry health, coverage matrix, policy + kill switch, audit, compliance) | WebUI **SOC / Blue Team** view + `/api/soc/*` endpoints | ✅ |
 | CLI (`siem`, `detect`, `incident`, `respond`, `purple`, `patch`, `defend`) | `cli.py` | ✅ |
-| MCP defensive servers (Wazuh MCP, zeek-mcp) | Existing approval-gated MCP client (`extensibility.py`) can attach any MCP server; dedicated Wazuh/zeek MCP adapters not bundled | ◐ |
-| Cloud connectors (AWS/Azure/GCP live APIs, Kubernetes) | Read-only CloudTrail record parsing; live cloud API connectors not bundled | ◐ |
-| Scheduled assessments / attack-simulation scheduler | Purple simulation + red planner are on-demand; a cron scheduler UI is not bundled | ◐ |
+| MCP defensive servers (Wazuh MCP, zeek-mcp) | Existing approval-gated MCP client (`extensibility.py`) can attach any MCP server, and `integration_policy.py` enforces an external-system allowlist (default deny); dedicated Wazuh/zeek MCP adapters not bundled | ◐ |
+| Cloud connectors (AWS/Azure/GCP live APIs, Kubernetes) | Parsers for CloudTrail, Azure Activity, GCP Audit, M365, Kubernetes audit and Docker events are implemented + tested offline; credentialed live cloud API polling not bundled | ◐ |
+| Scheduled assessments / attack-simulation scheduler | `workflow_scheduler.py` cron/interval scheduler with durable run ledger (detect sweep, decoy check, SLA escalate, intel purge, coverage refresh); CLI/WebUI; purple simulations also runnable on demand and from workflow tasks | ✅ |
 | Enterprise-scale event storage (PostgreSQL/OpenSearch/ClickHouse) | SQLite indexed event store for local single-host deployment | ◐ (intentional local-first) |
 | Multi-tenant / remote agents / distributed workers | Single-host local design | — (intentional) |
 
@@ -170,7 +170,7 @@ for rate limiting, account lock scope, hook-dependent actions, guidance-only com
 | Objective classification + decomposition (red / blue / combined / purple) | `classify_objective` + `deterministic_subplans`; tested route matrix | ✅ |
 | Cross-informing through shared graph (alert ↔ finding priority) | `session_context` + `informed_by`; blue priority 0 on verified-finding asset; red priority 0 on live-alert target | ✅ |
 | LLM advisory + deterministic validation + fallback at top tier | shared `chief_planner.provider_ready`, untrusted snapshot, `validate_subplans` (scope/domain/tasks/bypass-key strip/clamp) | ✅ |
-| Durable campaigns | `campaigns` table (schema v5), audit entries, CLI/WebUI list/show | ✅ |
+| Durable campaigns | `campaigns` table (current schema v8), audit entries, CLI/WebUI list/show/resume | ✅ |
 | Closed-loop replan (new graph info changes plan) | `UnifiedPlanner.replan`: purple rule_from_finding sub-plan for rule-less verified finding; blue triage add/boost/attach on alerts; `replan_changes` + audit; idempotent | ✅ |
 | Red+blue siblings under one shared budget, failure isolated | `UnifiedLoop`: `asyncio` siblings, shared campaign budget/deadline, per-sibling exception isolation, exhaustion handling | ✅ |
 | Purple-team-gated coverage growth | +13 rules (27 total), every rule has synthetic event + purple test; 27/27 purple-verified; doc generated by `scripts/generate_defense_coverage.py`; CI fails on `tested_not_detected` | ✅ |
@@ -179,8 +179,23 @@ for rate limiting, account lock scope, hook-dependent actions, guidance-only com
 | Real blue/purple KPIs | `metrics.collect_blue_kpis`: MTTD, MTTR per risk tier, per-rule purple + triage TP/FP/precision, red→blue feedback rate; CLI `kpis`, WebUI SOC KPI strip | ✅ |
 | Campaign board + KPI UI | SOC view campaign panel (Plan/Run/Replan/list) + KPI strip; `/api/campaigns*`, `/api/soc/kpis` | ✅ |
 | Sandbox degraded tier fail-closed | rlimit requires Landlock + seccomp (net-deny) else refuses; child layer failure marker | ✅ |
-| Remaining gaps | coverage 27/46; combined-campaign blue coverage review advises, does not auto-author rules; single-host SQLite; no live cloud API connectors / distributed sensors; no full Sigma correlation language | ◐ / — |
+| Remaining gaps | coverage 27/46 ATT&CK (27/27 purple-verified), ATLAS 6 mapped/verified, behaviour axis 20 rules; combined-campaign blue coverage review advises, does not auto-author rules; single-host SQLite; no live cloud API credential polling / distributed sensors; no full Sigma correlation language | ◐ / — |
 
 Tests: `tests/test_unified_planner.py` (11), `tests/test_metrics.py` KPI test, `tests/test_purple.py`
 coverage-table test, `tests/test_blue_cli.py` campaign/KPI test, `tests/test_webui.py` SOC extension,
-`tests/test_adversarial.py` fail-closed refusal tests. Full suite: **379 passed**.
+`tests/test_adversarial.py` fail-closed refusal tests. Full suite: **503 passed** (~86 s).
+
+## 11. Full-spectrum upgrade (im.md / imm.md / imi.md round)
+
+| Capability | Implementation | Status |
+|---|---|---|
+| Threat-intel subsystem (JSON/STIX 2.1, expiry/revocation, allowlist, O(1) matching) | `threat_intel_store.py`, `detect/threat_intel.py`; fixed `.items()`-on-list bug | ✅ |
+| Durable ingestion pipeline (checkpoints, bounded backpressure queue, retries, dead letters, health/lag, run ledger) | `detect/pipeline.py` | ✅ |
+| Expanded connectors (Windows/Sysmon/WEF/PowerShell/Defender/Entra/M365/Azure/GCP/K8s/Docker/Splunk/Sentinel) | `detect/connectors_ext.py` | ✅ |
+| AI-agent behaviour detection axis (20 rules + ATLAS mapping) | `detect/behaviors.py`, `tools/atlas/` (MIT-adapted) | ✅ |
+| Rule export (Sigma/YARA/Suricata) + Sigma corpus import | `detect/export.py`, `detect/sigma_corpus.py` | ✅ |
+| Host decoys / honeytokens + CMDB + persistent cases + scheduled workflows + integration allowlist | `decoys.py`, `cmdb.py`, `blue_state.py`, `workflow_scheduler.py`, `integration_policy.py` | ✅ (Apache-2.0/MIT attribution) |
+| Shadow-mode response default + TTL promotion + hourly cap | `respond/policy.py`, `respond/actions.py`, CLI/WebUI | ✅ |
+| Sandbox `unshare` write-confinement fix + fail-closed rlimit tier | `sandbox.py`, `tests/test_sandbox.py`, `tests/test_adversarial.py` | ✅ |
+| Script-generated ATLAS coverage + reproducible blue benchmarks | `scripts/generate_atlas_coverage.py`, `docs/ATLAS_COVERAGE.md`, `benchmarks/bench_blue.py`, `docs/PERFORMANCE_BENCHMARKS.md` | ✅ |
+| Missing audit/architecture/ops docs from im.md + imi.md | `docs/REFERENCE_ARCHITECTURE_AUDIT.md`, `DEFENSIVE_GAP_ANALYSIS.md`, `INTEGRATION_ARCHITECTURE.md`, `IMPLEMENTATION_ROADMAP.md`, `BLUE_TEAM_ARCHITECTURE.md`, `PURPLE_TEAM_ARCHITECTURE.md`, `DETECTION_ENGINEERING.md`, `THREAT_INTELLIGENCE.md`, `TELEMETRY_INTEGRATIONS.md`, `SOC_OPERATIONS.md`, `RESPONSE_GOVERNANCE.md`, `DETECTION_COVERAGE.md`, `RED_REGRESSION.md`, `BLUE_GAP.md`, `RED_PARITY.md`, `DETECTION_MAP.md`, `CHIEF_PLANNER_DESIGN.md`, `IMPLEMENTATION_PLAN.md` | ✅ |

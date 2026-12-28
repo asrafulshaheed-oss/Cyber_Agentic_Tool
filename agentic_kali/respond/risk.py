@@ -107,6 +107,10 @@ class RiskDecision:
     ttl_default: int = 0
     rollback_hint: str = ""
     matches: list[str] = field(default_factory=list)
+    asset_class: str = ""
+    asset_criticality: int = 0
+    asset_owner: str = ""
+    asset_tags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"action": self.action, "level": self.level, "allowed": self.allowed,
@@ -114,7 +118,29 @@ class RiskDecision:
                 "requires_written_reason": self.requires_written_reason,
                 "blast_radius": self.blast_radius, "reason": self.reason,
                 "description": self.description, "ttl_default": self.ttl_default,
-                "rollback_hint": self.rollback_hint, "matches": list(self.matches)}
+                "rollback_hint": self.rollback_hint, "matches": list(self.matches),
+                "asset_class": self.asset_class, "asset_criticality": self.asset_criticality,
+                "asset_owner": self.asset_owner, "asset_tags": list(self.asset_tags)}
+
+
+def cmdb_risk_context(store, asset: str) -> dict:
+    """Resolve CMDB ownership/criticality/tags for risk classification context."""
+    if store is None or not str(asset or "").strip():
+        return {}
+    info = None
+    try:
+        info = store.get_cmdb_asset(asset)
+    except Exception:
+        info = None
+    if not info:
+        return {}
+    return {"asset_class": str(info.get("asset_class") or "default"),
+            "asset_criticality": int(info.get("criticality") or 3),
+            "asset_owner": str(info.get("owner") or ""),
+            "asset_owner_team": str(info.get("owner_team") or ""),
+            "asset_tags": list(info.get("tags") or []),
+            "asset_environment": str(info.get("environment") or ""),
+            "asset_name": str(info.get("name") or asset)}
 
 
 def _target_count(target: str, params: dict) -> int:
@@ -142,8 +168,8 @@ def _target_count(target: str, params: dict) -> int:
     return 1
 
 
-def classify_response_action(action: str, *, target: str = "", params: dict | None = None,
-                             context: dict | None = None) -> RiskDecision:
+def _classify_response_action_base(action: str, *, target: str = "", params: dict | None = None,
+                                   context: dict | None = None) -> RiskDecision:
     """Classify a defensive response action. Deterministic; no LLM input."""
     params = params or {}
     ctx = context or {}
@@ -303,6 +329,30 @@ def classify_response_action(action: str, *, target: str = "", params: dict | No
                         entry["description"] or "SAFE defensive action", entry["description"],
                         int(entry.get("ttl_default") or 0),
                         f"reverse action {act} on {target}" if reversible else "", matches)
+
+
+def classify_response_action(action: str, *, target: str = "", params: dict | None = None,
+                             context: dict | None = None) -> RiskDecision:
+    """Classify an action and attach CMDB asset context (criticality/owner/tags).
+
+    Criticality never lowers a safety tier; it annotates the decision so
+    governance, audit and reporting can prioritise valuable assets.
+    """
+    d = _classify_response_action_base(action, target=target, params=params, context=context)
+    ctx = context or {}
+    cmdb = ctx.get("cmdb") if isinstance(ctx.get("cmdb"), dict) else {}
+    d.asset_class = str(ctx.get("asset_class") or cmdb.get("asset_class") or "")
+    try:
+        d.asset_criticality = int(ctx.get("asset_criticality") or cmdb.get("criticality") or 0)
+    except Exception:
+        d.asset_criticality = 0
+    d.asset_owner = str(ctx.get("asset_owner") or cmdb.get("owner") or "")
+    tags = ctx.get("asset_tags") or cmdb.get("tags") or []
+    d.asset_tags = [str(t) for t in tags] if isinstance(tags, (list, tuple)) else []
+    if d.asset_criticality >= 4 and d.description:
+        owner = f", owner {d.asset_owner}" if d.asset_owner else ""
+        d.description = f"{d.description} [asset criticality {d.asset_criticality}{owner}]"
+    return d
 
 
 def catalog() -> list[dict]:

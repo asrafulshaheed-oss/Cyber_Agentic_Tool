@@ -1,10 +1,12 @@
 previously I told my ai agent: /home/kali/Documents/Project_Security/Extra/update.txt
 
 
-now project is incomplete . 
+now project is incomplete or need more test
 so you need to complete/ work on the project, read update.txt again, try to understand the project,   don't forget about rules and instructions. also check : /home/kali/Documents/Project_Security/Extra/Test.txt
 fix bugs and issues, make it powerful , best , all linux distros support 
-double check for any possible bugs or issues
+
+upgrade it , test everything , make it better, make it more powerful and capable. so that it really become super useful and capable in real world scenerio. It will work like a team of cyber security specialist in real world
+double check for any possible bugs or issues before finally done. 
 
 before update github repo , update README.md first , then put ( only copy not move ) Extra folder to /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory .  if Extra folder already there , then remove Extra folder from /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory  and then copy it again. copy Test.txt too in Extra folder but replace API key with xxxxxxxxxxxxxxxxxxxxxxx
 then update github repo. 
