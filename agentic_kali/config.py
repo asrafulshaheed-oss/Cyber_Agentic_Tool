@@ -103,6 +103,13 @@ class Settings:
         self.llm_planner_max_intents = env_int("AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS", 6)
         # Reasoning models spend tokens on thinking + verbose JSON; 1200 truncated replies.
         self.llm_planner_max_tokens = max(256, env_int("AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS", 3000))
+        # Conversational tool-calling loop (chat.py): round/time budgets so long tasks
+        # keep working instead of silently stopping, and no single call can hang forever.
+        self.chat_max_rounds = max(1, env_int("AGENTIC_KALI_CHAT_MAX_ROUNDS", 12))
+        self.chat_call_timeout = max(5.0, env_float("AGENTIC_KALI_CHAT_CALL_TIMEOUT", 150.0))
+        self.chat_wall_clock = max(30.0, env_float("AGENTIC_KALI_CHAT_WALL_CLOCK", 600.0))
+        self.chat_job_timeout = max(30.0, env_float("AGENTIC_KALI_CHAT_JOB_TIMEOUT", 900.0))
+        self.chat_max_tokens = max(512, env_int("AGENTIC_KALI_CHAT_MAX_TOKENS", 4096))
 
     def provider_envs(self) -> list[dict]:
         """Provider specifications from env (+ GUI overrides). API keys referenced

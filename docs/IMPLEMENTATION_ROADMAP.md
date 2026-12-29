@@ -1,7 +1,7 @@
 # Implementation Roadmap
 
 Status of the im.md / imm.md / imi.md program. Stages were implemented incrementally with the existing
-test suite kept green at each step. Current full offline suite: **503 passed** (Python 3.14; CI matrix
+test suite kept green at each step. Current full offline suite: **516 passed** (Python 3.14; CI matrix
 3.11–3.13).
 
 | Stage | Scope | Status | Primary artifacts |

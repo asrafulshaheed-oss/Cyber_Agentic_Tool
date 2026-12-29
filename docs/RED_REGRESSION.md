@@ -6,7 +6,7 @@ remain green in the full offline suite.
 
 ## 1. Verified baseline
 
-- Full offline suite on this checkout: **503 passed** (Python 3.14.11, ~86 s).
+- Full offline suite on this checkout: **516 passed** (Python 3.14.11, ~95 s).
 - CI matrix: Python 3.11 / 3.12 / 3.13, offline (`AGENTIC_KALI_OFFLINE=1`).
 - Static checks: `compileall` clean, `node --check app.js` clean, Python 3.11 AST audit of all
   modules/tests clean (no PEP 701/newer syntax), manifest/capabilities/ATLAS JSON valid, 27 Sigma

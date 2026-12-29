@@ -183,7 +183,7 @@ for rate limiting, account lock scope, hook-dependent actions, guidance-only com
 
 Tests: `tests/test_unified_planner.py` (11), `tests/test_metrics.py` KPI test, `tests/test_purple.py`
 coverage-table test, `tests/test_blue_cli.py` campaign/KPI test, `tests/test_webui.py` SOC extension,
-`tests/test_adversarial.py` fail-closed refusal tests. Full suite: **503 passed** (~86 s).
+`tests/test_adversarial.py` fail-closed refusal tests. Full suite: **516 passed** (~95 s).
 
 ## 11. Full-spectrum upgrade (im.md / imm.md / imi.md round)
 

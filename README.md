@@ -8,7 +8,7 @@ Python agent with a browser GUI, SQLite state, native Linux sandboxing and gover
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-informational.svg)](#-cross-distro-support)
-[![Tests](https://img.shields.io/badge/offline%20tests-503%20passing-brightgreen.svg)](#-testing--benchmarks)
+[![Tests](https://img.shields.io/badge/offline%20tests-516%20passing-brightgreen.svg)](#-testing--benchmarks)
 [![No Docker](https://img.shields.io/badge/docker-not%20required-success.svg)](#-native-sandbox-no-docker)
 [![Red Blue Purple](https://img.shields.io/badge/red%20%2B%20blue%20%2B%20purple-unified-purple.svg)](#-what-it-does)
 
@@ -88,6 +88,9 @@ find vulnerabilities or bugs for https://public-firing-range.appspot.com/
 
 ### Explore the GUI
 
+<details>
+<summary><b>GUI views & screenshots</b></summary>
+
 | View | What you get |
 |---|---|
 | **Findings** | Severity cards, filters, expandable evidence + “Why it matters” + “How to fix it”, **Evidence replay** (`/findings/<id>/evidence`) with captured request/response and bound evidence rows |
@@ -108,6 +111,8 @@ find vulnerabilities or bugs for https://public-firing-range.appspot.com/
 | LLM & Models | Tools & Workspace |
 |---|---|
 | ![Models](docs/screenshots/models.png) | ![Tools](docs/screenshots/tools.png) |
+
+</details>
 
 <details>
 <summary><b>GUI launch options & one-shot CLI</b></summary>
@@ -160,6 +165,9 @@ The default assessment engine is a persistent, event-driven planner (`agentic_ka
 
 ### Native sandbox (no Docker)
 
+<details>
+<summary><b>Sandbox tiers, hardening layers, egress guard & traffic capture</b></summary>
+
 - `sandbox.py` auto-selects `bwrap → firejail → unshare -r -m -n -p → rlimit` and cannot be disabled (`AGENTIC_KALI_SANDBOX_BACKEND=off` is ignored). Every tool invocation and shell runs through it: read-only system dirs, hidden `/home` + `/root`, tmpfs `/tmp`, per-run writable scratch, `--cap-drop ALL`, network namespace isolated by default, rlimits, process-group kill on timeout, bounded output + sha256.
 - **Hardening layers**: seccomp-bpf filter (dangerous syscall deny-list + inet socket block when `network=False`) on `rlimit` pre-exec and via in-workspace helper for `bwrap`/`unshare`; Landlock filesystem confinement on `rlimit`; best-effort delegated cgroup v2 limits. Results report actual isolation level (`strong` / `medium` / `degraded`, plus degraded flag) and the bootstrap records an `isolation` trace. `sandbox.self_test()` verifies workspace writes, host-file isolation and outbound network blocking at startup (`cyber-agent.py sandbox --probe` prints the full report).
 - **`unshare` tier write confinement** (fix-first gate): host `/` is mounted read-only, only the task workspace is writable; regression-tested. The weaker `rlimit` tier fails closed if Landlock/seccomp cannot be installed — it never runs unconfined and never claims namespace isolation.
@@ -169,12 +177,19 @@ The default assessment engine is a persistent, event-driven planner (`agentic_ka
 - **Authenticated sessions** (`auth_sessions.py`): import Netscape `cookies.txt` or JSON cookie export, or launch headless Chromium through the proxy and capture cookies over CDP with a stdlib WebSocket client; re-injected during evidence replay even though recorded Cookie headers are masked.
 - Replay (`replay_exchange`) and retest (`retest_finding`) re-issue the exact proof through the same scope/egress client, diff the response and update retest state.
 
+</details>
+
 ### True parallel hypothesis workers
+
+<details>
+<summary><b>Parallel hypothesis workers & write-back semantics</b></summary>
 
 - A discovered parameter/endpoint with no finding yet is decomposed into independent `exploit_attempt` workers (XSS, SQLi, open-redirect, path-traversal, API-exposure), each with its own typed intent/objective/branch running concurrently under `max_parallel`.
 - Each worker completion writes trace, evidence and graph edges to SQLite **immediately** (first-completed write-back), so siblings still running consume new knowledge without waiting.
 - A worker that fails, times out (`worker_timeout`), or exhausts budget ends only its own branch (`exhausted` + reason); siblings are never cancelled. Tool-call/request units are atomically reserved before dispatch; the task wall-clock deadline cancels remaining siblings. Rate/host-concurrency budget knobs apply to the shared `NoiseGovernor`.
 - External tool needs go through the resolution ladder below; an unavailable tool falls back to the capability map’s alternative technique and the planner can requeue a typed `seek_alternative` substitution instead of stalling.
+
+</details>
 
 ---
 
@@ -194,16 +209,26 @@ Available from CLI (`tools resolve`, `tools package-search`, `tools capabilities
 
 ### <a id="-portable-tool-manager"></a>Portable tool manager
 
+<details>
+<summary><b>Portable tool manifest, pinning, GPG verification & honest limits</b></summary>
+
 - `tools/manifest.json` defines 22 candidate tools (nmap, nuclei, httpx, katana, ffuf, dalfox, sqlmap, subfinder, amass, feroxbuster, nikto, whatweb, gobuster, dirsearch, masscan, tlsx, gau, waybackurls, assetfinder, gowitness, wpscan, pipx) with version, source, sha256, size, extract mode, bin path, verify command, license and trust tier.
 - System/Kali tools are always preferred. Missing tools can be installed from a **pinned** manifest entry only after explicit approval: HTTPS trusted hosts only, redirect-host check, size cap, re-hash on disk **before** extraction, safe archive extraction (rejects traversal, absolute paths, symlinks, device nodes), verify/remove and per-task sandbox PATH mapping.
 - **Optional GPG verification**: manifest entries may set `signature_url`, `gpg_key_url`, `gpg_key_fingerprint`; detached signature verified with `gpg` in an isolated temporary keyring (0700) before extraction, fingerprint pin enforced, result stored in `.installed.json` and re-checked by `verify`. Incomplete/failing signature config is rejected.
 - **Honest note:** manifest entries ship **unpinned** (`sha256=""`) because checksums were not independently verified in this environment; unpinned entries are refused. Supply a verified pin via `data/tool_manifest_override.json` (or `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`) to enable installation.
 
+</details>
+
 ### <a id="-cross-distro-support"></a>Cross-distro support (Kali recommended in VMware)
+
+<details>
+<summary><b>Cross-distro notes & Kali-in-VMware guidance</b></summary>
 
 - Runs on **any Linux distribution** (Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Alpine, Mint, Parrot, …); core + GUI are stdlib-only Python 3.11+, no Kali-only dependency (OS detection + distro package mapping for apt/pacman/dnf/zypper/apk). Not tested on Windows/macOS.
 - **Kali Linux in VMware is the recommended environment**: NAT or bridged networking, snapshots before system-level installs or sudo tool runs. Kali ships most security tools (nmap, sqlmap, nuclei, ffuf, gobuster, hydra, tcpdump, …) so T0/T2 usually satisfies requests without download or package install.
 - Never share host folders with untrusted tools without explicit approval; `sudo` prompts appear on the VM terminal (graphical terminal required for T2/T3). Take a VM snapshot before approving `CAUTION` package installs; `DESTRUCTIVE` is always refused.
+
+</details>
 
 ---
 
@@ -282,6 +307,9 @@ Cyber is a full-spectrum **red + blue + purple** platform: the same SQLite state
 
 ## 🟣 Purple team & detection coverage
 
+<details>
+<summary><b>Purple loop, measured coverage, evasion robustness & limits</b></summary>
+
 - Safe synthetic adversary emulation per MITRE technique (`respond/purple.py::simulate_attack`), all scope-gated (out-of-scope → `out of scope, no action taken` + audit).
 - **Red-finding loop**: verified red finding → auto Sigma rule (`rule_from_finding`) → synthetic event through real engine → verify blue detection fired → `purple_test` evidence + `coverage_matrix` upsert + link to finding. `UnifiedPlanner.replan` adds a purple sub-plan when a verified finding has no rule.
 - **Behaviour-axis simulations**: 20 AI-agent behaviour rules, 20/20 purple-simulated, 18 direct alert-verified (2 weak base rules verified through correlation rule).
@@ -297,6 +325,8 @@ python3 scripts/generate_atlas_coverage.py     # rewrites docs/ATLAS_COVERAGE.md
 
 - **Evasion/robustness**: negative-event tests, missing-field defaults, malformed-record dead letters, bounded sliding time windows, out-of-order tolerance, weak single signal cannot alert, scope-bypass/forged-approval/cross-asset replay/tamper adversarial tests.
 - **Honest limits**: simulations are synthetic telemetry (labelled `purple-team-simulation`/`behavior-simulation`), not proof of production sensor efficacy/false-positive rate; no sanitized real-world PCAP/log corpus is bundled.
+
+</details>
 
 ---
 
@@ -364,6 +394,9 @@ Mutating requests require `X-Requested-With: agentic-kali`; server binds `127.0.
 
 </details>
 
+<details>
+<summary><b>Configure Token Harbor (recommended cloud provider) &amp; OpenCode web research</b></summary>
+
 ### Configure Token Harbor (recommended cloud provider)
 
 1. Copy `.env.example` → `.env` and `chmod 600 .env`. `.env` is gitignored; keys are never printed or written to reports.
@@ -397,6 +430,8 @@ Scope confirmation for a brand-new target is required in every mode.
 
 Web research uses an OpenCode-style provider registry in `agentic_kali/research.py`: **Exa, Firecrawl, Parallel, Tavily, TinyFish, Perplexity, Claude Agent** (when configured) plus keyless **DuckDuckGo** fallback. Random/sticky session selection with cooldown + `Retry-After` failover; TTL cache, request dedup, bounded responses, untrusted-content framing. `webfetch` returns markdown/text/html with main-text extraction. Use GUI **Tools & Workspace**, chat `/websearch`/`/webfetch`, or CLI `research search|fetch`; select provider in **LLM & Models → OpenCode websearch & webfetch providers** (or `SEARCH_PROVIDER` in `.env`).
 
+</details>
+
 ---
 
 ## 💬 Chat, slash commands & swarm
@@ -421,7 +456,24 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 
 </details>
 
+<details>
+<summary><b>Chat reliability: tool budget, timeouts, explicit errors & watchdog</b></summary>
+
+- **Tool-calling loop budget** — a chat turn can run up to `AGENTIC_KALI_CHAT_MAX_ROUNDS` (default **12**) tool-calling LLM rounds within `AGENTIC_KALI_CHAT_WALL_CLOCK` (default **600 s**). When the budget runs out the agent makes one final **tool-free wrap-up** call so you always get a real answer (or a clear `step budget reached — ask me to continue` notice) instead of a mid-task “Model note”.
+- **Per-call hard timeout** — every chat LLM call is bounded by `AGENTIC_KALI_CHAT_CALL_TIMEOUT` (default **150 s**) via `asyncio.wait_for`; a stalled provider can no longer freeze the turn. `compact` and post-scan summary calls use the same timeout.
+- **Explicit errors, never a fake offline answer** — if a configured model fails, times out or falls back to the offline mock, the reply says so (with the provider error). The deterministic offline answer is only used when no real model is configured at all.
+- **Truncation & malformed tool calls** — `finish_reason` is parsed for OpenAI-compatible, Anthropic and Responses formats; `length` responses are labelled as cut off, empty reasoning-only replies are reported, and truncated/invalid tool-call arguments are returned to the model as an error (the tool is never executed with silently empty arguments). Tool-call IDs are normalised so providers that omit `id` still work.
+- **Streaming guard** — SSE streams (`chat_stream`, TUI) now have an idle timeout (provider timeout) and an overall deadline; a stalled stream raises a clear `stream stalled/interrupted` error instead of hanging forever or returning partial text silently.
+- **WebUI job watchdog** — one chat job is hard-stopped after `AGENTIC_KALI_CHAT_JOB_TIMEOUT` (default **900 s**), releases the per-session lock and reports a timeout error, so a stuck turn can never wedge a conversation.
+- **Knobs** (`.env`): `AGENTIC_KALI_CHAT_MAX_ROUNDS`, `AGENTIC_KALI_CHAT_CALL_TIMEOUT`, `AGENTIC_KALI_CHAT_WALL_CLOCK`, `AGENTIC_KALI_CHAT_JOB_TIMEOUT`, `AGENTIC_KALI_CHAT_MAX_TOKENS` (default 4096).
+- Covered by `tests/test_chat_resilience.py` (tool rounds past 5, forced wrap-up, budget notice, explicit error vs offline, truncated args, ID normalisation, timeout, finish_reason parsing, stream stall, job watchdog).
+
+</details>
+
 ### Slash commands (type `/` in the chat box — autocomplete palette appears)
+
+<details>
+<summary><b>Slash command reference</b></summary>
 
 | Command | What it does |
 |---|---|
@@ -435,6 +487,8 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 | `/websearch <query>`, `/webfetch <url> [format]` | OpenCode web research tools |
 | `/todo <text>`, `/todos`, `/todo done <n>`, `/todo clear` | Persistent session to-dos |
 | `/compact`, `/session`, `/scope`, `/tools`, `/report`, `/help` | Context compaction, session info, scope, tools, report, help |
+
+</details>
 
 <details>
 <summary><b>History & session behaviour</b></summary>
@@ -520,7 +574,9 @@ Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALL
 `AGENTIC_KALI_SCAN_PAGES`, `AGENTIC_KALI_MAX_POINTS`, `AGENTIC_KALI_REQUEST_BUDGET`, `AGENTIC_KALI_WEB_BUDGET`,
 `AGENTIC_KALI_MODEL_TIMEOUT`, `AGENTIC_KALI_COMPACT_CHARS`, `AGENTIC_KALI_WORKSPACE`, `AGENTIC_KALI_OFFLINE`,
 `AGENTIC_KALI_LLM_PLANNER`, `AGENTIC_KALI_LLM_PLANNER_TIMEOUT`, `AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS`,
-`AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS`, `AGENTIC_KALI_SANDBOX_BACKEND`, `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`.
+`AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS`, `AGENTIC_KALI_CHAT_MAX_ROUNDS`, `AGENTIC_KALI_CHAT_CALL_TIMEOUT`,
+`AGENTIC_KALI_CHAT_WALL_CLOCK`, `AGENTIC_KALI_CHAT_JOB_TIMEOUT`, `AGENTIC_KALI_CHAT_MAX_TOKENS`,
+`AGENTIC_KALI_SANDBOX_BACKEND`, `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`.
 
 </details>
 
@@ -632,7 +688,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## ✅ Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 503 tests, ~86 s
+python3 -m pytest tests -q                 # full offline suite: 516 tests, ~95 s
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 scripts/generate_defense_coverage.py   # rerun every purple simulation -> docs/DEFENSE_COVERAGE.md
 python3 scripts/generate_atlas_coverage.py     # rerun behaviour simulations -> docs/ATLAS_COVERAGE.md
@@ -661,6 +717,9 @@ python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/tr
 
 ## 📚 Documentation index
 
+<details>
+<summary><b>All project documentation</b></summary>
+
 | Document | What it covers |
 |---|---|
 | [`docs/REFERENCE_ARCHITECTURE_AUDIT.md`](docs/REFERENCE_ARCHITECTURE_AUDIT.md) | Source-backed audit of Cyber vs ARTEX vs Argus vs agentic-attack-detections + capability matrix |
@@ -683,6 +742,8 @@ python3 cyber-agent.py benchmarks          # cache, DAG, store graph/todolist/tr
 | [`docs/PERFORMANCE_BENCHMARKS.md`](docs/PERFORMANCE_BENCHMARKS.md) / [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md) / [`docs/ALGORITHM_COMPLEXITY.md`](docs/ALGORITHM_COMPLEXITY.md) | Reproducible benchmarks, measured results, complexity analysis |
 | [`docs/PARITY.md`](docs/PARITY.md) / [`docs/FEATURE_PARITY.md`](docs/FEATURE_PARITY.md) / [`docs/COMPONENT_COMPARISON.md`](docs/COMPONENT_COMPARISON.md) | ARTEX parity matrix, feature parity, component comparison |
 | [`NOTICE`](NOTICE) / [`docs/AAD_ADAPTATIONS.md`](docs/AAD_ADAPTATIONS.md) / [`docs/ARGUS_ADAPTATIONS.md`](docs/ARGUS_ADAPTATIONS.md) | Licensing and attribution (AGPL-3.0 reference boundary, MIT + Apache-2.0 adaptations) |
+
+</details>
 
 ---
 

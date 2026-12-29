@@ -6,7 +6,7 @@ read-only; existing tests kept green at each step.
 
 | Stage | Effort | Risk | Main changes | Exit criteria / tests |
 |---|---|---|---|---|
-| 0 — Audit & baseline | 0.5 d | low | Read four repos, classify capabilities, baseline full suite (392 passed at start; 503 at end) | `REFERENCE_ARCHITECTURE_AUDIT.md`, `DEFENSIVE_GAP_ANALYSIS.md`, green baseline |
+| 0 — Audit & baseline | 0.5 d | low | Read four repos, classify capabilities, baseline full suite (392 passed at start; 516 at end) | `REFERENCE_ARCHITECTURE_AUDIT.md`, `DEFENSIVE_GAP_ANALYSIS.md`, green baseline |
 | 1 — Fix-first gate | 0.5 d | medium | IOC `.items()` bug fix; `unshare` workspace write-confinement; honest isolation flags; regression tests | `tests/test_threat_intel.py`, `tests/test_sandbox.py`, `tests/test_adversarial.py` |
 | 2 — Threat intel | 1 d | medium | `threat_intel_store.py`, `detect/threat_intel.py` O(1) lookup, feed parse, expiry/revocation/allowlist, never-raise enrichment | 11+ focused tests, detect regression green |
 | 3 — Telemetry pipeline + connectors | 1.5 d | medium | `detect/pipeline.py` (checkpoints, bounded queue/backpressure, retries, dead letters, health/lag/run ledger); `detect/connectors_ext.py` (Windows/Sysmon/WEF/PowerShell/Defender/Entra/M365/Azure/GCP/K8s/Docker/Splunk/Sentinel) | `test_pipeline.py` (527 lines), `test_connectors_ext.py` (547 lines) |
@@ -14,7 +14,7 @@ read-only; existing tests kept green at each step.
 | 5 — SOC ops + governance | 1.5 d | high | `cmdb.py`, persistent cases, `workflow_scheduler.py`, `integration_policy.py`, shadow-mode default + TTL promotion + hourly cap, CLI/WebUI ops routes + Operations card | `test_cmdb.py`, `test_cases.py`, `test_workflow_scheduler.py`, `test_integration_policy.py`, `test_shadow.py`, `test_blue_cli.py`, `test_webui.py` |
 | 6 — Purple coverage + ATLAS docs | 0.5 d | low | behaviour simulations in coverage generator; new `scripts/generate_atlas_coverage.py`, generated `docs/ATLAS_COVERAGE.md`; docs set | regenerated docs identical; CI proofs |
 | 7 — Benchmarks | 0.5 d | low | `benchmarks/bench_blue.py` (ingest/detection/IOC/alert latency, RSS/CPU/DB growth), `docs/PERFORMANCE_BENCHMARKS.md` | reproducible JSON output |
-| 8 — Final QA | 0.5 d | low | compileall, JS check, JSON validate, Python 3.11 AST audit, full pytest (503), sanitized Extra copy, README update, progress log | all checks green; push only after user permission |
+| 8 — Final QA | 0.5 d | low | compileall, JS check, JSON validate, Python 3.11 AST audit, full pytest (516), sanitized Extra copy, README update, progress log | all checks green; push only after user permission |
 
 ## Risks and mitigations
 

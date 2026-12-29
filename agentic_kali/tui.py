@@ -708,6 +708,7 @@ class TUI:
             chunks: list[str] = []
             live_idx = len(self.messages)
             self._append("   ")
+            stream_err = ""
             try:
                 async for chunk in self.ctx.router.chat_stream(messages):
                     if "MOCK_OK" in chunk:
@@ -716,13 +717,17 @@ class TUI:
                     self.messages[live_idx] = "   " + "".join(chunks).replace("\n", "\n   ")
                     if not self._in_app:
                         sys.stdout.write(chunk); sys.stdout.flush()
-            except Exception:
-                pass
+            except Exception as e:
+                stream_err = f"{type(e).__name__}: {str(e)[:200]}"
             out = "".join(chunks).strip()
             if not out:
-                out = ("Connected model gave no reply (mock/offline mode). Tell me a target to assess, "
+                out = (f"Model stream failed: {stream_err}" if stream_err else
+                       "Connected model gave no reply (mock/offline mode). Tell me a target to assess, "
                        "or /connect a real AI server.")
                 self.messages[live_idx] = "   " + out
+            elif stream_err:
+                out += f"\n\n[stream interrupted: {stream_err}]"
+                self.messages[live_idx] = "   " + out.replace("\n", "\n   ")
             self._agent_block("", self._meta(time.monotonic() - t0))
             self.session.history.append({"role": "assistant", "content": out})
             # persist both turns of this general chat message

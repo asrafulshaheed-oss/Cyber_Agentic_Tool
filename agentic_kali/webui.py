@@ -750,8 +750,15 @@ class WebUIService:
                         job["activity"] = job["activity"][-400:]
             chat.emit = emit
             chat.activity_sink = activity
+            job_timeout = float(getattr(self.settings, "chat_job_timeout", 900.0) or 900.0)
             async with entry["lock"]:
-                reply = await chat.handle(text)
+                try:
+                    reply = await asyncio.wait_for(chat.handle(text), timeout=job_timeout)
+                except asyncio.TimeoutError:
+                    # A stalled model/tool call must not wedge the session lock forever.
+                    raise TimeoutError(
+                        f"turn exceeded the {job_timeout:.1f}s job timeout and was stopped — "
+                        "the model or a tool stalled; try again or ask me to continue") from None
             job["reply"] = reply
             job["session_id"] = chat.session_id or job["session_id"]
             job["assessment_id"] = chat.last_assessment_id

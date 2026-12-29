@@ -94,6 +94,7 @@ class ChatResult:
     latency_ms: float = 0.0
     reasoning: str = ""
     tool_calls: list = field(default_factory=list)
+    finish_reason: str = ""
 
 
 class ProviderHTTPError(RuntimeError):
@@ -644,14 +645,15 @@ class OpenAICompatProvider(Provider):
     def _parse_openai(self, resp: dict, model: str, latency: float) -> ChatResult:
         choice = (resp.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
-        text = msg.get("content") or ""
-        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        text = _text_of(msg.get("content"))
+        reasoning = _text_of(msg.get("reasoning_content") or msg.get("reasoning") or "")
         tool_calls = msg.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             tool_calls = []
         return ChatResult(text=text, provider=self.name, model=model,
                           usage=resp.get("usage") or {}, latency_ms=latency,
-                          reasoning=reasoning or "", tool_calls=tool_calls)
+                          reasoning=reasoning or "", tool_calls=tool_calls,
+                          finish_reason=str(choice.get("finish_reason") or ""))
 
     def _parse_anthropic(self, resp: dict, model: str, latency: float) -> ChatResult:
         texts, reasoning, tool_calls = [], [], []
@@ -670,11 +672,13 @@ class OpenAICompatProvider(Provider):
         usage = resp.get("usage") or {}
         prompt = int(usage.get("input_tokens") or 0)
         completion = int(usage.get("output_tokens") or 0)
+        stop = str(resp.get("stop_reason") or "")
+        finish = "length" if stop == "max_tokens" else stop
         return ChatResult(text="".join(texts), provider=self.name, model=model,
                           usage={"prompt_tokens": prompt, "completion_tokens": completion,
                                  "total_tokens": prompt + completion},
                           latency_ms=latency, reasoning="".join(reasoning),
-                          tool_calls=tool_calls)
+                          tool_calls=tool_calls, finish_reason=finish)
 
     def _parse_responses(self, resp: dict, model: str, latency: float) -> ChatResult:
         texts, reasoning, tool_calls = [], [], []
@@ -702,11 +706,15 @@ class OpenAICompatProvider(Provider):
         usage = resp.get("usage") or {}
         prompt = int(usage.get("input_tokens") or 0)
         completion = int(usage.get("output_tokens") or 0)
+        finish = str(resp.get("status") or "")
+        if finish == "incomplete":
+            reason = str((resp.get("incomplete_details") or {}).get("reason") or "")
+            finish = "length" if reason == "max_output_tokens" else (reason or "incomplete")
         return ChatResult(text=text, provider=self.name, model=model,
                           usage={"prompt_tokens": prompt, "completion_tokens": completion,
                                  "total_tokens": int(usage.get("total_tokens") or prompt + completion)},
                           latency_ms=latency, reasoning="".join(reasoning),
-                          tool_calls=tool_calls)
+                          tool_calls=tool_calls, finish_reason=finish)
 
     # -- streaming ---------------------------------------------------------
     @staticmethod
@@ -738,11 +746,20 @@ class OpenAICompatProvider(Provider):
             return [str(chunk.get("delta") or "")]
         return []
 
-    async def _stream_with_fallback(self, body: dict, parse_event):
+    async def _stream_with_fallback(self, body: dict, parse_event, *,
+                                    idle_timeout: float | None = None,
+                                    total_timeout: float | None = None):
         keys = self._keys()
         start = min(self._active_key_idx, len(keys) - 1)
         order = list(range(start, len(keys))) + list(range(0, start))
         last_err: Exception | None = None
+        # Bounded waiting: a socket timeout only fires when no bytes arrive at all,
+        # so SSE keep-alives or a half-open connection could otherwise stall a
+        # stream forever.  Wait at most `idle` seconds for the next chunk and
+        # `total` seconds for the whole stream.
+        idle = float(idle_timeout if idle_timeout is not None else self.timeout)
+        total = float(total_timeout if total_timeout is not None
+                      else max(60.0, idle * 4.0))
         for idx in order:
             queue: asyncio.Queue = asyncio.Queue()
 
@@ -785,22 +802,52 @@ class OpenAICompatProvider(Provider):
             task = asyncio.ensure_future(asyncio.to_thread(_produce))
             got_any = False
             retry = False
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                if isinstance(item, tuple) and item and item[0] == "__key_error__":
-                    retry = True
-                    last_err = ProviderHTTPError(item[1], "stream rejected")
-                    break
-                if isinstance(item, RuntimeError):
-                    if not got_any:
-                        last_err = item
+            stream_done = False
+            deadline = time.monotonic() + total
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if got_any:
+                            raise RuntimeError(
+                                f"stream interrupted: no completion within {total:.0f}s")
+                        last_err = TimeoutError(f"stream timed out after {total:.0f}s")
                         retry = True
-                    break
-                got_any = True
-                yield item
-            await task
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=min(idle, remaining))
+                    except asyncio.TimeoutError:
+                        if got_any:
+                            raise RuntimeError(
+                                f"stream stalled: no data for {idle:.0f}s after a partial reply")
+                        last_err = TimeoutError(f"no stream data within {idle:.0f}s")
+                        retry = True
+                        break
+                    if item is None:
+                        stream_done = True
+                        break
+                    if isinstance(item, tuple) and item and item[0] == "__key_error__":
+                        retry = True
+                        last_err = ProviderHTTPError(item[1], "stream rejected")
+                        break
+                    if isinstance(item, RuntimeError):
+                        if not got_any:
+                            last_err = item
+                            retry = True
+                            break
+                        raise RuntimeError(f"stream interrupted: {item}") from item
+                    got_any = True
+                    yield item
+            finally:
+                if not stream_done and not task.done():
+                    # Do not block on a stalled worker thread; its socket timeout
+                    # bounds how long it lingers in the background.
+                    task.cancel()
+            if stream_done:
+                try:
+                    await asyncio.wait_for(task, timeout=1.0)
+                except (Exception, asyncio.CancelledError):
+                    pass
             if got_any:
                 self._active_key_idx = idx
                 return
@@ -1046,6 +1093,15 @@ class ModelRouter:
                    and (self._health.get(p.name) or ModelCapabilities()).reachable
                    for p in self.providers)
 
+    def last_errors(self) -> dict[str, str]:
+        """Last recorded health error per provider (for user-facing diagnostics)."""
+        out: dict[str, str] = {}
+        for p in self.providers:
+            caps = self._health.get(p.name)
+            if caps is not None and caps.error:
+                out[p.name] = str(caps.error)
+        return out
+
     def _score(self, p: Provider, req: RouteRequest) -> tuple[int, float]:
         caps = self._health.get(p.name)
         if caps is None or not caps.reachable:
@@ -1164,7 +1220,8 @@ class ModelRouter:
             except Exception as e:
                 last_err = e
                 if got:
-                    return
+                    # Never pretend a stalled/interrupted stream was a normal end.
+                    raise RuntimeError(f"stream interrupted after partial reply: {e}") from e
                 self._on_failure(p, e)
                 continue
         if last_err is None:

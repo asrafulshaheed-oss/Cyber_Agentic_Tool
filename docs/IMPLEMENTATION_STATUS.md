@@ -1,6 +1,6 @@
 # Implementation Status (latest round)
 
-Verified on Python 3.14.11 (Kali host), offline test suite **503 passed in ~86 s**. CI matrix:
+Verified on Python 3.14.11 (Kali host), offline test suite **516 passed in ~95 s**. CI matrix:
 Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; limitations are explicit.
 Final docs/benchmark pass: added the missing im.md/imi.md deliverables (ref architecture audit, defensive
 gap analysis, integration architecture, implementation roadmap/plan, blue/purple architecture, detection
@@ -139,7 +139,7 @@ Landed in addition to the planner/hierarchy work above, with attribution in `NOT
 - **Coverage generator** — now also exercises every behaviour rule through the real purple simulator
   (`docs/DEFENSE_COVERAGE.md`: 27/27 rule-technique tests detected, gaps=[], 20/20 behaviour rules
   simulated, 18 direct alerts).
-- **Tests** — full suite: **503 passed** (~86 s).
+- **Tests** — full suite: **516 passed** (~95 s).
 
 ### Final bug-check pass (unfin.txt round)
 
@@ -160,6 +160,35 @@ Landed in addition to the planner/hierarchy work above, with attribution in `NOT
   `/var/log`, `/tmp` (or `AGENTIC_KALI_TAIL_ROOTS`) — arbitrary file read/write via the local
   API is refused with 403. Operator CLI commands are unaffected. Assertions added to
   `test_gui_soc_operations_surfaces`.
+
+### Chat-agent reliability fixes (model-stuck round)
+
+Root causes found from the running app DB (5-round cap returned the intermediate "Model note"
+as the final answer) and fixed with regression tests in `tests/test_chat_resilience.py` (13 tests):
+
+- **Tool-loop budget + forced wrap-up** (`chat.py::_chat_with_tools`): configurable
+  `AGENTIC_KALI_CHAT_MAX_ROUNDS` (default 12, was a hard 5) and `AGENTIC_KALI_CHAT_WALL_CLOCK`
+  (default 600 s); when the budget runs out one final tool-free completion produces the real
+  answer, and if that fails the reply carries an explicit "step budget reached — ask me to
+  continue" notice instead of silently returning a mid-task note.
+- **Explicit errors instead of silent offline fallback**: real-model failures/timeouts and
+  mock fallback with a configured real provider now return a clear `⚠️ The model call failed`
+  reply (with provider error); `_offline_answer` only runs when no real model is configured.
+- **Per-call timeout**: every chat LLM call wrapped in `asyncio.wait_for` with
+  `AGENTIC_KALI_CHAT_CALL_TIMEOUT` (default 150 s); same for compaction and post-scan summary.
+- **Truncation / malformed tool calls**: `finish_reason` added to `ChatResult` and parsed for
+  OpenAI-compatible, Anthropic and Responses formats; `length` responses are labelled, empty
+  replies reported, invalid/truncated tool-call JSON is returned to the model as an error
+  (tools are never executed with silently empty args); tool-call IDs are normalised.
+- **Streaming guard** (`models_gateway.py::_stream_with_fallback`): idle timeout (provider
+  timeout) + overall deadline via `asyncio.wait_for(queue.get())`; mid-stream stalls raise
+  `stream stalled/interrupted` (router re-raises after a partial reply) instead of hanging or
+  returning partial text silently; TUI surfaces stream errors instead of swallowing them.
+- **WebUI job watchdog** (`webui.py::_run_job`): hard timeout `AGENTIC_KALI_CHAT_JOB_TIMEOUT`
+  (default 900 s) cancels a stalled turn, releases the per-session lock and reports the error.
+- **Config**: `chat_max_rounds`, `chat_call_timeout`, `chat_wall_clock`, `chat_job_timeout`,
+  `chat_max_tokens` in `config.py` + `.env.example`; README documents the behaviour.
+- Full offline suite: **516 passed** (~95 s).
 
 ## Remaining gaps (honest)
 
