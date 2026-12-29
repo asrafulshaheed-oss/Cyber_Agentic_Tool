@@ -36,6 +36,15 @@ _SCAN_WORDS = ("find", "bug", "vulnerab", "scan", "check", "test", "audit", "pen
 _REPORT_WORDS = ("report", "finding", "result", "what did you find", "summary", "show me")
 
 
+def _save_preferred(data_dir, name: str) -> None:
+    """Persist the pinned preferred provider so it survives restarts."""
+    try:
+        from .model_registry import save_preferred_model
+        save_preferred_model(data_dir, name)
+    except Exception:
+        pass
+
+
 def extract_targets(text: str) -> list[str]:
     """URLs first (they contain hosts), then bare IPs/CIDRs, then hostnames. O(len)."""
     out: list[str] = []
@@ -716,6 +725,7 @@ class ChatSession:
         new = build_router(self.ctx.settings)
         new.effort_override = getattr(old, "effort_override", "")
         new.preferred = name
+        _save_preferred(self.ctx.settings.data_dir, name)
         try:
             new.on_usage = self.ctx.store.add_usage
         except Exception:
@@ -783,6 +793,7 @@ class ChatSession:
         names = {p.name for p in new.providers}
         cand = getattr(old, "preferred", "")
         new.preferred = "" if (cand == name or cand not in names) else cand
+        _save_preferred(self.ctx.settings.data_dir, new.preferred)
         try:
             new.on_usage = self.ctx.store.add_usage
         except Exception:
@@ -813,6 +824,7 @@ class ChatSession:
             except Exception:
                 old_identity = {}
             router.preferred = name
+            _save_preferred(self.ctx.settings.data_dir, name)
             hook = getattr(self.ctx, "on_preferred_model_changed", None)
             handoff_note = ""
             if hook:

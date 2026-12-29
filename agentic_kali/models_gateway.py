@@ -203,6 +203,10 @@ def _text_of(content) -> str:
         parts = []
         for b in content:
             if isinstance(b, dict):
+                # Never treat chain-of-thought/thinking blocks as visible answer text.
+                if str(b.get("type") or "") in ("reasoning", "thinking", "reasoning_text",
+                                                "reasoning_content", "redacted_thinking"):
+                    continue
                 parts.append(str(b.get("text") or b.get("content") or ""))
             elif isinstance(b, str):
                 parts.append(b)
@@ -344,6 +348,22 @@ class OpenAICompatProvider(Provider):
                 return [m for m in models if isinstance(m, dict)]
         return []
 
+    @staticmethod
+    def _is_free_entry(entry: dict) -> bool:
+        """True when the catalog entry is a free model (zero pricing or :free)."""
+        mid = str(entry.get("id") or "")
+        if mid.endswith(":free") or ":free/" in mid:
+            return True
+        pr = entry.get("pricing")
+        if isinstance(pr, dict) and pr:
+            vals = [v for v in pr.values() if v is not None]
+            if vals:
+                try:
+                    return all(float(v) == 0 for v in vals)
+                except (TypeError, ValueError):
+                    return False
+        return False
+
     def _pick_model_entry(self, entries: list[dict]) -> dict:
         if not entries:
             return {}
@@ -357,6 +377,12 @@ class OpenAICompatProvider(Provider):
                 mid = str(e.get("id") or "")
                 if mid.split(":", 1)[0] == base:
                     return e
+        # No explicit model configured (or it is not listed): prefer a free model
+        # so a connected API account without a paid plan is not auto-pinned to the
+        # catalog's first (often paid) entry and fail with HTTP 402.
+        for e in entries:
+            if self._is_free_entry(e):
+                return e
         return entries[0]
 
     async def _call(self, fn):
@@ -749,7 +775,10 @@ class OpenAICompatProvider(Provider):
     @staticmethod
     def _openai_event_text(chunk: dict) -> list[str]:
         delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
-        text = delta.get("content") or delta.get("reasoning_content") or ""
+        # Only the visible answer text: reasoning_content deltas are chain-of-
+        # thought and must not be concatenated into the streamed reply (matches
+        # the non-streaming _parse_openai, which keeps reasoning separate).
+        text = delta.get("content") or ""
         return [text] if text else []
 
     @staticmethod
@@ -759,8 +788,7 @@ class OpenAICompatProvider(Provider):
             d = chunk.get("delta") or {}
             if d.get("type") == "text_delta":
                 return [str(d.get("text") or "")]
-            if d.get("type") == "thinking_delta":
-                return [str(d.get("thinking") or "")]
+            # thinking_delta is chain-of-thought, not answer text.
         if typ == "content_block_start":
             b = chunk.get("content_block") or {}
             if b.get("type") == "text" and b.get("text"):
@@ -770,8 +798,7 @@ class OpenAICompatProvider(Provider):
     @staticmethod
     def _responses_event_text(chunk: dict) -> list[str]:
         typ = chunk.get("type")
-        if typ in ("response.output_text.delta", "response.reasoning_summary_text.delta",
-                   "response.reasoning_text.delta"):
+        if typ == "response.output_text.delta":
             return [str(chunk.get("delta") or "")]
         return []
 
@@ -1471,7 +1498,7 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
         except Exception:
             pass
         router = _apply_router_settings(ModelRouter(providers, breakers=breakers), settings)
-        router.preferred = getattr(settings, "default_provider", "") or ""
+        router.preferred = _initial_preferred(settings, providers)
         router.active_profile = active_profile
         return router
 
@@ -1508,6 +1535,20 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
         seen.add(spec["name"])
 
     router = _apply_router_settings(ModelRouter(providers, breakers=breakers), settings)
-    router.preferred = getattr(settings, "default_provider", "") or ""
+    router.preferred = _initial_preferred(settings, providers)
     router.active_profile = active_profile
     return router
+
+
+def _initial_preferred(settings, providers) -> str:
+    """Persisted 'Use this model' pin (data/preferred_model.json), else the
+    configured default provider; ignored when that provider no longer exists."""
+    pinned = ""
+    try:
+        from .model_registry import load_preferred_model
+        pinned = load_preferred_model(settings.data_dir)
+    except Exception:
+        pinned = ""
+    pinned = pinned or getattr(settings, "default_provider", "") or ""
+    names = {getattr(p, "name", "") for p in providers}
+    return pinned if pinned and pinned in names else ""

@@ -163,6 +163,15 @@ class WebUIService:
         except Exception:
             return {"provider": "", "model": "", "base_url": ""}
 
+    def _set_preferred(self, name: str) -> None:
+        """Update the pinned preferred model and persist it across restarts."""
+        self.preferred = str(name or "").strip()
+        try:
+            from .model_registry import save_preferred_model
+            save_preferred_model(self.settings.data_dir, self.preferred)
+        except Exception:
+            pass
+
     def _session_brief_for_locked(self, chat, old_identity, new_identity, reason: str) -> str:
         from .model_handoff import build_handoff_brief, summarize_history
         try:
@@ -241,7 +250,7 @@ class WebUIService:
         """Called by ChatSession after /connect or /disconnect (keeps GUI + all sessions in sync)."""
         old_identity = self._model_identity()
         if prefer:
-            self.preferred = prefer
+            self._set_preferred(prefer)
         self._rebuild_routers(prefer=self.preferred or None)
         self._maybe_model_handoff(old_identity, reason="chat model configuration changed")
 
@@ -487,7 +496,7 @@ class WebUIService:
         self._assert_name_free(name, kind="registry")
         srv = ModelServer(name=name, base_url=url, api_key=api_key or "")
         reg.add(srv)
-        self.preferred = name
+        self._set_preferred(name)
         self._rebuild_routers(prefer=name)
         data = await self.get_models(force=True)
         prov = next((p for p in data["providers"] if p["name"] == name), None)
@@ -514,7 +523,7 @@ class WebUIService:
         if name not in names:
             raise ValueError(f"unknown model server: {name}")
         old_identity = self._model_identity()
-        self.preferred = name
+        self._set_preferred(name)
         self.root_ctx.router.preferred = name
         for entry in self._all_entries():
             entry["ctx"].router.preferred = name
@@ -531,7 +540,7 @@ class WebUIService:
             raise ValueError("only manually connected servers can be removed")
         reg.remove(name)
         if self.preferred == name:
-            self.preferred = ""
+            self._set_preferred("")
         self._rebuild_routers(prefer=self.preferred or None)
         handoff = self._maybe_model_handoff(old_identity,
                                             reason=f"model server removed: {name}")
@@ -588,7 +597,7 @@ class WebUIService:
                 raise ValueError("api_key is required when changing the base URL of a cloud provider")
             self.env_provider_store.update(env_name, patch)
             if self.preferred == old_name and new_name != old_name:
-                self.preferred = new_name
+                self._set_preferred(new_name)
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             prov = next((p for p in data["providers"] if p["name"] == new_name), None)
@@ -619,7 +628,7 @@ class WebUIService:
                     raise ValueError("api_key is required when changing the base URL of a cloud server")
             updated = reg.update(old_name, data_payload)
             if self.preferred == old_name:
-                self.preferred = updated.name
+                self._set_preferred(updated.name)
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             prov = next((p for p in data["providers"] if p["name"] == updated.name), None)
@@ -645,7 +654,7 @@ class WebUIService:
                 raise KeyError("environment provider not found")
             self.env_provider_store.disable(spec["env_name"])
             if self.preferred == spec["name"]:
-                self.preferred = ""
+                self._set_preferred("")
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             handoff = self._maybe_model_handoff(old_identity, reason="provider deleted")
@@ -656,7 +665,7 @@ class WebUIService:
                 raise KeyError(f"server not found: {pid}")
             reg.remove(pid)
             if self.preferred == pid:
-                self.preferred = ""
+                self._set_preferred("")
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             handoff = self._maybe_model_handoff(old_identity, reason="provider deleted")
@@ -758,11 +767,11 @@ class WebUIService:
         profile = self.profile_store.upsert(payload)
         # Keep the preferred pin in sync when the pinned profile is renamed.
         if existing and self.preferred == existing.name and profile.name != existing.name:
-            self.preferred = profile.name
+            self._set_preferred(profile.name)
         if payload.get("activate") or not self.profile_store.active_id():
             self.profile_store.activate(profile.id)
             # Auto-pin the newly activated profile so the GUI selector reflects it.
-            self.preferred = profile.name
+            self._set_preferred(profile.name)
         self._rebuild_routers(prefer=self.preferred or None)
         handoff = self._maybe_model_handoff(old_identity, reason="LLM profile saved")
         return {"ok": True, "profile": profile.public(),
@@ -777,7 +786,7 @@ class WebUIService:
         if not self.profile_store.remove(pid):
             raise KeyError(f"profile not found: {pid}")
         if existing and self.preferred == existing.name:
-            self.preferred = ""
+            self._set_preferred("")
         self._rebuild_routers(prefer=self.preferred or None)
         handoff = self._maybe_model_handoff(old_identity, reason="LLM profile deleted")
         return {"ok": True, "deleted": pid, "profiles": self._public_profiles(),
@@ -788,7 +797,7 @@ class WebUIService:
         old_identity = self._model_identity()
         profile = self.profile_store.activate(str(profile_id or "").strip())
         # Pin preferred to the activated profile so the GUI selector reflects it.
-        self.preferred = profile.name
+        self._set_preferred(profile.name)
         self._rebuild_routers(prefer=self.preferred or None)
         handoff = self._maybe_model_handoff(old_identity,
                                             reason=f"LLM profile activated: {profile.name}")

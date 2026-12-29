@@ -150,3 +150,33 @@ class ModelRegistry:
                    if s.name != name_or_url and s.base_url.rstrip("/") != name_or_url.rstrip("/")]
         self.save(servers)
         return servers
+
+
+# -- Preferred-model persistence ------------------------------------------------
+# The GUI/TUI "Use this model" pin used to live only in memory, so every restart
+# silently reverted to latency-based provider ordering.  Keep it in the data dir.
+_PREFERRED_FILE = "preferred_model.json"
+
+
+def load_preferred_model(data_dir) -> str:
+    """Return the pinned preferred provider name from the data dir ('' if none)."""
+    try:
+        path = Path(data_dir) / _PREFERRED_FILE
+        if not path.is_file():
+            return ""
+        data = json.loads(path.read_text())
+        return str(data.get("name") or "").strip() if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def save_preferred_model(data_dir, name: str) -> None:
+    """Persist (or clear, with an empty name) the pinned preferred provider."""
+    try:
+        path = Path(data_dir) / _PREFERRED_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"name": str(name or "").strip()}, indent=1))
+        os.replace(tmp, path)
+    except Exception:
+        pass

@@ -23,6 +23,15 @@ public concepts; it is an independent implementation.
 """
 from __future__ import annotations
 
+
+def _save_preferred(data_dir, name: str) -> None:
+    """Persist the pinned preferred provider so it survives restarts."""
+    try:
+        from .model_registry import save_preferred_model
+        save_preferred_model(data_dir, name)
+    except Exception:
+        pass
+
 import asyncio
 import os
 import re
@@ -357,6 +366,7 @@ class TUI:
         self.ctx.router = build_router(self.ctx.settings)
         self.ctx.router.effort_override = old_effort
         self.ctx.router.preferred = name
+        _save_preferred(self.ctx.settings.data_dir, name)
         try:
             self.ctx.router.on_usage = self.ctx.store.add_usage
         except Exception:
@@ -538,6 +548,7 @@ class TUI:
                 except Exception:
                     old_identity = {}
                 self.ctx.router.preferred = args[0]
+                _save_preferred(self.ctx.settings.data_dir, args[0])
                 h = self.session.apply_model_handoff(old_identity, reason=f"preferred model pinned to {args[0]}")
                 note = (f" — context compacted for the new model ({h.get('messages_before', 0)} -> "
                         f"{h.get('messages_after', 0)} messages)" if h.get("applied") else "")
@@ -549,6 +560,7 @@ class TUI:
             except Exception:
                 old_identity = {}
             self.ctx.router.preferred = ""
+            _save_preferred(self.ctx.settings.data_dir, "")
             self.session.apply_model_handoff(old_identity, reason="preferred model cleared")
             return f"Servers: {', '.join(names)}. Pin one with /models <name>."
         if cmd == "/websearch":
@@ -1028,6 +1040,7 @@ class TUI:
             except Exception:
                 old_identity = {}
             self.ctx.router.preferred = nxt
+            _save_preferred(self.ctx.settings.data_dir, nxt)
             h = self.session.apply_model_handoff(old_identity, reason=f"preferred model pinned to {nxt}")
             if h.get("applied"):
                 self._append(f"● model → {nxt} · context compacted for the new model")

@@ -442,3 +442,27 @@ def test_should_compact_uses_85pct_of_advertised_window_not_char_fallback(tmp_pa
         assert s._advertised_context_window() == 0
         assert s.should_compact()
     asyncio.run(main())
+
+
+def test_preferred_model_persists_across_router_rebuild(tmp_path, monkeypatch):
+    from agentic_kali.model_registry import (ModelRegistry, ModelServer, load_preferred_model,
+                                             save_preferred_model)
+    from agentic_kali.models_gateway import build_router
+    from agentic_kali.config import Settings
+
+    monkeypatch.setenv("AGENTIC_KALI_OFFLINE", "1")
+    monkeypatch.setenv("AGENTIC_KALI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTIC_KALI_DB", str(tmp_path / "pref.db"))
+    monkeypatch.setenv("AGENTIC_KALI_WORKSPACE", str(tmp_path))
+    reg = ModelRegistry(tmp_path)
+    reg.add(ModelServer(name="srv-a", base_url="http://127.0.0.1:9/v1"))
+    reg.add(ModelServer(name="srv-b", base_url="http://127.0.0.1:8/v1"))
+    save_preferred_model(tmp_path, "srv-b")
+    assert load_preferred_model(tmp_path) == "srv-b"
+    s = Settings(project_root=tmp_path)
+    assert build_router(s).preferred == "srv-b"
+    # A stale pin for a removed provider is ignored instead of breaking routing.
+    save_preferred_model(tmp_path, "gone")
+    assert build_router(s).preferred == ""
+    save_preferred_model(tmp_path, "")
+    assert build_router(s).preferred == ""

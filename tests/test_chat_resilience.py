@@ -428,3 +428,38 @@ def test_provider_chat_honours_per_request_timeout(monkeypatch):
         await p.chat([{"role": "user", "content": "hi"}])
         assert seen["timeout"] == 90.0  # falls back to the provider's own timeout
     asyncio.run(main())
+
+
+def test_stream_event_parsers_exclude_reasoning_deltas():
+    """Chain-of-thought deltas must never be concatenated into the streamed reply."""
+    p = OpenAICompatProvider("x", "http://127.0.0.1:1/v1", api_key="k", model="m")
+    assert p._openai_event_text({"choices": [{"delta": {"reasoning_content": "secret thoughts"}}]}) == []
+    assert p._openai_event_text({"choices": [{"delta": {"content": "answer"}}]}) == ["answer"]
+    assert p._anthropic_event_text({"type": "content_block_delta",
+                                   "delta": {"type": "thinking_delta", "thinking": "t"}}) == []
+    assert p._anthropic_event_text({"type": "content_block_delta",
+                                    "delta": {"type": "text_delta", "text": "a"}}) == ["a"]
+    assert p._responses_event_text({"type": "response.reasoning_summary_text.delta", "delta": "r"}) == []
+    assert p._responses_event_text({"type": "response.reasoning_text.delta", "delta": "r"}) == []
+    assert p._responses_event_text({"type": "response.output_text.delta", "delta": "a"}) == ["a"]
+
+
+def test_pick_model_entry_prefers_free_model_when_none_configured():
+    entries = [
+        {"id": "claude-opus-5.5", "context_length": 1000000,
+         "pricing": {"input_usd_per_1m": 4, "output_usd_per_1m": 20}},
+        {"id": "deepseek-v4.1-flash:free", "context_length": 1048576,
+         "pricing": {"input_usd_per_1m": 0, "output_usd_per_1m": 0}},
+    ]
+    p = OpenAICompatProvider("th", "https://tokenharbor.ai/v1", api_key="k", model="")
+    assert p._pick_model_entry(entries)["id"] == "deepseek-v4.1-flash:free"
+    # An explicitly configured model still wins.
+    p2 = OpenAICompatProvider("th", "https://tokenharbor.ai/v1", api_key="k",
+                              model="claude-opus-5.5")
+    assert p2._pick_model_entry(entries)["id"] == "claude-opus-5.5"
+    # Zero pricing without a :free suffix is also recognised.
+    entries2 = [{"id": "paid", "pricing": {"input_usd_per_1m": 1}},
+                {"id": "zero", "pricing": {"input_usd_per_1m": 0, "output_usd_per_1m": 0}}]
+    assert p._pick_model_entry(entries2)["id"] == "zero"
+    # No pricing metadata -> first entry (unchanged behaviour).
+    assert p._pick_model_entry([{"id": "a"}, {"id": "b"}])["id"] == "a"

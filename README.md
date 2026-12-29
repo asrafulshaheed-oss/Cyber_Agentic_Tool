@@ -8,7 +8,7 @@ Python agent with a browser GUI, SQLite state, native Linux sandboxing and gover
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-informational.svg)](#-cross-distro-support)
-[![Tests](https://img.shields.io/badge/offline%20tests-537%20passing-brightgreen.svg)](#-testing--benchmarks)
+[![Tests](https://img.shields.io/badge/offline%20tests-540%20passing-brightgreen.svg)](#-testing--benchmarks)
 [![No Docker](https://img.shields.io/badge/docker-not%20required-success.svg)](#-native-sandbox-no-docker)
 [![Red Blue Purple](https://img.shields.io/badge/red%20%2B%20blue%20%2B%20purple-unified-purple.svg)](#-what-it-does)
 
@@ -470,6 +470,9 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 - **Tool-calling loop budget** — a chat turn can run up to `AGENTIC_KALI_CHAT_MAX_ROUNDS` (default **40**) tool-calling LLM rounds within `AGENTIC_KALI_CHAT_WALL_CLOCK` (default **1800 s**), enough for long pentest/analysis tasks on local models that issue one tool call per round. When the budget really runs out the agent makes one final **tool-free wrap-up** call so you always get a real answer (or a clear `step budget reached — ask me to continue` notice) instead of a mid-task “Model note”.
 - **Per-call hard timeout, transport-aligned** — every chat LLM call is bounded by `AGENTIC_KALI_CHAT_CALL_TIMEOUT` (default **150 s**) via `asyncio.wait_for`, and the same value is passed down as the provider's per-request HTTP timeout, so a slow reasoning call is not cut early by the shorter `AGENTIC_KALI_MODEL_TIMEOUT` (90 s) and silently failed over to another model. `compact` and post-scan summary calls use the same timeout.
 - **Failover is surfaced** — if the pinned/preferred model does not answer and another provider replies (or the model changes mid-turn), the reply ends with a `Model failover` note and the activity log records it, instead of silently switching models while the Models page still says “connected”.
+- **Reasoning stays out of the answer** — streaming parsers no longer concatenate chain-of-thought deltas (`reasoning_content`, Anthropic `thinking_delta`, Responses reasoning deltas) into the streamed reply; `_text_of` also skips reasoning blocks. The TUI and connection tests show only the visible answer, matching the non-streaming parser.
+- **Free-model auto-pick on connect** — when a server is connected without a model (or an env provider has none configured), the catalog’s first free entry (zero pricing or `:free`) is chosen instead of the first (often paid) entry, so an account without a paid plan does not get auto-pinned to a model that returns HTTP 402.
+- **Preferred model persists** — the “Use this model” pin is stored in `data/preferred_model.json` and restored by `build_router` on restart (WebUI, TUI F2, chat `/models`, `/connect`); a stale pin for a removed provider is ignored.
 - **Explicit errors, never a fake offline answer** — if a configured model fails, times out or falls back to the offline mock, the reply says so (with the provider error). The deterministic offline answer is only used when no real model is configured at all.
 - **Truncation & malformed tool calls** — `finish_reason` is parsed for OpenAI-compatible, Anthropic and Responses formats; `length` responses are labelled as cut off, empty reasoning-only replies are reported, and truncated/invalid tool-call arguments are returned to the model as an error (the tool is never executed with silently empty arguments). Tool-call IDs are normalised so providers that omit `id` still work. `AGENTIC_KALI_CHAT_MAX_TOKENS` defaults to **8192** so reasoning tokens at `xhigh`/`max` effort do not consume the whole answer budget.
 - **Streaming guard** — SSE streams (`chat_stream`, TUI) now have an idle timeout (provider timeout) and an overall deadline; a stalled stream raises a clear `stream stalled/interrupted` error instead of hanging forever or returning partial text silently.
@@ -700,7 +703,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## ✅ Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 537 tests, ~95 s
+python3 -m pytest tests -q                 # full offline suite: 540 tests, ~95 s
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 scripts/generate_defense_coverage.py   # rerun every purple simulation -> docs/DEFENSE_COVERAGE.md
 python3 scripts/generate_atlas_coverage.py     # rerun behaviour simulations -> docs/ATLAS_COVERAGE.md

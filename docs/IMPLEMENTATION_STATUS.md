@@ -1,6 +1,6 @@
 # Implementation Status (latest round)
 
-Verified on Python 3.14.11 (Kali host), offline test suite **537 passed in ~92 s**. CI matrix:
+Verified on Python 3.14.11 (Kali host), offline test suite **540 passed in ~95 s**. CI matrix:
 Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; limitations are explicit.
 Final docs/benchmark pass: added the missing im.md/imi.md deliverables (ref architecture audit, defensive
 gap analysis, integration architecture, implementation roadmap/plan, blue/purple architecture, detection
@@ -214,6 +214,26 @@ exactly 700 = truncated). Fixed and covered by `tests/test_chat_resilience.py` +
   reply ends with a note when a non-preferred provider answers or the model changes mid-turn.
 - **Compaction summary budget**: 700→1400 output tokens, stored summary cap 2200→4000 chars.
 - Full offline suite: **537 passed** (~92 s).
+
+### Live Token Harbor test round (deepseek-v4.1-flash:free / 1M ctx)
+
+Tested the real provider (chat, tool calls, streaming, `test_connection`, GUI connect +
+profile + effort-max clamp, CLI models/doctor/stats) with a temporary key; fixes:
+
+- **Reasoning leak in streams** (`models_gateway.py`): `_openai_event_text` fell back to
+  `delta.reasoning_content` when `content` was empty, concatenating chain-of-thought into the
+  streamed reply (TUI + streaming connection tests). It now yields only `content`; Anthropic
+  `thinking_delta` and Responses reasoning deltas are excluded too, and `_text_of` skips
+  reasoning/thinking content blocks. Regression test in `tests/test_chat_resilience.py`.
+- **Free-model auto-pick** (`_pick_model_entry` + `_is_free_entry`): connecting a server without a
+  model (or an env provider with none) used to pick the catalog's first entry (e.g. paid
+  `claude-opus-5.5` → HTTP 402). It now prefers a free entry (zero pricing or `:free`).
+- **Preferred model persisted** (`data/preferred_model.json`): the "Use this model" pin used to be
+  in-memory only and was lost on every restart (routing silently reverted to latency order). WebUI
+  (`_set_preferred`), chat `/connect` `/disconnect` `/models` and TUI `/connect` `/models` F2 now
+  save it; `build_router` restores it and ignores stale names. Regression test in
+  `tests/test_effort_and_context.py`.
+- Full offline suite: **540 passed** (~95 s).
 
 ## Remaining gaps (honest)
 
