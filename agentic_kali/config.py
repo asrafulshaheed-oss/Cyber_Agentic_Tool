@@ -110,6 +110,12 @@ class Settings:
         self.chat_wall_clock = max(30.0, env_float("AGENTIC_KALI_CHAT_WALL_CLOCK", 600.0))
         self.chat_job_timeout = max(30.0, env_float("AGENTIC_KALI_CHAT_JOB_TIMEOUT", 900.0))
         self.chat_max_tokens = max(512, env_int("AGENTIC_KALI_CHAT_MAX_TOKENS", 4096))
+        # Context-window management: auto-compact/summarize at 85% of the model's
+        # advertised context window for every agent (planner, sub-agents, chat).
+        self.context_compact_threshold = min(
+            0.98, max(0.50, env_float("AGENTIC_KALI_CONTEXT_COMPACT_THRESHOLD", 0.85)))
+        self.context_fallback_tokens = max(0, env_int("AGENTIC_KALI_CONTEXT_FALLBACK_TOKENS", 128000))
+        self.context_auto_compact = env_bool("AGENTIC_KALI_CONTEXT_AUTO_COMPACT", True)
 
     def provider_envs(self) -> list[dict]:
         """Provider specifications from env (+ GUI overrides). API keys referenced
@@ -164,8 +170,8 @@ class Settings:
             if not url:
                 continue
             effort = env(effort_env)
-            if name == "token_harbor" and not effort:
-                effort = "xhigh"  # task default: xhigh / max
+            # Empty effort = auto: the router picks the strongest tier the model
+            # advertises (max > xhigh > high > medium > low > off) per provider.
             if "effort" in ov:
                 effort = str(ov.get("effort") or "")
             model = env(model_env)

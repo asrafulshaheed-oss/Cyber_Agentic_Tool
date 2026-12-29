@@ -185,7 +185,7 @@ Connections & models:
   /connect <url> [name] [--api-key KEY]   connect a Colab/Colab tunnel/Ollama/LM Studio/any OpenAI server
   /disconnect <name>                      remove a manually connected server
   /models [name]  (/model, /servers)      probe servers + capabilities; give a name to pin it as preferred
-  /effort <off|low|medium|high|xhigh|max> set reasoning effort (xhigh = max)
+  /effort <off|low|medium|high|xhigh|max> set reasoning effort for main + all sub-agents (default: max the model provides)
   /thinking <on|off>                      toggle thinking/reasoning (off = disable)
   /searchproviders  /searchprovider <id|random|false>   OpenCode websearch providers
 Assessment & sessions:
@@ -308,9 +308,107 @@ class ChatSession:
     def history_chars(self) -> int:
         return sum(len(m.get("content", "")) for m in self.history)
 
-    def should_compact(self) -> bool:
-        threshold = int(getattr(getattr(self.ctx, "settings", None), "compact_chars", 16000) or 16000)
-        return self.history_chars() > threshold and len(self.history) > 8
+    def context_window(self) -> int:
+        """Context window of the preferred/active/healthy real model (0 = unknown)."""
+        router = getattr(self.ctx, "router", None)
+        if router is None:
+            return 0
+        health = getattr(router, "_health", {}) or {}
+        providers = list(getattr(router, "providers", []) or [])
+        names: list[str] = []
+        for n in (getattr(router, "preferred", ""), getattr(router, "active_profile", "")):
+            if n:
+                names.append(n)
+        names += [getattr(p, "name", "") for p in providers]
+        seen: set[str] = set()
+        for name in names:
+            if not name or name in seen or name == "mock":
+                continue
+            seen.add(name)
+            p = next((x for x in providers if getattr(x, "name", "") == name), None)
+            caps = health.get(name) or (getattr(p, "caps", None) if p is not None else None)
+            window = int(getattr(caps, "context_window", 0) or 0) if caps is not None else 0
+            if window <= 0 and p is not None:
+                window = int(getattr(p, "context_window_hint", 0) or 0)
+            if window > 0:
+                return window
+        return int(getattr(getattr(self.ctx, "settings", None), "context_fallback_tokens", 0) or 0)
+
+    def context_threshold(self) -> float:
+        s = getattr(self.ctx, "settings", None)
+        try:
+            return float(getattr(s, "context_compact_threshold", 0.85) or 0.85)
+        except Exception:
+            return 0.85
+
+    def history_tokens(self, extra_text: str = "") -> int:
+        from .context_budget import estimate_messages_tokens, estimate_text_tokens
+        total = estimate_messages_tokens(self.history)
+        if extra_text:
+            total += estimate_text_tokens(extra_text)
+        return total
+
+    def context_usage(self, extra_text: str = "") -> dict:
+        window = self.context_window()
+        tokens = self.history_tokens(extra_text)
+        threshold = self.context_threshold()
+        return {"tokens": tokens, "context_window": window, "threshold": threshold,
+                "ratio": round(tokens / window, 4) if window else 0.0,
+                "limit_tokens": int(window * threshold) if window else 0}
+
+    def should_compact(self, extra_text: str = "") -> bool:
+        if len(self.history) < 4:
+            return False
+        window = self.context_window()
+        threshold = self.context_threshold()
+        if window > 0 and self.history_tokens(extra_text) >= int(window * threshold):
+            return True
+        s = getattr(self.ctx, "settings", None)
+        limit = int(getattr(s, "compact_chars", 16000) or 16000)
+        return self.history_chars() > limit and len(self.history) > 8
+
+    def context_messages(self, system_content: str = "") -> list[dict]:
+        """Newest history that fits the model's usable context (max it provides).
+
+        With a large context window this returns the full history (no fixed
+        16-message cut); with a smaller model it trims to the 85% budget.
+        """
+        history = [dict(m) for m in self.history]
+        window = self.context_window()
+        if window <= 0:
+            return history
+        from .context_budget import estimate_messages_tokens
+        budget = int(window * self.context_threshold())
+        sys_tokens = (estimate_messages_tokens([{"role": "system", "content": system_content}])
+                      if system_content else 0)
+        selected: list[dict] = []
+        total = sys_tokens
+        for m in reversed(history):
+            t = estimate_messages_tokens([m])
+            if selected and total + t > budget:
+                break
+            selected.append(m)
+            total += t
+        selected.reverse()
+        return selected
+
+    def build_context_messages(self, system_content: str = "") -> list[dict]:
+        """System prompt + history; leading assistant/tool messages (e.g. a
+        compaction summary) become system notes so Anthropic's user-first rule
+        and every other provider stay valid."""
+        hist = self.context_messages(system_content)
+        prefix: list[dict] = []
+        while hist and hist[0].get("role") != "user":
+            msg = hist.pop(0)
+            text = msg.get("content") or ""
+            if text:
+                prefix.append({"role": "system", "content": text})
+        out: list[dict] = []
+        if system_content:
+            out.append({"role": "system", "content": system_content})
+        out.extend(prefix)
+        out.extend(hist)
+        return out
 
     async def compact(self, force: bool = False) -> str:
         """Summarize older turns, retain recent turns, keep a checkpoint on disk."""
@@ -318,8 +416,16 @@ class ChatSession:
             return ""
         if len(self.history) < 4:
             return "Nothing to compact yet (conversation is still short)."
-        old = self.history[:-4]
-        recent = self.history[-4:]
+        usage = self.context_usage()
+        # Keep fewer recent turns if they alone would eat a small context window.
+        keep_n = 4
+        if usage["context_window"] > 0:
+            from .context_budget import estimate_messages_tokens
+            recent_tokens = estimate_messages_tokens(self.history[-4:])
+            if recent_tokens > int(usage["context_window"] * 0.30):
+                keep_n = 2
+        old = self.history[:-keep_n]
+        recent = self.history[-keep_n:]
         kept_chars = sum(len(m.get("content", "")) for m in old)
         summary = ""
         try:
@@ -334,7 +440,8 @@ class ChatSession:
                 {"role": "user", "content": f"Summarize these earlier turns:\n{transcript}"},
             ]
             r = await asyncio.wait_for(
-                self.ctx.router.chat(prompt, req=RouteRequest(complexity="medium"), max_tokens=700),
+                self.ctx.router.chat(prompt, req=RouteRequest(complexity="medium", purpose="compact"),
+                                     max_tokens=700, _no_compact=True),
                 timeout=self._chat_limits()[1])
             if getattr(r, "provider", "") != "mock" and r.text.strip():
                 summary = r.text.strip()[:2200]
@@ -368,7 +475,8 @@ class ChatSession:
                          "content": "[Conversation summary — earlier turns were compacted]\n" + summary}
                         ] + recent
         self.activity("action", "Compacting conversation",
-                      f"Compacted {len(old)} earlier message(s) ({kept_chars} chars) into a summary; "
+                      f"{'Manual' if force else 'Automatic (85% context threshold)'} compaction: "
+                      f"{len(old)} earlier message(s) ({kept_chars} chars) summarized; "
                       f"recent {len(recent)} message(s) kept verbatim."
                       + (f" Checkpoint: {checkpoint}" if checkpoint else "")
                       + f"\n\nSummary:\n{summary[:2000]}")
@@ -455,8 +563,11 @@ class ChatSession:
         c = health.get(name) if isinstance(health, dict) else None
         hook = getattr(self.ctx, "on_model_config_changed", None)
         if c and c.reachable:
-            if c.model:
-                reg.add(ModelServer(name=name, base_url=url, model=c.model, api_key=key or ""))
+            from .llm_profiles import best_effort
+            best = best_effort(c.efforts) if c.efforts else ""
+            if c.model or best:
+                reg.add(ModelServer(name=name, base_url=url, model=c.model or "",
+                                    api_key=key or "", effort=best))
             if hook:
                 try:
                     hook(name)
@@ -464,7 +575,8 @@ class ChatSession:
                     pass
             return (f"Connected {name} → {url}\n"
                     f"model={c.model or '-'} · context={c.context_window} · vision={'yes' if c.vision else 'no'} · "
-                    f"effort={','.join(c.efforts) or '-'} · latency={c.latency_ms}ms\n"
+                    f"effort={','.join(c.efforts) or '-'} · default_effort={best or 'provider default'} · "
+                    f"latency={c.latency_ms}ms\n"
                     f"Pinned preferred model: {name} (saved in data/model_servers.json; api_key hidden).")
         err = (c.error if c else "no probe result")
         if hook:
@@ -587,13 +699,22 @@ class ChatSession:
         parts = text.split()
         cur = getattr(self.ctx.router, "effort_override", "") or "server default"
         if len(parts) < 2:
-            return f"Thinking/reasoning effort: {cur}. Usage: /thinking <on|off> (or /effort <off|low|medium|high|xhigh>)"
+            from .llm_profiles import EFFORT_LEVELS
+            return (f"Thinking/reasoning effort: {cur}. Usage: /thinking <on|off> "
+                    f"(or /effort <{'|'.join(EFFORT_LEVELS)}>)")
         val = parts[1].lower()
         if val in ("off", "false", "0", "disable", "disabled", "no"):
             e = "off"
         elif val in ("on", "true", "1", "enable", "enabled", "yes"):
-            e = cur if cur not in ("off", "server default", "") else (
-                getattr(self.ctx.settings, "default_effort", "") or "xhigh")
+            best = ""
+            resolver = getattr(self.ctx.router, "best_available_effort", None)
+            if callable(resolver):
+                try:
+                    best = resolver() or ""
+                except Exception:
+                    best = ""
+            e = cur if cur not in ("off", "server default", "auto", "auto (per-model max)", "") else (
+                best or getattr(self.ctx.settings, "default_effort", "") or "xhigh")
         else:
             return "Usage: /thinking <on|off>"
         hook = getattr(self.ctx, "on_effort_changed", None)
@@ -905,14 +1026,13 @@ class ChatSession:
         if max_rounds is not None:
             rounds = max(1, int(max_rounds))
         try:
-            if self.should_compact():
-                await self.compact(force=False)
             from .models_gateway import RouteRequest
             sys_msg = self._system_prompt() + (
                 f"\nTool budget for this turn: at most {rounds} tool rounds. "
                 "Use tools efficiently and always finish with a direct final answer.")
-            messages = [{"role": "system", "content": sys_msg}] + \
-                       [dict(m) for m in self.history[-16:]]
+            if self.should_compact(extra_text=sys_msg):
+                await self.compact(force=False)
+            messages = self.build_context_messages(sys_msg)
             tools = self._tool_schemas()
             deadline = time.monotonic() + wall_clock
             last_text = ""
@@ -1197,6 +1317,7 @@ class ChatSession:
         if low == "/session":
             return (f"Session: {self.session_id or '(not saved yet)'}\n"
                     f"Messages: {len(self.history)} · Last assessment: {self.last_assessment_id or '(none)'}\n"
+                    f"Effort: {getattr(self.ctx.router, 'effort_override', '') or 'auto (per-model max)'} · "
                     f"Permission mode: {self.permission}")
         if low == "/todos" or low.startswith("/todos ") or low == "/todo" or low.startswith("/todo "):
             rest = text[6:].strip() if low.startswith("/todos") else text[5:].strip()
@@ -1239,14 +1360,16 @@ class ChatSession:
         if low.startswith("/compact"):
             return await self.compact(force=True)
         if low.startswith("/effort"):
-            from .models_gateway import normalize_effort
+            from .llm_profiles import EFFORT_LEVELS, normalize_effort
             parts = text.split()
-            cur = getattr(self.ctx.router, "effort_override", "") or "server default (xhigh)"
+            cur = getattr(self.ctx.router, "effort_override", "") or "auto (per-model max)"
             if len(parts) < 2:
-                return f"Reasoning effort: {cur}. Usage: /effort <off|low|medium|high|xhigh|max>"
+                return (f"Reasoning effort: {cur}. "
+                        f"Usage: /effort <{'|'.join(EFFORT_LEVELS)}> (Ctrl+Shift+Up/Down cycles in TUI; "
+                        f"Ctrl+Shift+E in the GUI)")
             e = normalize_effort(parts[1])
-            if e not in ("off", "low", "medium", "high", "xhigh"):
-                return "Usage: /effort <off|low|medium|high|xhigh|max>"
+            if e not in EFFORT_LEVELS:
+                return f"Usage: /effort <{'|'.join(EFFORT_LEVELS)}>"
             hook = getattr(self.ctx, "on_effort_changed", None)
             if hook:
                 try:

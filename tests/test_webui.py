@@ -176,9 +176,9 @@ def test_gui_models_effort_permission_validation(gui_server):
     base, aid, tmp_path, _ = gui_server
     code, data = _req(base, "GET", "/api/models")
     assert code == 200 and any(p["name"] == "mock" for p in data["providers"])
-    assert "search" in data and data["effort_options"] == ["off", "low", "medium", "high", "xhigh"]
+    assert "search" in data and data["effort_options"] == ["off", "low", "medium", "high", "xhigh", "max"]
     code, out = _req(base, "POST", "/api/effort", {"effort": "max"})
-    assert code == 200 and out["effort"] == "xhigh"
+    assert code == 200 and out["effort"] == "max"
     code, err = _req(base, "POST", "/api/effort", {"effort": "bogus"})
     assert code == 400
     code, out = _req(base, "POST", "/api/permission", {"permission": "ask"})
@@ -371,7 +371,7 @@ def test_gui_slash_connect_models_effort_and_disconnect(gui_server):
                 body = json.dumps({"object": "list", "data": [{
                     "id": "Test-Colab-Model", "context_length": 131072,
                     "supported_parameters": ["reasoning_effort"],
-                    "reasoning": {"efforts": ["low", "high", "xhigh"], "can_disable": True}}]}).encode()
+                    "reasoning": {"efforts": ["low", "mid", "high", "xhigh", "max"], "can_disable": True}}]}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             else:
@@ -394,7 +394,8 @@ def test_gui_slash_connect_models_effort_and_disconnect(gui_server):
         reg_path = tmp_path / "model_servers.json"
         assert reg_path.is_file()
         reg = json.loads(reg_path.read_text())["servers"]
-        assert any(x["name"] == "mycolab" and x["api_key"] == "supersecret-xyz" for x in reg)
+        assert any(x["name"] == "mycolab" and x["api_key"] == "supersecret-xyz"
+                   and x["effort"] == "max" for x in reg)  # strongest advertised tier
 
         # models view + state reflect the newly connected server via service hooks
         code, st = _req(base, "GET", "/api/state")
@@ -801,3 +802,30 @@ def test_gui_soc_operations_surfaces(gui_server):
 
     code, beh = _req(base, "GET", "/api/soc/behaviors")
     assert code == 200 and beh["count"] >= 1
+
+
+def test_gui_chat_attachments_and_busy_controls(gui_server):
+    import base64
+    base, aid, tmp_path, _ = gui_server
+    code, html = _req(base, "GET", "/")
+    assert code == 200 and 'id="file-input"' in html and 'id="busy-queue"' in html
+    assert 'id="drop-overlay"' in html and 'id="busy-now"' in html and 'id="queued-bar"' in html
+    code, js = _req(base, "GET", "/static/app.js")
+    assert "addFiles" in js and "interruptAndSend" in js and "maybeSendQueued" in js
+    raw = base64.b64encode(b"hello attachment body").decode()
+    code, res = _req(base, "POST", "/api/chat", {
+        "text": "summarize the attached notes",
+        "attachments": [{"name": "notes2.txt", "type": "text/plain", "size": 21, "data": raw}],
+    })
+    assert code == 200 and res.get("job_id"), res
+    job = _poll_job(base, res["job_id"])
+    assert job["status"] == "done", job
+    saved = list((tmp_path / "uploads").glob("*_notes2.txt"))
+    assert saved and saved[0].read_text() == "hello attachment body"
+    code, detail = _req(base, "GET", "/api/sessions/" + job["session_id"])
+    blob = json.dumps(detail)
+    assert "hello attachment body" in blob and "notes2.txt" in blob
+    # invalid attachment is rejected with 400 (not a 500)
+    code, err = _req(base, "POST", "/api/chat", {
+        "text": "bad", "attachments": [{"name": "bad.bin", "data": "!!!!"}]})
+    assert code == 400

@@ -145,7 +145,7 @@ def test_profile_store_validation_masking_and_key_retention(tmp_path):
                       "base_url": "https://tokenharbor.ai/v1/", "api_key": "thk_live_secret12345",
                       "reasoning_effort": "max", "priority": 5,
                       "prices": {"input": 1.5, "output": 2}})
-    assert p.id.startswith("p_") and p.reasoning_effort == "xhigh"
+    assert p.id.startswith("p_") and p.reasoning_effort == "max"
     assert p.base_url == "https://tokenharbor.ai/v1"
     assert p.prices["input"] == 1.5 and p.prices["output"] == 2.0
     pub = store.public_list()

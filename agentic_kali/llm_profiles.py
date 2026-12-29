@@ -41,8 +41,11 @@ DEFAULT_URLS = {
     "anthropic": "https://api.anthropic.com",
     "ollama": "http://127.0.0.1:11434/v1",
 }
-EFFORTS = ("", "off", "low", "medium", "high", "xhigh")
-EFFORT_ALIASES = {"max": "xhigh", "maximum": "xhigh", "auto": ""}
+EFFORTS = ("", "off", "low", "medium", "high", "xhigh", "max")
+EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
+EFFORT_ORDER = {name: i for i, name in enumerate(EFFORT_LEVELS)}
+EFFORT_ALIASES = {"maximum": "max", "mid": "medium", "minimal": "low", "minimum": "low",
+                  "auto": "", "none": "off", "disabled": "off"}
 THINKING_TYPES = ("", "disabled", "enabled")
 MAX_TOKENS_FIELDS = ("", "max_completion_tokens")
 _FORBIDDEN_HEADERS = {"authorization", "proxy-authorization", "x-api-key", "host",
@@ -53,6 +56,83 @@ _MASK_MARKERS = ("***", "••••", "…")
 def normalize_effort(effort: str | None) -> str:
     e = (effort or "").strip().lower()
     return EFFORT_ALIASES.get(e, e)
+
+
+def effort_rank(effort: str | None) -> int:
+    """Ordering rank for a canonical effort level (-1 when unknown/empty)."""
+    return EFFORT_ORDER.get(normalize_effort(effort), -1)
+
+
+def best_effort(efforts, *, fallback: str = "") -> str:
+    """Highest effort level a model/server actually advertises.
+
+    Colab llama.cpp, OpenRouter and OpenAI-compatible catalogues advertise their
+    own tiers (e.g. low/mid/high/xhigh/max). The default must be the strongest
+    tier that server supports: max > xhigh > high > medium > low > off.
+    """
+    best = ""
+    best_rank = -1
+    for raw in efforts or []:
+        level = normalize_effort(str(raw))
+        if not level or level not in EFFORT_ORDER:
+            continue
+        rank = EFFORT_ORDER[level]
+        # Prefer any real thinking tier over "off" when both are advertised.
+        if level == "off" and best:
+            continue
+        if rank > best_rank:
+            best, best_rank = level, rank
+    if best:
+        return best
+    return normalize_effort(fallback)
+
+
+def clamp_effort(effort: str | None, supported) -> str:
+    """Clamp a chosen effort to the strongest tier the model supports (<= chosen).
+
+    Keeps user selection meaningful across heterogeneous models: selecting max on
+    a model that only advertises up to xhigh sends xhigh instead of an invalid
+    value. When the server advertises no tiers, the value passes through as-is.
+    """
+    e = normalize_effort(effort)
+    levels = [normalize_effort(str(x)) for x in (supported or [])]
+    levels = [x for x in levels if x in EFFORT_ORDER]
+    if not e or not levels or e not in EFFORT_ORDER:
+        return e
+    if e == "off":
+        return "off"
+    if e in levels:
+        return e
+    target = EFFORT_ORDER[e]
+    lower = [x for x in levels if x != "off" and EFFORT_ORDER[x] <= target]
+    if lower:
+        return max(lower, key=lambda x: EFFORT_ORDER[x])
+    real = [x for x in levels if x != "off"]
+    if real:
+        return min(real, key=lambda x: EFFORT_ORDER[x])
+    return "off"
+
+
+def ordered_efforts(supported, *, include_off: bool = True) -> list[str]:
+    """Canonical, ordered tier list for cycling UI (deduped, normalized)."""
+    have = {normalize_effort(str(x)) for x in (supported or [])}
+    have = {x for x in have if x in EFFORT_ORDER}
+    if not have:
+        have = set(EFFORT_LEVELS)
+    if include_off:
+        have.add("off")
+    else:
+        have.discard("off")
+    return [x for x in EFFORT_LEVELS if x in have]
+
+
+def cycle_effort(current: str | None, supported, *, step: int = 1) -> str:
+    """Next/previous effort tier in the ordered supported list."""
+    opts = ordered_efforts(supported)
+    cur = normalize_effort(current)
+    if cur not in opts:
+        return opts[0] if step > 0 else opts[-1]
+    return opts[(opts.index(cur) + int(step)) % len(opts)]
 
 
 def normalize_format(fmt: str | None) -> str:
@@ -257,6 +337,8 @@ class LLMProfile:
             request_timeout=self.request_timeout_seconds, extra_body=self.extra_body,
             custom_headers=self.custom_headers, user_agent=self.user_agent,
             proxy=self.proxy, profile_id=self.id, priority=self.priority,
+            effort=self.reasoning_effort,
+            context_window_hint=int(self.context_window_k or 0) * 1024,
         )
 
 

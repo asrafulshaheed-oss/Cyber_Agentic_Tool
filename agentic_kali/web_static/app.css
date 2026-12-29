@@ -549,3 +549,26 @@ html[data-theme="dark"] .toast.error { background: #9f1239; color: #fff; }
 .hidden-providers[hidden] { display: none; }
 .hidden-providers code { background: var(--surface2); border-radius: 5px; padding: 1px 5px; font-family: var(--mono); font-size: 11px; }
 .ci-working { color: var(--accent); font-weight: 600; }
+
+/* ---- chat attachments + queued messages + busy-choice modal ---- */
+.attach-btn { flex: 0 0 auto; border: none; background: transparent; cursor: pointer; font-size: 17px; padding: 4px 6px; border-radius: 8px; color: var(--muted); }
+.attach-btn:hover { background: var(--hover, rgba(139, 92, 246, .12)); color: var(--text); }
+.attach-bar, .queued-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; align-items: center; }
+.attach-chip, .queued-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 999px; font-size: 11px; background: var(--card); border: 1px solid var(--border); max-width: 320px; }
+.attach-chip span.name, .queued-chip span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-chip button, .queued-chip button { border: none; background: transparent; cursor: pointer; color: var(--muted); font-size: 11px; padding: 0 2px; }
+.attach-chip button:hover, .queued-chip button:hover { color: var(--danger, #ef4444); }
+.queued-chip { border-color: var(--accent-border, #8b5cf6); }
+.queued-chip .q-label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+.drop-overlay { position: fixed; inset: 0; z-index: 950; background: rgba(15, 17, 23, .72); display: flex; align-items: center; justify-content: center; pointer-events: none; }
+.drop-overlay[hidden] { display: none; }
+.drop-box { border: 2px dashed var(--accent, #8b5cf6); border-radius: 18px; padding: 28px 42px; background: var(--card); font-size: 16px; font-weight: 600; }
+.msg-attachments { margin-top: 6px; font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px; }
+.msg-attachments .att-pill { padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); }
+.busy-choices { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.busy-choice { text-align: left; display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 10px; }
+.busy-choice span { font-weight: 400; font-size: 11.5px; opacity: .85; }
+.busy-choice.busy-danger { border-color: var(--danger, #ef4444); }
+.busy-choice-group { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.busy-choice-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.busy-msg-preview { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--main); border: 1px solid var(--border); font-size: 12px; max-height: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word; }

@@ -274,8 +274,9 @@ def _default_targets(args) -> list[str]:
 
 
 def _apply_effort(ctx, effort: str) -> str:
+    from .llm_profiles import EFFORT_LEVELS
     e = normalize_effort(effort)
-    if e in ("off", "low", "medium", "high", "xhigh"):
+    if e in EFFORT_LEVELS:
         ctx.router.effort_override = e
         return e
     return ""
@@ -918,7 +919,8 @@ def cmd_chat(args) -> int:
 
 
 def _valid_effort_arg(effort: str) -> bool:
-    if effort and normalize_effort(effort) not in ("off", "low", "medium", "high", "xhigh"):
+    from .llm_profiles import EFFORT_LEVELS
+    if effort and normalize_effort(effort) not in EFFORT_LEVELS:
         print("invalid --effort (use off|low|medium|high|xhigh|max)", file=sys.stderr)
         return False
     return True
@@ -1270,11 +1272,17 @@ def cmd_connect(args) -> int:
     ctx.router = build_router(ctx.settings)
     health = asyncio.run(ctx.router.refresh_health())
     c = health.get(name)
-    if c and c.reachable and c.model:
-        reg.add(ModelServer(name=name, base_url=url, model=c.model, api_key=args.api_key or ""))
+    chosen_effort = ""
+    if c and c.reachable:
+        from .llm_profiles import best_effort
+        chosen_effort = best_effort(c.efforts) if c.efforts else ""
+        if c.model or chosen_effort:
+            reg.add(ModelServer(name=name, base_url=url, model=c.model or "",
+                                api_key=args.api_key or "", effort=chosen_effort))
     _print({"server": name, "url": url, "reachable": bool(c and c.reachable),
             "model": c.model if c else "", "context": c.context_window if c else 0,
             "vision": c.vision if c else False, "efforts": c.efforts if c else [],
+            "effort": chosen_effort or (c.efforts[-1] if c and c.efforts else ""),
             "latency_ms": c.latency_ms if c else 0, "error": c.error if c else ""})
     return 0
 

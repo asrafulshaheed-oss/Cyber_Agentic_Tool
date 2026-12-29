@@ -1,0 +1,15 @@
+another thing ,I forget , if I connect it through google colab link in gui or even cli , it will be set effort to xhigh by default or max that colab provide
+  , if colab provide low , mid , high , xhigh , max , then by default it will choose max, if if colab provide low , mid , high , xhigh , then by default: xhigh
+   , if colab provide low , mid , high  , then by default : high , also there should be auto compact or auto summerize incase max context exceed , this auto
+  compact or auto summerize system will be on effect for planner agent and all other sub agent and sub agents of sub agent if any agent reach 85% context .
+  this feature is not only for google colab but also for any model that will be attach , also another thing , make it easy to change effort level . for any ai
+  model . like pressing ctrl+ shift to change effort , for all sub agent and main agent. no matter it is api or google colab account , context will be possible
+   max that ai model can provide by default , ask me before github update but double check everything and test everything first .  
+
+another problem , I face , I can't drag and drop files or add files in the chat , so add those options . and also , I can send messeage when agent is working
+   , I should get two options , but messeage will be qued first . I should have actually 3 options: 1) send after agent finish reasoning or tools calling /
+  using . 2) send right now ( by interupting agent) 3) edit / delete , in options 3 , I can either edit or delete , so also add these features and double check
+   everything , fix all the bugs  
+
+
+I put /home/kali/Documents/Project_Security/Colab-Crush/  , you can read and see the source code for your help . in this case and also several cases . this might help you . 

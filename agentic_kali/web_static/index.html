@@ -104,7 +104,7 @@
               <label class="pill-select" title="Preferred model server (failover still applies)">
                 <span>Model</span><select id="sel-model"></select>
               </label>
-              <label class="pill-select" title="Reasoning effort (Token Harbor DeepSeek: low/medium/high/xhigh)">
+              <label class="pill-select" title="Reasoning effort — default is the max tier the model advertises. Ctrl+Shift+E / Ctrl+Shift+Up/Down cycles it for the main agent and all sub-agents.">
                 <span>Effort</span><select id="sel-effort"></select>
               </label>
               <label class="pill-select" title="Permission mode: ask / auto / full">
@@ -147,13 +147,17 @@
           <footer class="composer-wrap">
             <div id="slash-popup" class="slash-popup" hidden></div>
             <div id="quick-replies" class="quick-replies" hidden></div>
-            <div class="composer">
-              <textarea id="chat-input" rows="1" placeholder="Type a message — e.g. find vulnerabilities or bugs for https://your-lab-site"></textarea>
-              <button id="btn-send" class="send-btn" title="Send (Enter)">↑</button>
+            <div id="queued-bar" class="queued-bar" hidden></div>
+            <div id="attach-bar" class="attach-bar" hidden></div>
+            <div class="composer" id="composer">
+              <button id="btn-attach" class="attach-btn" type="button" title="Attach files (or drag &amp; drop files onto the chat)">📎</button>
+              <input id="file-input" type="file" multiple hidden>
+              <textarea id="chat-input" rows="1" placeholder="Type a message, or drag &amp; drop files here — e.g. find vulnerabilities or bugs for https://your-lab-site"></textarea>
+              <button id="btn-send" class="send-btn" title="Send (Enter) — while the agent is working you can queue, interrupt, edit or delete">↑</button>
             </div>
             <div class="composer-hint">
               <span id="composer-status">● Ready</span>
-              <span>Enter to send · Shift+Enter newline · new targets need your authorization confirmation</span>
+              <span>Enter to send · Shift+Enter newline · 📎 attach or drag &amp; drop files · while working: queue / interrupt / edit / delete</span>
             </div>
           </footer>
         </div>
@@ -257,7 +261,7 @@
           <div class="row2">
             <label>Effort<select class="input" id="models-effort">
               <option value="off">off</option><option value="low">low</option><option value="medium">medium</option>
-              <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+              <option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
             </select></label>
             <label>Permission<select class="input" id="models-permission">
               <option value="ask">ask</option><option value="auto">auto</option><option value="full">full</option>
@@ -608,7 +612,7 @@
               <option value="">not sent (server default)</option>
               <option value="off">off — disable thinking</option>
               <option value="low">low</option><option value="medium">medium</option>
-              <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+              <option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
             </select>
           </label>
           <label>Thinking
@@ -708,7 +712,7 @@
             <option value="">not sent (server default)</option>
             <option value="off">off</option>
             <option value="low">low</option><option value="medium">medium</option>
-            <option value="high">high</option><option value="xhigh">xhigh (max)</option>
+            <option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
           </select>
         </label>
       </div>
@@ -720,6 +724,38 @@
     </form>
   </div>
 </div>
+
+<div id="busy-modal" class="modal-backdrop" hidden>
+  <div class="modal modal-sm busy-modal" role="dialog" aria-modal="true" aria-labelledby="busy-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="busy-modal-title">The agent is still working</h3>
+        <p class="muted small">What should happen to your message?</p>
+      </div>
+      <button type="button" class="btn btn-sm" id="busy-close">✕</button>
+    </div>
+    <div class="busy-msg-preview" id="busy-msg-preview"></div>
+    <div class="busy-choices">
+      <button type="button" class="btn-dark busy-choice" id="busy-queue">
+        <b>1) Send after the agent finishes</b>
+        <span>Queue it — it is sent automatically after the current reasoning / tool calls finish.</span>
+      </button>
+      <button type="button" class="btn busy-choice busy-danger" id="busy-now">
+        <b>2) Send right now (interrupt the agent)</b>
+        <span>Stops the current turn immediately and sends this message.</span>
+      </button>
+      <div class="busy-choice-group">
+        <b>3) Edit / Delete this message</b>
+        <div class="busy-choice-row">
+          <button type="button" class="btn btn-sm" id="busy-edit">✎ Edit message</button>
+          <button type="button" class="btn btn-sm btn-danger" id="busy-delete">🗑 Delete message</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="drop-overlay" class="drop-overlay" hidden><div class="drop-box">📎 Drop files to attach</div></div>
 
 <div id="toast" class="toast" hidden></div>
 <script src="/static/app.js"></script>

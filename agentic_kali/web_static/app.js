@@ -40,7 +40,7 @@ const SLASH_COMMANDS = [
   ['/disconnect', 'Remove a manually connected model server: <name>'],
   ['/models', 'Probe model servers & capabilities; /models <name> pins the preferred server'],
   ['/servers', 'Same as /models'],
-  ['/effort', 'Set reasoning effort: off | low | medium | high | xhigh | max'],
+  ['/effort', 'Set reasoning effort: off | low | medium | high | xhigh | max (Ctrl+Shift+E / Ctrl+Shift+Up/Down cycles)'],
   ['/thinking', 'Toggle thinking/reasoning: on | off'],
   ['/permission', 'Permission mode: ask | auto | full'],
   ['/searchproviders', 'List OpenCode websearch providers + connection status'],
@@ -74,6 +74,9 @@ const S = {
   findingFilter: {sev: 'all', q: '', aid: ''},
   busy: false,
   running: {},
+  queued: {},
+  attachments: [],
+  pendingSend: null,
   pendingKey: '',
   convSeq: 0,
   wsPath: '',
@@ -438,9 +441,9 @@ function renderSelectors() {
   }
   const selEffort = $('#sel-effort');
   if (selEffort) {
-    const options = models.effort_options || ['off', 'low', 'medium', 'high', 'xhigh'];
-    selEffort.innerHTML = options.map((e) => `<option value="${esc(e)}">${esc(e)}${e === 'xhigh' ? ' (max)' : ''}</option>`).join('');
-    selEffort.value = models.effort || models.default_effort || 'xhigh';
+    const options = models.effort_options || ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
+    selEffort.innerHTML = options.map((e) => `<option value="${esc(e)}">${esc(e)}${e === 'max' ? ' (max)' : ''}</option>`).join('');
+    selEffort.value = models.effort_override || models.effort || models.default_effort || 'xhigh';
   }
   const selPerm = $('#sel-permission');
   if (selPerm) {
@@ -448,6 +451,30 @@ function renderSelectors() {
     selPerm.value = perm;
   }
 }
+
+async function applyEffortTier(value, opts = {}) {
+  try {
+    const res = await api('/api/effort', {method: 'POST', body: {effort: value}});
+    const eff = (res && res.effort) || value;
+    if (S.models) { S.models.effort = eff; S.models.effort_override = eff; }
+    if (S.state) S.state.effort = eff;
+    const sel = $('#sel-effort'); if (sel) sel.value = eff;
+    const me = $('#models-effort'); if (me) me.value = eff;
+    if (!opts.silent) toast('Reasoning effort → ' + eff + ' (main + all sub-agents)');
+    if (S.route === 'models') renderModelsPage();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function cycleEffortTier(step = 1) {
+  const models = S.models || (S.state && S.state.models) || {};
+  const options = models.effort_options || ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const cur = models.effort_override || models.effort || models.default_effort || options[options.length - 1] || 'xhigh';
+  let idx = options.indexOf(cur);
+  if (idx < 0) idx = step > 0 ? -1 : 0;
+  const next = options[(idx + step + options.length) % options.length];
+  await applyEffortTier(next);
+}
+window.cycleEffortTier = cycleEffortTier;
 
 function renderConvList() {
   const list = $('#conv-list');
@@ -522,6 +549,9 @@ function newConversation() {
   const qr = $('#quick-replies');
   if (qr) { qr.hidden = true; qr.innerHTML = ''; }
   hideSlashPopup();
+  S.attachments = [];
+  renderAttachBar();
+  renderQueuedBar();
   renderTodos([]);
   updateEmptyState();
   renderConvList();
@@ -536,9 +566,16 @@ function newConversation() {
 function setBusy(busy) {
   S.busy = busy;
   const btn = $('#btn-send');
-  if (btn) btn.disabled = busy;
+  if (btn) {
+    btn.disabled = false;  // keep send enabled while working: queue / interrupt / edit / delete
+    btn.title = busy
+      ? 'Send (Enter) — agent working: choose 1) queue 2) interrupt now 3) edit/delete'
+      : 'Send (Enter)';
+  }
   const st = $('#composer-status');
-  if (st) st.textContent = busy ? '◌ Agent working…' : '● Ready';
+  if (st) st.textContent = busy
+    ? '◌ Agent working… you can queue, interrupt, edit or delete your next message'
+    : ((S.attachments && S.attachments.length) ? `📎 ${S.attachments.length} file(s) attached` : '● Ready');
 }
 
 function messageRow(role, content, metaText = '') {
@@ -553,10 +590,37 @@ function messageRow(role, content, metaText = '') {
   return row;
 }
 
-function appendUser(text) {
+function addAttachmentPills(row, attachments = []) {
+  const bubble = row && row.querySelector('.msg-bubble');
+  if (!bubble || !attachments || !attachments.length) return;
+  const pills = document.createElement('div');
+  pills.className = 'msg-attachments';
+  pills.innerHTML = attachments.map((a) =>
+    `<span class="att-pill">📎 ${esc(a.name)} <span class="muted">${esc(fmtBytes(a.size || 0))}</span></span>`).join('');
+  bubble.appendChild(pills);
+}
+
+// Stored user messages embed attachments as "\n\n[Attached file: name (N bytes) ...]".
+// Show only the typed text plus compact attachment pills after a reload.
+function parseStoredUserMessage(content) {
+  const raw = String(content || '');
+  const marker = '\n\n[Attached file:';
+  const idx = raw.indexOf(marker);
+  if (idx < 0) return {text: raw, attachments: []};
+  const text = raw.slice(0, idx);
+  const rest = raw.slice(idx + 2);
+  const attachments = [];
+  const re = /\[Attached file: (.+?) \((\d+) bytes\)/g;
+  let m;
+  while ((m = re.exec(rest)) !== null) attachments.push({name: m[1], size: Number(m[2] || 0)});
+  return {text: text || 'Analyze the attached file(s).', attachments};
+}
+
+function appendUser(text, attachments = []) {
   const empty = $('#chat-empty');
   if (empty) empty.style.display = 'none';
   const row = messageRow('user', text, fmtTime(Date.now() / 1000));
+  addAttachmentPills(row, attachments);
   $('#messages').appendChild(row);
   scrollChat();
 }
@@ -738,7 +802,10 @@ async function openSession(sid, silent = false) {
   const list = d.messages || [];
   list.forEach((m, idx) => {
     if (m.role === 'user') {
-      msgs.appendChild(messageRow('user', m.content, fmtTime(m.created)));
+      const parsed = parseStoredUserMessage(m.content);
+      const row = messageRow('user', parsed.text, fmtTime(m.created));
+      addAttachmentPills(row, parsed.attachments);
+      msgs.appendChild(row);
     } else {
       const row = messageRow('assistant', m.content, 'Cyber Agent · ' + fmtTime(m.created));
       if (idx === list.length - 1 && d.last_assessment_id) {
@@ -776,7 +843,11 @@ async function openSession(sid, silent = false) {
   renderTodos(d.todos || []);
   renderConvList();
   setQuickReplies([]);
+  S.attachments = [];
+  renderAttachBar();
+  renderQueuedBar();
   setBusy(running);
+  if (!running && (S.queued[sid] || []).length) setTimeout(() => maybeSendQueued(sid), 250);
   scrollChat();
   const ta = $('#chat-input');
   if (ta && !silent) ta.focus();
@@ -827,7 +898,17 @@ async function finalizeDone(j, job) {
     if (job.key !== sid && sid) { S.sessionId = sid; S.pendingKey = ''; }
     setBusy(false);
   }
-  delete S.running[job.key];
+  const wasCurrent = S.running[job.key] === job;
+  if (wasCurrent) {
+    delete S.running[job.key];
+    if (job.key !== sid && sid) migrateQueued(job.key, sid);
+    if (onThisConversation) setBusy(false);
+    renderQueuedBar();
+    if (onThisConversation) {
+      const qkey = S.sessionId || job.key;
+      setTimeout(() => maybeSendQueued(qkey), 220);
+    }
+  }
   refreshSessions();
   if (onThisConversation) {
     try {
@@ -855,9 +936,30 @@ function finalizeJobError(job, message) {
     finishAssistant(job.refs, message || 'Unknown error', {error: true, meta: `Error · ${secs.toFixed(1)}s`, busySeconds: secs});
     setQuickReplies([]);
   }
-  delete S.running[job.key];
-  if (onThisConversation) setBusy(false);
+  const wasCurrent = S.running[job.key] === job;
+  if (wasCurrent) {
+    delete S.running[job.key];
+    if (onThisConversation) setBusy(false);
+    renderQueuedBar();
+    if (onThisConversation) setTimeout(() => maybeSendQueued(S.sessionId || job.key), 220);
+  }
   toast(message || 'Agent job failed', true);
+}
+
+function finalizeInterrupted(job, message, opts = {}) {
+  const secs = ((Date.now() / 1000) - job.started);
+  if (job.refs && currentConvKey() === job.key) {
+    finishAssistant(job.refs, message || '⏹ Interrupted by user.', {meta: `⏹ Interrupted · ${secs.toFixed(1)}s`});
+  }
+  const wasCurrent = S.running[job.key] === job;
+  if (wasCurrent) {
+    delete S.running[job.key];
+    if (currentConvKey() === job.key) setBusy(false);
+    renderQueuedBar();
+    if (!opts.skipQueue && currentConvKey() === job.key) {
+      setTimeout(() => maybeSendQueued(S.sessionId || job.key), 150);
+    }
+  }
 }
 
 function pollJob(job) {
@@ -880,6 +982,7 @@ function pollJob(job) {
     }
     job.finished = true;
     if (j.status === 'done') await finalizeDone(j, job);
+    else if (j.status === 'cancelled') finalizeInterrupted(job, j.error || 'Interrupted by user');
     else finalizeJobError(job, j.error || 'Unknown error');
   };
   job.timer = setTimeout(tick, 120);
@@ -915,30 +1018,128 @@ function applySlashCommand(cmd) {
   if (cmd === '/help') sendMessage('/help');
 }
 
-async function sendMessage(textOverride) {
-  const key = currentConvKey();
-  if (S.running[key]) {
-    toast('The agent is still working in this conversation — wait for it to finish or switch to another conversation.');
-    return;
+/* ------------------------------ attachments ------------------------------ */
+const MAX_ATTACH_FILES = 8;
+const MAX_ATTACH_BYTES = 8 * 1024 * 1024;
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
+function fileToAttachment(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({
+      name: file.name || 'file',
+      size: file.size || 0,
+      type: file.type || '',
+      data: String(reader.result || ''),
+    });
+    reader.onerror = () => reject(new Error('Could not read ' + (file.name || 'file')));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let added = 0;
+  for (const f of files) {
+    if (S.attachments.length >= MAX_ATTACH_FILES) { toast(`Max ${MAX_ATTACH_FILES} files per message`, true); break; }
+    if (f.size > MAX_ATTACH_BYTES) { toast(`${f.name} is too large (max 8 MB per file)`, true); continue; }
+    try {
+      S.attachments.push(await fileToAttachment(f));
+      added++;
+    } catch (e) { toast(e.message, true); }
   }
+  renderAttachBar();
+  if (added) toast(`Attached ${added} file(s) — ${S.attachments.length} ready to send`);
+}
+
+function renderAttachBar() {
+  const bar = $('#attach-bar');
+  if (!bar) return;
+  const list = S.attachments || [];
+  if (!list.length) { bar.hidden = true; bar.innerHTML = ''; if (!S.busy) setBusy(false); return; }
+  bar.hidden = false;
+  bar.innerHTML = list.map((a, i) =>
+    `<span class="attach-chip"><span class="name">📎 ${esc(a.name)}</span><span class="muted small">${esc(fmtBytes(a.size))}</span><button type="button" data-att-remove="${i}" title="Remove attachment">✕</button></span>`).join('');
+  if (!S.busy) setBusy(false);
+}
+
+function clearAttachments() {
+  S.attachments = [];
+  renderAttachBar();
+}
+
+/* --------------------- send-while-working: queue / interrupt --------------------- */
+function openBusyModal(pending) {
+  S.pendingSend = pending;
+  const modal = $('#busy-modal');
+  const prev = $('#busy-msg-preview');
+  if (prev) {
+    const att = (pending.attachments || []).length
+      ? `\n📎 ${pending.attachments.map((a) => a.name).join(', ')}` : '';
+    prev.textContent = (pending.text || '').slice(0, 600) + att;
+  }
+  if (modal) modal.hidden = false;
+}
+
+function closeBusyModal() {
+  const modal = $('#busy-modal');
+  if (modal) modal.hidden = true;
+  S.pendingSend = null;
+}
+
+function queuedFor(key) {
+  if (!S.queued[key]) S.queued[key] = [];
+  return S.queued[key];
+}
+
+function renderQueuedBar() {
+  const bar = $('#queued-bar');
+  if (!bar) return;
+  const key = currentConvKey();
+  const list = S.queued[key] || [];
+  if (!list.length) { bar.hidden = true; bar.innerHTML = ''; return; }
+  bar.hidden = false;
+  bar.innerHTML = list.map((q, i) => {
+    const txt = (q.text || '').replace(/\s+/g, ' ').slice(0, 70);
+    const att = (q.attachments || []).length ? ` 📎${q.attachments.length}` : '';
+    return `<span class="queued-chip"><span class="q-label">Queued ${i + 1}</span>` +
+      `<span class="name">${esc(txt)}${att}</span>` +
+      `<button type="button" data-q-edit="${i}" title="Edit queued message">✎</button>` +
+      `<button type="button" data-q-del="${i}" title="Delete queued message">✕</button></span>`;
+  }).join('');
+}
+
+function migrateQueued(oldKey, newKey) {
+  if (!oldKey || !newKey || oldKey === newKey) return;
+  const list = S.queued[oldKey];
+  if (!list || !list.length) return;
+  S.queued[newKey] = (S.queued[newKey] || []).concat(list);
+  delete S.queued[oldKey];
+}
+
+async function startTurn(text, attachments = [], opts = {}) {
+  const key = currentConvKey();
   const ta = $('#chat-input');
-  const text = String(textOverride !== undefined ? textOverride : (ta ? ta.value : '')).trim();
-  if (!text) return;
   setBusy(true);
   setQuickReplies([]);
   hideSlashPopup();
-  if (text.startsWith('/') && S.sessionId === null) {
-    // slash commands work in a new session too; ChatSession creates it lazily
-  }
-  appendUser(text);
-  if (ta) { ta.value = ''; autoGrow(); }
+  appendUser(text, attachments);
+  if (ta && !opts.keepInput) { ta.value = ''; autoGrow(); }
+  if (!opts.keepInput) clearAttachments();
   const refs = appendPending();
   const started = Date.now() / 1000;
   const job = {jobId: '', key, sessionId: S.sessionId || '', started, userText: text,
-               events: [], activity: [], refs, finished: false, timer: null};
+               events: [], activity: [], refs, finished: false, timer: null, attachments};
   S.running[key] = job;
   try {
-    const res = await api('/api/chat', {method: 'POST', body: {session_id: S.sessionId, text}});
+    const res = await api('/api/chat', {method: 'POST', body: {session_id: S.sessionId, text, attachments}});
     job.jobId = res.job_id;
     if (res.session_id) job.sessionId = res.session_id;
     pollJob(job);
@@ -946,6 +1147,54 @@ async function sendMessage(textOverride) {
     job.finished = true;
     finalizeJobError(job, e.message);
   }
+}
+
+async function maybeSendQueued(key) {
+  if (!key || S.running[key]) return;
+  const list = S.queued[key] || [];
+  if (!list.length) return;
+  if (currentConvKey() !== key) { renderQueuedBar(); return; }
+  const item = list.shift();
+  if (!list.length) delete S.queued[key];
+  renderQueuedBar();
+  // Keep whatever the user is drafting/attaching now; only the queued item is sent.
+  await startTurn(item.text, item.attachments || [], {keepInput: true});
+}
+
+async function interruptAndSend(pending) {
+  const key = pending.key || currentConvKey();
+  const running = S.running[key];
+  if (running && !running.finished) {
+    for (let i = 0; i < 20 && !running.jobId && !running.finished; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (running.jobId) {
+      try {
+        await api('/api/chat/cancel', {method: 'POST', body: {job_id: running.jobId, session_id: S.sessionId || ''}});
+      } catch (e) { /* server may have just finished */ }
+    }
+    if (running.timer) clearTimeout(running.timer);
+    running.finished = true;
+    finalizeInterrupted(running, '⏹ Interrupted — sending your new message now.', {skipQueue: true});
+  }
+  const ta = $('#chat-input');
+  const keep = !!(ta && ta.value.trim() && ta.value.trim() !== pending.text);
+  await startTurn(pending.text, pending.attachments || [], {keepInput: keep});
+}
+
+async function sendMessage(textOverride) {
+  const key = currentConvKey();
+  const ta = $('#chat-input');
+  let text = String(textOverride !== undefined ? textOverride : (ta ? ta.value : '')).trim();
+  const attachments = (S.attachments || []).slice();
+  if (!text && !attachments.length) return;
+  if (!text && attachments.length) text = 'Analyze the attached file(s).';
+  const running = S.running[key];
+  if (running && !running.finished) {
+    openBusyModal({text, attachments, key});
+    return;
+  }
+  await startTurn(text, attachments);
 }
 
 /* ------------------------------ badges ------------------------------ */
@@ -1368,8 +1617,8 @@ function renderModelsPage() {
   const note = $('#effort-note');
   if (note) {
     const primary = (data.providers || []).find((p) => p.reachable && p.name !== 'mock');
-    const tiers = primary && primary.efforts && primary.efforts.length ? primary.efforts.join(', ') : 'low, medium, high, xhigh, off';
-    note.textContent = `Current effort: ${data.effort || data.default_effort} (server default: ${data.default_effort || 'xhigh'}). Accepted tiers reported by the active model: ${tiers}.`;
+    const tiers = primary && primary.efforts && primary.efforts.length ? primary.efforts.join(', ') : 'low, medium, high, xhigh, max, off';
+    note.textContent = `Current effort: ${data.effort_override || data.effort || data.default_effort} (auto default = strongest tier the model advertises: ${data.default_effort || 'xhigh'}). Accepted tiers reported by the active model: ${tiers}. Ctrl+Shift+E or Ctrl+Shift+Up/Down cycles effort for the main agent and all sub-agents.`;
   }
   const sp = data.search || {};
   const sel = $('#search-provider-select');
@@ -2421,6 +2670,122 @@ function bindGlobalUI() {
         sendMessage();
       }
     });
+    input.addEventListener('paste', async (ev) => {
+      const files = ev.clipboardData && ev.clipboardData.files;
+      if (files && files.length) { ev.preventDefault(); await addFiles(files); }
+    });
+  }
+  // attachments: button, picker, drag & drop
+  const btnAttach = $('#btn-attach');
+  const fileInput = $('#file-input');
+  if (btnAttach && fileInput) {
+    btnAttach.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      await addFiles(fileInput.files);
+      fileInput.value = '';
+    });
+  }
+  const attachBar = $('#attach-bar');
+  if (attachBar) attachBar.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-att-remove]');
+    if (!b) return;
+    const i = Number(b.dataset.attRemove);
+    if (Number.isInteger(i) && i >= 0) { S.attachments.splice(i, 1); renderAttachBar(); }
+  });
+  let dragDepth = 0;
+  const dropOverlay = $('#drop-overlay');
+  const dragHasFiles = (ev) => !!(ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files'));
+  window.addEventListener('dragenter', (ev) => {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault(); dragDepth++;
+    if (dropOverlay) dropOverlay.hidden = false;
+  });
+  window.addEventListener('dragover', (ev) => {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault();
+    try { ev.dataTransfer.dropEffect = 'copy'; } catch (e) { /* ignore */ }
+  });
+  window.addEventListener('dragleave', (ev) => {
+    if (!dragHasFiles(ev)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth && dropOverlay) dropOverlay.hidden = true;
+  });
+  window.addEventListener('drop', async (ev) => {
+    if (!dragHasFiles(ev)) return;
+    ev.preventDefault(); dragDepth = 0;
+    if (dropOverlay) dropOverlay.hidden = true;
+    await addFiles(ev.dataTransfer.files);
+  });
+  // queued message bar: edit / delete
+  const qbar = $('#queued-bar');
+  if (qbar) qbar.addEventListener('click', (ev) => {
+    const editBtn = ev.target.closest('[data-q-edit]');
+    const delBtn = ev.target.closest('[data-q-del]');
+    if (!editBtn && !delBtn) return;
+    const key = currentConvKey();
+    const list = S.queued[key] || [];
+    const idx = Number(editBtn ? editBtn.dataset.qEdit : delBtn.dataset.qDel);
+    const item = list[idx];
+    if (!item) return;
+    list.splice(idx, 1);
+    if (!list.length) delete S.queued[key];
+    if (editBtn) {
+      const ta = $('#chat-input');
+      if (ta) { ta.value = item.text || ''; autoGrow(); ta.focus(); }
+      S.attachments = (item.attachments || []).slice();
+      renderAttachBar();
+      toast('Queued message moved to the input for editing');
+    } else {
+      toast('Queued message deleted');
+    }
+    renderQueuedBar();
+  });
+  // send-while-working modal: 1) queue 2) interrupt/send now 3) edit / delete
+  const busyModal = $('#busy-modal');
+  if (busyModal) {
+    const qBtn = $('#busy-queue');
+    const nowBtn = $('#busy-now');
+    const editBtn = $('#busy-edit');
+    const delBtn = $('#busy-delete');
+    const closeBtn = $('#busy-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeBusyModal);
+    if (qBtn) qBtn.addEventListener('click', () => {
+      const pending = S.pendingSend;
+      if (!pending) { closeBusyModal(); return; }
+      const key = pending.key || currentConvKey();
+      queuedFor(key).push({id: 'q' + Date.now(), text: pending.text, attachments: pending.attachments || []});
+      const ta = $('#chat-input');
+      if (ta && ta.value.trim() === pending.text) { ta.value = ''; autoGrow(); }
+      clearAttachments();
+      renderQueuedBar();
+      closeBusyModal();
+      toast('Queued — it will be sent automatically after the agent finishes');
+    });
+    if (nowBtn) nowBtn.addEventListener('click', async () => {
+      const pending = S.pendingSend;
+      if (!pending) { closeBusyModal(); return; }
+      closeBusyModal();
+      await interruptAndSend(pending);
+    });
+    if (editBtn) editBtn.addEventListener('click', () => {
+      const pending = S.pendingSend;
+      if (!pending) { closeBusyModal(); return; }
+      const ta = $('#chat-input');
+      if (ta) {
+        if (ta.value.trim() !== pending.text) ta.value = pending.text;
+        autoGrow(); ta.focus();
+      }
+      S.attachments = (pending.attachments || []).slice();
+      renderAttachBar();
+      closeBusyModal();
+    });
+    if (delBtn) delBtn.addEventListener('click', () => {
+      const ta = $('#chat-input');
+      if (ta) { ta.value = ''; autoGrow(); }
+      clearAttachments();
+      closeBusyModal();
+      toast('Message deleted');
+    });
   }
   const slashPopup = $('#slash-popup');
   if (slashPopup) slashPopup.addEventListener('mousedown', (ev) => {
@@ -2491,13 +2856,18 @@ function bindGlobalUI() {
   });
   const selEffort = $('#sel-effort');
   if (selEffort) selEffort.addEventListener('change', async () => {
-    try {
-      await api('/api/effort', {method: 'POST', body: {effort: selEffort.value}});
-      S.models.effort = selEffort.value;
-      if (S.state) S.state.effort = selEffort.value;
-      toast('Reasoning effort set to ' + selEffort.value);
-      if (S.route === 'models') renderModelsPage();
-    } catch (e) { toast(e.message, true); }
+    await applyEffortTier(selEffort.value);
+  });
+  // Ctrl+Shift+E / Ctrl+Shift+Up/Down: cycle reasoning effort for the main
+  // agent and every sub-agent (API, Colab or local model).
+  document.addEventListener('keydown', (ev) => {
+    if (!ev.ctrlKey || !ev.shiftKey || ev.altKey || ev.metaKey) return;
+    const k = String(ev.key || '').toLowerCase();
+    if (k === 'e' || k === 'arrowup' || k === 'arrowright') {
+      ev.preventDefault(); cycleEffortTier(1);
+    } else if (k === 'arrowdown' || k === 'arrowleft') {
+      ev.preventDefault(); cycleEffortTier(-1);
+    }
   });
   const selPerm = $('#sel-permission');
   if (selPerm) selPerm.addEventListener('change', async () => {
@@ -2650,12 +3020,8 @@ function bindGlobalUI() {
   });
   const me = $('#models-effort');
   if (me) me.addEventListener('change', async () => {
-    try {
-      await api('/api/effort', {method: 'POST', body: {effort: me.value}});
-      S.models.effort = me.value; if (S.state) S.state.effort = me.value;
-      toast('Reasoning effort set to ' + me.value);
-      renderSelectors();
-    } catch (e) { toast(e.message, true); }
+    await applyEffortTier(me.value);
+    renderSelectors();
   });
   const mp = $('#models-permission');
   if (mp) mp.addEventListener('change', async () => {

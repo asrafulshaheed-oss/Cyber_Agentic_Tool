@@ -132,11 +132,11 @@ class ModelRegistry:
         if not new_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http:// or https://")
         model = str(payload.get("model") if payload.get("model") is not None else cur.model).strip()
-        effort = str(payload.get("effort") if payload.get("effort") is not None else cur.effort).strip().lower()
-        if effort == "max":
-            effort = "xhigh"
-        if effort not in ("", "off", "low", "medium", "high", "xhigh"):
-            raise ValueError("effort must be off|low|medium|high|xhigh or empty")
+        from .llm_profiles import EFFORTS, normalize_effort
+        effort = normalize_effort(str(payload.get("effort")
+                                      if payload.get("effort") is not None else cur.effort))
+        if effort not in EFFORTS:
+            raise ValueError("effort must be off|low|medium|high|xhigh|max or empty")
         key = str(payload.get("api_key") or "").strip()
         if not key or key.startswith(("***", "••••", "…")):
             key = cur.api_key if new_url.rstrip("/") == cur.base_url.rstrip("/") else ""

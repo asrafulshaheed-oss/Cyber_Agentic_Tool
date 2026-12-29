@@ -36,12 +36,21 @@ from dataclasses import dataclass, field
 from urllib.request import Request, urlopen
 
 from .llm_profiles import (
+    best_effort,
+    clamp_effort,
     effective_base_url,
     normalize_base_url,
     normalize_effort,
     normalize_format,
     parse_custom_headers,
     parse_extra_body,
+)
+from .context_budget import (
+    DEFAULT_COMPACT_THRESHOLD,
+    DEFAULT_CONTEXT_FALLBACK,
+    compact_messages,
+    context_window_of,
+    estimate_messages_tokens,
 )
 
 _KEY_RETRY_STATUS = {401, 402, 403, 429}
@@ -219,7 +228,8 @@ class OpenAICompatProvider(Provider):
                  request_timeout: int = 0, extra_body: str = "",
                  custom_headers: str = "", user_agent: str = "",
                  proxy: str = "", profile_id: str = "", priority: int = 0,
-                 streaming: bool = True, pool_exclude: bool = False):
+                 streaming: bool = True, pool_exclude: bool = False,
+                 context_window_hint: int = 0):
         self.name = name
         self.format = normalize_format(format)
         self.wire_format = "openai" if self.format == "ollama" else self.format
@@ -255,7 +265,19 @@ class OpenAICompatProvider(Provider):
         self.priority = int(priority or 0)
         self.streaming = bool(streaming)
         self.pool_exclude = bool(pool_exclude)
+        self.context_window_hint = max(0, int(context_window_hint or 0))
+        self.caps: ModelCapabilities | None = None  # last probed capabilities
         self._active_key_idx = 0
+
+    def resolved_effort(self) -> str:
+        """Default effort: explicit config wins, else the strongest tier the
+        model/server advertises (Colab/API/local), else provider default."""
+        if self.effort:
+            return self.effort
+        caps = self.caps
+        if caps is not None and caps.efforts:
+            return best_effort(caps.efforts)
+        return ""
 
     def __repr__(self) -> str:  # secret-free
         return (f"OpenAICompatProvider(name={self.name!r}, format={self.format!r}, "
@@ -426,6 +448,7 @@ class OpenAICompatProvider(Provider):
         except Exception as e:  # dead tunnel / expired Colab URL lands here
             caps.error = _format_error(e)
         caps.latency_ms = round((time.monotonic() - t0) * 1000, 1)
+        self.caps = caps
         return caps
 
     # -- request building --------------------------------------------------
@@ -442,7 +465,7 @@ class OpenAICompatProvider(Provider):
         if self.max_tokens_field == "max_completion_tokens":
             body.pop("max_tokens", None)
             body["max_completion_tokens"] = max_tokens
-        chosen = normalize_effort(effort) if effort is not None else self.effort
+        chosen = normalize_effort(effort) if effort is not None else self.resolved_effort()
         if chosen and chosen != "off":
             body["reasoning_effort"] = chosen
         if tools:
@@ -522,7 +545,7 @@ class OpenAICompatProvider(Provider):
             body["thinking"] = {"type": "disabled"}
         if not thinking_enabled:
             body["temperature"] = temperature
-        chosen = normalize_effort(effort) if effort is not None else self.effort
+        chosen = normalize_effort(effort) if effort is not None else self.resolved_effort()
         if chosen and chosen != "off":
             body["output_config"] = {"effort": chosen}
         if tools:
@@ -581,7 +604,7 @@ class OpenAICompatProvider(Provider):
         if cap > 0:
             body["max_output_tokens"] = cap
         body["temperature"] = temperature
-        chosen = normalize_effort(effort) if effort is not None else self.effort
+        chosen = normalize_effort(effort) if effort is not None else self.resolved_effort()
         if chosen and chosen != "off":
             body["reasoning"] = {"effort": chosen}
         if tools:
@@ -1079,8 +1102,75 @@ class ModelRouter:
         self.metrics: dict[str, dict] = {}
         self.preferred: str = ""  # pinned via TUI/CLI /models — like OpenCode model picker
         self.active_profile: str = ""  # ARTEX active LLM profile (head of the failover pool)
-        self.effort_override: str = ""  # set by /effort (xhigh/max/low/off); empty = provider default
+        self.effort_override: str = ""  # set by /effort (xhigh/max/low/off); empty = per-model auto-max
         self.on_usage = None  # optional callback(provider, model, usage, latency_ms, purpose)
+        # Auto-compaction at 85% of the active model's context window (all agents).
+        self.compact_threshold: float = DEFAULT_COMPACT_THRESHOLD
+        self.context_fallback: int = DEFAULT_CONTEXT_FALLBACK
+        self.compact_enabled: bool = True
+        self.compactions: int = 0
+        self.last_compaction: dict = {}
+        self.compaction_log: list[dict] = []
+        self.on_compact = None  # optional callback(info) for UI/audit events
+
+    def best_available_effort(self) -> str:
+        """Strongest effort tier advertised by the preferred/active/healthy model."""
+        ordered_names = [n for n in (self.preferred, self.active_profile) if n]
+        providers = sorted(
+            self.providers,
+            key=lambda p: (ordered_names.index(p.name) if p.name in ordered_names else len(ordered_names)))
+        for p in providers:
+            if getattr(p, "name", "") == "mock":
+                continue
+            caps = self._health.get(p.name) or getattr(p, "caps", None)
+            efforts = getattr(caps, "efforts", None) if caps is not None else None
+            if efforts:
+                return best_effort(efforts)
+        for p in providers:
+            eff = normalize_effort(getattr(p, "effort", "") or "")
+            if eff:
+                return eff
+        return ""
+
+    def _provider_window(self, provider: Provider) -> int:
+        window = context_window_of(provider, self._health.get(provider.name))
+        if window <= 0:
+            window = int(getattr(self, "context_fallback", 0) or 0)
+        return max(0, window)
+
+    def _fit_context(self, messages, provider: Provider, *, tools=None, purpose: str = ""):
+        """Enforce the 85% context rule for every agent (planner + sub-agents)."""
+        if not getattr(self, "compact_enabled", True):
+            return messages
+        if getattr(provider, "name", "") == "mock":
+            return messages
+        window = self._provider_window(provider)
+        if window <= 0:
+            return messages
+        threshold = float(getattr(self, "compact_threshold", DEFAULT_COMPACT_THRESHOLD)
+                          or DEFAULT_COMPACT_THRESHOLD)
+        try:
+            estimate = estimate_messages_tokens(messages, tools)
+        except Exception:
+            return messages
+        if estimate < int(window * threshold):
+            return messages
+        compacted, info = compact_messages(messages, context_window=window,
+                                           threshold=threshold, tools=tools)
+        info.update({"provider": getattr(provider, "name", ""), "purpose": purpose,
+                     "ts": time.time()})
+        self.compactions += 1
+        self.last_compaction = info
+        self.compaction_log.append(info)
+        if len(self.compaction_log) > 50:
+            del self.compaction_log[:-50]
+        callback = getattr(self, "on_compact", None)
+        if callback:
+            try:
+                callback(info)
+            except Exception:
+                pass
+        return compacted
 
     async def refresh_health(self) -> dict[str, ModelCapabilities]:
         caps = await asyncio.gather(*(p.health() for p in self.providers), return_exceptions=True)
@@ -1158,8 +1248,22 @@ class ModelRouter:
             except Exception:
                 pass
 
-    def _call_kw(self, req: RouteRequest, kw: dict) -> dict:
+    def _call_kw(self, req: RouteRequest, kw: dict, provider: Provider | None = None) -> dict:
         chosen = req.effort or self.effort_override
+        if not chosen and provider is not None:
+            resolver = getattr(provider, "resolved_effort", None)
+            if callable(resolver):
+                try:
+                    chosen = resolver() or ""
+                except Exception:
+                    chosen = ""
+            if not chosen:
+                chosen = normalize_effort(getattr(provider, "effort", "") or "")
+        if chosen and provider is not None:
+            caps = self._health.get(provider.name) or getattr(provider, "caps", None)
+            supported = getattr(caps, "efforts", None) if caps is not None else None
+            if supported:
+                chosen = clamp_effort(chosen, supported)
         if chosen and "effort" not in kw:
             kw = dict(kw)
             kw["effort"] = chosen
@@ -1176,13 +1280,17 @@ class ModelRouter:
         req = req or RouteRequest()
         if not self._health:
             await self.refresh_health()
-        kw = self._call_kw(req, kw)
+        kw = dict(kw)
+        no_compact = bool(kw.pop("_no_compact", False))
         last_err: Exception | None = None
         for p in self.ordered(req):
             if self.breakers.is_open(p.name):
                 continue
             try:
-                r = await p.chat(messages, **kw)
+                pkw = self._call_kw(req, kw, p)
+                pmsgs = (messages if no_compact else
+                         self._fit_context(messages, p, tools=pkw.get("tools"), purpose=req.purpose))
+                r = await p.chat(pmsgs, **pkw)
                 self.breakers.record_success(p.name)
                 caps = self._health.get(p.name)
                 if caps:
@@ -1203,14 +1311,18 @@ class ModelRouter:
         req = req or RouteRequest()
         if not self._health:
             await self.refresh_health()
-        kw = self._call_kw(req, kw)
+        kw = dict(kw)
+        no_compact = bool(kw.pop("_no_compact", False))
         last_err: Exception | None = None
         for p in self.ordered(req):
             if self.breakers.is_open(p.name):
                 continue
             got = False
             try:
-                async for chunk in p.chat_stream(messages, **kw):
+                pkw = self._call_kw(req, kw, p)
+                pmsgs = (messages if no_compact else
+                         self._fit_context(messages, p, tools=pkw.get("tools"), purpose=req.purpose))
+                async for chunk in p.chat_stream(pmsgs, **pkw):
                     got = True
                     yield chunk
                 if got:
@@ -1228,6 +1340,26 @@ class ModelRouter:
             raise RuntimeError("all providers are cooling down (circuit breakers open); "
                                "reset the pool or wait for the cooldown")
         raise RuntimeError(f"all providers failed (stream); last error: {last_err}")
+
+
+def _apply_router_settings(router: ModelRouter, settings) -> ModelRouter:
+    """Apply context-budget settings to every router built from settings."""
+    try:
+        router.compact_threshold = float(
+            getattr(settings, "context_compact_threshold", DEFAULT_COMPACT_THRESHOLD)
+            or DEFAULT_COMPACT_THRESHOLD)
+    except Exception:
+        router.compact_threshold = DEFAULT_COMPACT_THRESHOLD
+    try:
+        router.context_fallback = int(
+            getattr(settings, "context_fallback_tokens", DEFAULT_CONTEXT_FALLBACK) or 0)
+    except Exception:
+        router.context_fallback = DEFAULT_CONTEXT_FALLBACK
+    try:
+        router.compact_enabled = bool(getattr(settings, "context_auto_compact", True))
+    except Exception:
+        router.compact_enabled = True
+    return router
 
 
 def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRouter:
@@ -1273,7 +1405,7 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
                 seen.add(srv.name)
         except Exception:
             pass
-        router = ModelRouter(providers, breakers=breakers)
+        router = _apply_router_settings(ModelRouter(providers, breakers=breakers), settings)
         router.preferred = getattr(settings, "default_provider", "") or ""
         router.active_profile = active_profile
         return router
@@ -1310,7 +1442,7 @@ def build_router(settings, breakers: BreakerRegistry | None = None) -> ModelRout
             providers.append(p)
         seen.add(spec["name"])
 
-    router = ModelRouter(providers, breakers=breakers)
+    router = _apply_router_settings(ModelRouter(providers, breakers=breakers), settings)
     router.preferred = getattr(settings, "default_provider", "") or ""
     router.active_profile = active_profile
     return router

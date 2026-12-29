@@ -84,9 +84,9 @@ def test_gateway_effort_and_key_fallback(monkeypatch):
             assert _FakeLLM.seen_auth[-1] == "Bearer good-key"
             body = _FakeLLM.seen_bodies[-1]
             assert body["reasoning_effort"] == "xhigh"
-            # per-call override (max -> xhigh alias) and off omits the parameter
+            # per-call override (max is a first-class tier now) and off omits the parameter
             await p.chat([{"role": "user", "content": "ping"}], effort="max")
-            assert _FakeLLM.seen_bodies[-1]["reasoning_effort"] == "xhigh"
+            assert _FakeLLM.seen_bodies[-1]["reasoning_effort"] == "max"
             await p.chat([{"role": "user", "content": "ping"}], effort="off")
             assert "reasoning_effort" not in _FakeLLM.seen_bodies[-1]
             # router applies effort_override and records persisted usage

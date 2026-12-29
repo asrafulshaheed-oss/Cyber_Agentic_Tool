@@ -12,10 +12,10 @@ Captured reference layout (OpenCode 2.6.7 home + session screens):
   "⎿ ..." result sub-lines, full-width input box at the bottom, footer with
   cwd:branch left and usage + "ctrl+p commands" right.
 Keybinds (OpenCode defaults): ctrl+p palette · shift+tab cycle agent
-(Build/Plan) · ctrl+t cycle effort variant · F2 cycle server ·
-ctrl+l clear · esc interrupt · pageup/down scroll · ctrl+c clear/exit ·
-ctrl+d exit · <leader>=ctrl+x then m=models a=agents s=servers(status)
-n=new q=quit b=sidebar toggle.
+(Build/Plan) · ctrl+t or ctrl+shift+up/down cycle effort tier ·
+F2 cycle server · ctrl+l clear · esc interrupt · pageup/down scroll ·
+ctrl+c clear/exit · ctrl+d exit · <leader>=ctrl+x then m=models a=agents
+s=servers(status) n=new q=quit b=sidebar toggle.
 Search: websearch (all OpenCode providers via WebSearchService), webfetch
 (markdown/text/html), grep/glob/read codebase tools — see search_tools.py.
 Execution is native on the host (no Docker). This module shares only the
@@ -32,6 +32,7 @@ import sys
 import time
 
 from .chat import ChatSession, extract_targets, looks_like_scan
+from .llm_profiles import cycle_effort, ordered_efforts
 from .model_registry import ModelRegistry, ModelServer
 from .models_gateway import RouteRequest, normalize_effort
 from .search_tools import (WorkspaceError, edit_file, glob_search, grep_search, read_file,
@@ -51,7 +52,7 @@ TUI_HELP = """Commands (ctrl+p opens the palette):
   /connect <url> [name] [--api-key K]   connect any AI server (Colab tunnel/Ollama/LM Studio/cloud)
   /servers                              probe all model servers in parallel
   /models [name]                        list + pin preferred server (failover still applies)
-  /effort [off|low|medium|high|xhigh|max]  reasoning effort (server default xhigh)
+  /effort [off|low|medium|high|xhigh|max]  reasoning effort (default: max the model provides; ctrl+t / ctrl+shift+up/down cycles)
   /websearch <query> · /webfetch <url> [markdown|text|html]
   /grep <pattern> [path] · /glob <pattern> · /read <path> · /write <path> <text> · /edit <path> <old> => <new>
   /bash <command>  (or !command; requires permission auto/full; root/destructive commands blocked)
@@ -63,7 +64,7 @@ COMMANDS = [
     ("/connect", "Connect an AI server (Colab/local/cloud)"),
     ("/servers", "Probe all model servers"),
     ("/models", "List / pin model server"),
-    ("/effort", "Set reasoning effort (off/low/medium/high/xhigh)"),
+    ("/effort", "Set reasoning effort (off/low/medium/high/xhigh/max)"),
     ("/disconnect", "Remove a saved server"),
     ("/websearch", "Search the web"),
     ("/webfetch", "Fetch a URL as markdown/text/html"),
@@ -294,9 +295,26 @@ class TUI:
                 return p.name
         return "mock"
 
+    def effective_effort(self) -> str:
+        """Effort actually used: explicit override > picked > strongest model tier."""
+        override = getattr(self.ctx.router, "effort_override", "") or ""
+        if override:
+            return override
+        if self.effort:
+            return self.effort
+        resolver = getattr(self.ctx.router, "best_available_effort", None)
+        if callable(resolver):
+            try:
+                best = resolver() or ""
+            except Exception:
+                best = ""
+            if best:
+                return best
+        return "auto"
+
     def box_status(self) -> str:
         spin = " ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self._spinner % 10] if self._busy else ""
-        effort = getattr(self.ctx.router, "effort_override", "") or self.effort or "auto"
+        effort = self.effective_effort()
         return f"{self.agent} {self.permission} · {self.model_label()} {self.provider_label()} · {effort}{spin}"
 
     def efforts(self) -> list[str]:
@@ -304,8 +322,23 @@ class TUI:
         for name in ([self.provider_label()] + [p.name for p in self.ctx.router.providers]):
             c = health.get(name)
             if c and c.efforts:
-                return list(c.efforts)
-        return ["off", "low", "medium", "high", "xhigh"]
+                return ordered_efforts(c.efforts)
+        return ordered_efforts([])
+
+    def _cycle_effort(self, step: int = 1) -> str:
+        """Cycle reasoning effort for the main agent and every sub-agent at once."""
+        opts = self.efforts()
+        cur = getattr(self.ctx.router, "effort_override", "") or self.effective_effort()
+        if cur not in opts:
+            cur = opts[-1] if step < 0 else opts[0]
+        nxt = cycle_effort(cur, opts, step=step)
+        self.ctx.router.effort_override = nxt
+        try:
+            self.session.ctx.router.effort_override = nxt
+        except Exception:
+            pass
+        self.effort = nxt
+        return nxt
 
     # -- slash commands ------------------------------------------------------
     async def cmd_connect(self, args: list[str], opts: dict) -> str:
@@ -328,12 +361,15 @@ class TUI:
         health = await self.ctx.router.refresh_health()
         c = health.get(name)
         if c and c.reachable:
-            if c.model:
-                srv.model = c.model
+            from .llm_profiles import best_effort
+            best = best_effort(c.efforts) if c.efforts else ""
+            if c.model or best:
+                srv.model = c.model or srv.model
+                srv.effort = best
                 self.registry.add(srv)
             return (f"Connected {name} → {url}\nmodel={c.model or '-'} context={c.context_window} "
                     f"vision={'yes' if c.vision else 'no'} effort={','.join(c.efforts) or '-'} "
-                    f"latency={c.latency_ms}ms")
+                    f"default_effort={best or 'provider default'} latency={c.latency_ms}ms")
         return (f"Saved {name} → {url}, probe failed: {(c.error if c else 'no result')[:200]}\n"
                 f"(Colab tunnels expire when the runtime stops — paste the fresh URL and /connect again.)")
 
@@ -497,16 +533,22 @@ class TUI:
         if cmd in ("/grep", "/glob", "/read", "/write", "/edit"):
             return await self._code_tool(cmd[1:], rest)
         if cmd == "/effort":
+            from .llm_profiles import EFFORT_LEVELS
             if not args:
-                cur = getattr(self.ctx.router, "effort_override", "") or "server default (xhigh)"
-                return (f"Reasoning effort: {cur}\nAccepted: {', '.join(self.efforts())}\n"
-                        f"Usage: /effort <off|low|medium|high|xhigh|max>")
+                cur = getattr(self.ctx.router, "effort_override", "") or "auto (per-model max)"
+                return (f"Reasoning effort: {cur}\nAccepted: {', '.join(EFFORT_LEVELS)}\n"
+                        f"Usage: /effort <off|low|medium|high|xhigh|max>  "
+                        f"(ctrl+t or ctrl+shift+up/down cycles)")
             e = normalize_effort(args[0])
-            if e not in ("off", "low", "medium", "high", "xhigh"):
+            if e not in EFFORT_LEVELS:
                 return "Usage: /effort <off|low|medium|high|xhigh|max>"
             self.ctx.router.effort_override = e
+            try:
+                self.session.ctx.router.effort_override = e
+            except Exception:
+                pass
             self.effort = e
-            return f"Reasoning effort set to {e} (applies to chat, web planner and analyst calls)"
+            return f"Reasoning effort set to {e} (applies to chat, planner and all sub-agents)"
         if cmd == "/compact":
             return await self.session.compact(force=True)
         if cmd == "/sessions":
@@ -517,7 +559,7 @@ class TUI:
         if cmd == "/session":
             return (f"Session: {self.session.session_id or '(saved after first message)'}\n"
                     f"Messages: {len(self.session.history)} · Permission: {self.permission} · "
-                    f"Effort: {getattr(self.ctx.router, 'effort_override', '') or 'server default'}\n"
+                    f"Effort: {self.effective_effort()}\n"
                     f"Last assessment: {self.session.last_assessment_id or '(none)'}")
         if cmd in ("/todo", "/todos"):
             if not args:
@@ -701,10 +743,11 @@ class TUI:
                 self._sync_title()
                 self._agent_block(reply, self._meta(time.monotonic() - t0))
                 return
-            # general chat: compact long history first, then stream
-            if self.session.should_compact():
+            # general chat: auto-compact at 85% context, then stream using the
+            # full history the model's context window can hold.
+            if self.session.should_compact(extra_text=SYSTEM_PROMPT):
                 await self.session.compact(force=False)
-            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.session.history[-10:]
+            messages = self.session.build_context_messages(SYSTEM_PROMPT)
             chunks: list[str] = []
             live_idx = len(self.messages)
             self._append("   ")
@@ -933,12 +976,22 @@ class TUI:
             self.agent = "Plan" if self.agent == "Build" else "Build"
             invalidate()
 
+        def cycle_effort_key(step: int):
+            def _handler(event):
+                nxt = self._cycle_effort(step)
+                self._append(f"● effort → {nxt} (main + all sub-agents)")
+                invalidate()
+            return _handler
+
         @kb.add("c-t")
         def _(event):
-            opts = self.efforts()
-            cur = self.effort or opts[-1]
-            self.effort = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
-            invalidate()
+            cycle_effort_key(1)(event)
+
+        # Ctrl+Shift+Up/Down: cycle effort for main agent + every sub-agent.
+        kb.add("c-s-up")(cycle_effort_key(1))
+        kb.add("c-s-down")(cycle_effort_key(-1))
+        kb.add("c-s-right")(cycle_effort_key(1))
+        kb.add("c-s-left")(cycle_effort_key(-1))
 
         @kb.add("f2")
         def _(event):

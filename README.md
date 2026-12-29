@@ -8,7 +8,7 @@ Python agent with a browser GUI, SQLite state, native Linux sandboxing and gover
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/platform-Linux-informational.svg)](#-cross-distro-support)
-[![Tests](https://img.shields.io/badge/offline%20tests-516%20passing-brightgreen.svg)](#-testing--benchmarks)
+[![Tests](https://img.shields.io/badge/offline%20tests-528%20passing-brightgreen.svg)](#-testing--benchmarks)
 [![No Docker](https://img.shields.io/badge/docker-not%20required-success.svg)](#-native-sandbox-no-docker)
 [![Red Blue Purple](https://img.shields.io/badge/red%20%2B%20blue%20%2B%20purple-unified-purple.svg)](#-what-it-does)
 
@@ -47,6 +47,9 @@ Python agent with a browser GUI, SQLite state, native Linux sandboxing and gover
 - **Red + Blue + Purple in one graph** — web/server/host/source assessments feed auto Sigma rules, purple simulations and coverage; blue alerts/detections share the same SQLite asset graph and raise red priority.
 - **Blue-team / SOC stack** — pluggable telemetry pipeline (checkpoints, backpressure, retries, dead letters, health/lag), 30+ source parsers, Sigma detection engine + baselines + correlation + threat-intel + confidence fusion, 20 AI-agent behaviour rules (MITRE ATLAS), incidents/cases/SLA, CMDB, scheduled workflows, decoys/honeytokens.
 - **Governed response** — deterministic SAFE/CAUTION/DESTRUCTIVE tiers, shadow-mode default with time-boxed promotion, approvals, rollback, verification, kill switch, append-only hash-chained audit ledger.
+- **Auto-max reasoning effort** — every attached model (Google Colab tunnel, cloud API, local server or LLM profile) defaults to the strongest effort tier it advertises (`max > xhigh > high > medium > low > off`); change it live with **Ctrl+Shift+E** (GUI) or **Ctrl+Shift+Up/Down** (TUI) for the main agent **and every sub-agent**.
+- **85% context auto-compaction for every agent** — the main chat, chief/unified/defender planners, web/recon sub-agents and nested sub-agents share one context budget; at 85% of the model's advertised window older turns are summarized/shrunk deterministically (and chat history is compacted with a disk checkpoint). Full usable context is used by default.
+- **Rich chat composer** — 📎 attach or drag & drop files (text files are inlined for the model, binaries saved under `data/uploads/`); while the agent is working you can **1) queue** your next message, **2) send now by interrupting** the current turn, or **3) edit / delete** the message.
 - **Local-first & portable** — stdlib Python 3.11+, SQLite WAL, no PostgreSQL / Docker / GPU / mandatory external service. Runs on Kali, Debian, Ubuntu, Arch, Fedora, openSUSE, Alpine, Mint, Parrot, …
 
 ---
@@ -364,7 +367,7 @@ ARTEX-style named provider configurations for cloud APIs and local servers — s
 | **⇣ Fetch models** | Calls format’s model-list endpoint and returns ids + context/output limits |
 | **⚡ Test connection** | Real minimal completion using profile streaming/thinking/effort/max-token settings; shows latency, model and actual reply |
 | **Base URL / proxy / API key** | Empty = format default; explicit paths preserved; proxy credentials masked |
-| **Reasoning effort / thinking** | `off|low|medium|high|xhigh` (alias `max`); Anthropic `thinking`; mapped to `reasoning_effort`/`reasoning.effort`/`output_config.effort` |
+| **Reasoning effort / thinking** | `off|low|medium|high|xhigh|max` (mid→medium alias); empty = **auto**: the router sends the strongest tier the model advertises (`max > xhigh > high > medium > low > off`) and clamps a global selection to the model's supported tiers; Anthropic `thinking`; mapped to `reasoning_effort`/`reasoning.effort`/`output_config.effort`; profile effort now propagates to the provider |
 | **Max output tokens / field** | Per-reply cap; `max_tokens` or `max_completion_tokens` (OpenAI reasoning models) |
 | **Streaming / timeout / context K** | SSE on/off, per-request timeout (`0` inherit, `-1` none), local context window in K (0 = auto) |
 | **Priority / exclude / active** | Failover pool: active, then priority high→low. Hard failures cool down immediately; transient after 3 in a row; cooldowns 60s → 5min → 30min; **Recover now** / **Reset all breakers** |
@@ -407,7 +410,7 @@ TOKEN_HARBOR_BASE_URL=https://tokenharbor.ai/v1
 TOKEN_HARBOR_API_KEY=...                 # primary key
 TOKEN_HARBOR_API_KEY_FALLBACK=...        # optional/second key, retried on 401/402/403/429
 TOKEN_HARBOR_MODEL=deepseek-v4.1-flash:free
-TOKEN_HARBOR_EFFORT=xhigh                # low | medium | high | xhigh (alias: max) | off
+TOKEN_HARBOR_EFFORT=                     # empty = auto-max the model advertises; or low|medium|high|xhigh|max|off
 TOKEN_HARBOR_API_KEY_2=...               # optional extra fallback
 ```
 
@@ -444,6 +447,9 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 - Give a task normally (`find vulnerabilities or bugs for https://your-lab-site`). The agent explains what it is doing, runs the swarm and talks to you about what it found; after a scan clickable follow-ups appear (**Explain the top finding**, **How do I exploit it? (authorized lab)**, **How do I fix it?**, **Give me the report**).
 - Keep asking normal follow-ups — the model receives conversation history **plus stored evidence-backed findings** and can call tools itself: `get_findings`, `get_report`, `run_assessment` (authorized scope only), `http_probe` (scoped exploit/verification requests), `websearch`/`webfetch`, workspace `read/write/edit_file`, and `run_shell` (permission-gated). Offline mock provider still answers follow-ups deterministically from stored findings.
 - **Conversations are independent** — switch/new conversation while another turn runs; the turn continues in the background and its pending card re-attaches; running conversations show **● working…**; each conversation has its own job/queue.
+- **Attachments (📎 / drag & drop / paste)** — attach up to 8 files (8 MB each, 20 MB total) from the composer, drag & drop onto the chat, or paste from the clipboard. Files are stored under `data/uploads/`; text-like files (`.txt`, `.md`, `.py`, `.js`, `.json`, `.csv`, `.log`, `.sh`, `.html`, `.css`, `.sql`, configs, …) are inlined into the prompt (capped at 24k chars/file, 60k total) and binaries are referenced by name/path.
+- **Send while the agent is working — 3 choices** — press Enter/↑ during a running turn and a dialog offers: **1) Send after the agent finishes** (queued, with a queued-message bar to edit ✎ or delete ✕ before it is sent), **2) Send right now** (interrupts the current reasoning/tool turn via `POST /api/chat/cancel` and sends immediately), **3) Edit / Delete** the pending message (move it back to the input or discard it).
+- **Effort shortcut** — **Ctrl+Shift+E** (or Ctrl+Shift+↑/↓/←/→) cycles the reasoning effort for the main agent and all sub-agents from anywhere in the GUI; the header Effort selector and `/effort` do the same. The TUI uses **Ctrl+Shift+Up/Down** (and Ctrl+T).
 - **Clean markdown output** — assistant replies render GFM tables, headings, nested/task lists, blockquotes, horizontal rules, links/images and fenced code blocks with Copy button. All model/page text HTML-escaped and links restricted to safe schemes (`http(s)`, `mailto`, `#`, relative).
 - **Transparent agent activity (collapsible + / −)** — every step listed compactly: 🧠 Reasoning, 🔧 Tool call, 📤 Tool result, ⚙ actions/events (compaction, tool discovery/install plans, scan stages, swarm events, errors). Everything starts collapsed; expansion state kept while streaming; same transparency wired through planner/analyst/summary reasoning and job API `activity`.
 - **Specialist sub-agent swarm** (bounded asyncio `swarm.py` + DAG `orchestrator.py`):
@@ -465,8 +471,9 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 - **Truncation & malformed tool calls** — `finish_reason` is parsed for OpenAI-compatible, Anthropic and Responses formats; `length` responses are labelled as cut off, empty reasoning-only replies are reported, and truncated/invalid tool-call arguments are returned to the model as an error (the tool is never executed with silently empty arguments). Tool-call IDs are normalised so providers that omit `id` still work.
 - **Streaming guard** — SSE streams (`chat_stream`, TUI) now have an idle timeout (provider timeout) and an overall deadline; a stalled stream raises a clear `stream stalled/interrupted` error instead of hanging forever or returning partial text silently.
 - **WebUI job watchdog** — one chat job is hard-stopped after `AGENTIC_KALI_CHAT_JOB_TIMEOUT` (default **900 s**), releases the per-session lock and reports a timeout error, so a stuck turn can never wedge a conversation.
-- **Knobs** (`.env`): `AGENTIC_KALI_CHAT_MAX_ROUNDS`, `AGENTIC_KALI_CHAT_CALL_TIMEOUT`, `AGENTIC_KALI_CHAT_WALL_CLOCK`, `AGENTIC_KALI_CHAT_JOB_TIMEOUT`, `AGENTIC_KALI_CHAT_MAX_TOKENS` (default 4096).
-- Covered by `tests/test_chat_resilience.py` (tool rounds past 5, forced wrap-up, budget notice, explicit error vs offline, truncated args, ID normalisation, timeout, finish_reason parsing, stream stall, job watchdog).
+- **Auto-compaction at 85% context (all agents)** — every LLM call through `ModelRouter` estimates prompt tokens (messages + tool schemas) against the active model's advertised `context_window` (fallback `AGENTIC_KALI_CONTEXT_FALLBACK_TOKENS`, default 128000 when a model reports none). At ≥ 85% (`AGENTIC_KALI_CONTEXT_COMPACT_THRESHOLD`) older messages are summarized and the prompt is shrunk deterministically — covering the main chat, chief/unified/defender planners, web/recon sub-agents and any nested sub-agents. Chat also compacts its persisted history with an on-disk checkpoint and now sends the full history the model's window can hold (no fixed 16-message cut). Disable with `AGENTIC_KALI_CONTEXT_AUTO_COMPACT=0`.
+- **Knobs** (`.env`): `AGENTIC_KALI_CHAT_MAX_ROUNDS`, `AGENTIC_KALI_CHAT_CALL_TIMEOUT`, `AGENTIC_KALI_CHAT_WALL_CLOCK`, `AGENTIC_KALI_CHAT_JOB_TIMEOUT`, `AGENTIC_KALI_CHAT_MAX_TOKENS` (default 4096), `AGENTIC_KALI_CONTEXT_COMPACT_THRESHOLD` (0.85), `AGENTIC_KALI_CONTEXT_AUTO_COMPACT` (1), `AGENTIC_KALI_CONTEXT_FALLBACK_TOKENS` (128000).
+- Covered by `tests/test_chat_resilience.py` (tool rounds past 5, forced wrap-up, budget notice, explicit error vs offline, truncated args, ID normalisation, timeout, finish_reason parsing, stream stall, job watchdog) and `tests/test_effort_and_context.py` (auto-max effort for Colab/API tiers, profile effort propagation, 85% router compaction, tool-call pair safety, ChatSession 85% compaction/full history, WebUI cancel + attachment persistence).
 
 </details>
 
@@ -480,7 +487,7 @@ The chat persona is a **senior cybersecurity specialist with 20+ years of red-te
 | `/connect <url> [name] [--api-key KEY]` | Connect a Colab tunnel/Ollama/LM Studio/OpenAI-compatible server; probes `/v1/models` + `/props`, saves 0600, key hidden in history, pins preferred |
 | `/disconnect <name>` | Remove manually connected server |
 | `/models [name]` (`/model`, `/servers`) | Probe servers (model, context, vision, effort tiers, latency); with name pins preferred |
-| `/effort <off\|low\|medium\|high\|xhigh\|max>` | Reasoning effort (`xhigh` = max; `max` alias) |
+| `/effort <off\|low\|medium\|high\|xhigh\|max>` | Reasoning effort for the main agent + all sub-agents (default = strongest tier the model advertises; `max` is a first-class tier; `mid`→`medium`) |
 | `/thinking <on\|off>` | Toggle model thinking/reasoning |
 | `/permission <ask\|auto\|full>` | Permission ladder (scope confirmation always required for new targets) |
 | `/searchproviders`, `/searchprovider <id\|random\|false>` | OpenCode websearch provider list / selection |
@@ -576,6 +583,7 @@ Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALL
 `AGENTIC_KALI_LLM_PLANNER`, `AGENTIC_KALI_LLM_PLANNER_TIMEOUT`, `AGENTIC_KALI_LLM_PLANNER_MAX_INTENTS`,
 `AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS`, `AGENTIC_KALI_CHAT_MAX_ROUNDS`, `AGENTIC_KALI_CHAT_CALL_TIMEOUT`,
 `AGENTIC_KALI_CHAT_WALL_CLOCK`, `AGENTIC_KALI_CHAT_JOB_TIMEOUT`, `AGENTIC_KALI_CHAT_MAX_TOKENS`,
+`AGENTIC_KALI_CONTEXT_COMPACT_THRESHOLD`, `AGENTIC_KALI_CONTEXT_AUTO_COMPACT`, `AGENTIC_KALI_CONTEXT_FALLBACK_TOKENS`,
 `AGENTIC_KALI_SANDBOX_BACKEND`, `AGENTIC_KALI_TOOL_MANIFEST_OVERRIDE`.
 
 </details>
@@ -595,6 +603,7 @@ Useful `.env` knobs (all documented in `.env.example`): `AGENTIC_KALI_MAX_PARALL
 | `GET /api/findings/<id>/evidence`, `GET /findings/<id>/evidence` | Evidence replay JSON / human-readable HTML page |
 | `POST /api/findings/<id>/retest` | Replay the bound proof and update lifecycle |
 | `GET /api/approvals`, `POST /api/approvals/decide` | HITL approval queue and decisions |
+| `POST /api/chat`, `POST /api/chat/cancel` | Start a chat turn (accepts `attachments: [{name, type, data(base64)}]`, max 8 files / 8 MB each / 20 MB total, stored under `data/uploads/`) and interrupt a running turn (job_id or session_id) |
 | `GET /api/tools/portable`, `POST /api/tools/install\|verify\|remove` | Portable tool manager (install requires `approved: true`) |
 | `GET /api/tools/capabilities`, `GET /api/tools/package-search?q=`, `POST /api/tools/resolve` | Capability map, read-only package search, 5-rung ladder |
 | `GET /api/extensions`, `POST /api/memory`, `POST /api/memory/compact` | Skills/MCP/plugins/memory |
@@ -688,7 +697,7 @@ Optional: LangGraph mirror (`langgraph_adapter.py`) if installed; the authoritat
 ## ✅ Testing & benchmarks
 
 ```bash
-python3 -m pytest tests -q                 # full offline suite: 516 tests, ~95 s
+python3 -m pytest tests -q                 # full offline suite: 528 tests, ~95 s
 python3 scripts/benchmark_swarm.py         # scheduler parallelism + fault isolation
 python3 scripts/generate_defense_coverage.py   # rerun every purple simulation -> docs/DEFENSE_COVERAGE.md
 python3 scripts/generate_atlas_coverage.py     # rerun behaviour simulations -> docs/ATLAS_COVERAGE.md
