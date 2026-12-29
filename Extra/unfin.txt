@@ -11,3 +11,6 @@ double check for any possible bugs or issues before finally done.
 before update github repo , update README.md first , then put ( only copy not move ) Extra folder to /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory .  if Extra folder already there , then remove Extra folder from /home/kali/Documents/Project_Security/kali-cyber-agentic/ directory  and then copy it again. copy Test.txt too in Extra folder but replace API key with xxxxxxxxxxxxxxxxxxxxxxx
 then update github repo. 
 but ask final permission from user first 
+
+also while updating or uploading to github , don't upload api keys that has been used anywhere . also secrets and personal informations. 
+double check for any bugs or possible issues  before final. 

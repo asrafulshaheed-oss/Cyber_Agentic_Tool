@@ -410,3 +410,35 @@ def test_attachment_augmented_text_inlines_text_and_notes_binary(tmp_path):
             raise AssertionError("expected ValueError")
         except ValueError:
             pass
+
+
+def test_should_compact_uses_85pct_of_advertised_window_not_char_fallback(tmp_path, monkeypatch):
+    """Regression: a 229k-token model must not be compacted at the 16k-char
+    (~4k-token) fallback; the char fallback applies only when no window is known."""
+    from agentic_kali.chat import ChatSession
+    from agentic_kali.config import Settings
+    from agentic_kali.security import Scope
+    from agentic_kali.cli import build_runtime
+
+    monkeypatch.setenv("AGENTIC_KALI_OFFLINE", "1")
+    monkeypatch.setenv("AGENTIC_KALI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTIC_KALI_DB", str(tmp_path / "ctx2.db"))
+    monkeypatch.setenv("AGENTIC_KALI_WORKSPACE", str(tmp_path))
+    ctx = build_runtime(Settings(project_root=tmp_path), Scope(allow_localhost=True))
+
+    async def main():
+        router = _FakeRouter(window=229376)
+        ctx.router = router
+        s = ChatSession(ctx, emit=lambda *a: None)
+        s.history = []
+        for i in range(6):
+            s.history.append({"role": "user", "content": f"u{i} " + "x" * 4000})
+            s.history.append({"role": "assistant", "content": f"a{i} " + "y" * 4000})
+        assert s.history_chars() > 16000          # far above the legacy char fallback
+        assert s.history_tokens() < int(229376 * 0.85)
+        assert not s.should_compact()             # must not compact at ~4k tokens
+        # Unknown window (model advertises none) -> conservative char fallback applies.
+        router._health["fake"].context_window = 0
+        assert s._advertised_context_window() == 0
+        assert s.should_compact()
+    asyncio.run(main())

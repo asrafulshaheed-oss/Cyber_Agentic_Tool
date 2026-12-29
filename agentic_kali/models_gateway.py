@@ -643,7 +643,8 @@ class OpenAICompatProvider(Provider):
 
     # -- non-streaming chat ------------------------------------------------
     async def chat(self, messages, *, temperature=0.2, max_tokens=1024,
-                   effort: str | None = None, tools=None, tool_choice=None, **kw) -> ChatResult:
+                   effort: str | None = None, tools=None, tool_choice=None,
+                   timeout: float | None = None, **kw) -> ChatResult:
         t0 = time.monotonic()
         model = await self._resolve_model()
         if self.wire_format == "anthropic":
@@ -656,8 +657,13 @@ class OpenAICompatProvider(Provider):
             body = self._body(messages, temperature=temperature, max_tokens=self._cap(max_tokens) or max_tokens,
                               effort=effort, tools=tools, tool_choice=tool_choice)
         body["model"] = model
+        # Per-request timeout override: lets the caller's call budget (e.g. the
+        # chat tool loop's chat_call_timeout) bound the transport too, instead of
+        # the shorter model_timeout cutting a slow reasoning call and triggering
+        # an unexpected provider failover.
+        req_timeout = float(timeout) if timeout and float(timeout) > 0 else self.timeout
         resp = await self._call(lambda: self._with_key_retry(
-            lambda h: _http("POST", self._endpoint(), body, h, self.timeout, self.proxy)))
+            lambda h: _http("POST", self._endpoint(), body, h, req_timeout, self.proxy)))
         latency = round((time.monotonic() - t0) * 1000, 1)
         if self.wire_format == "anthropic":
             return self._parse_anthropic(resp, model, latency)
@@ -771,7 +777,8 @@ class OpenAICompatProvider(Provider):
 
     async def _stream_with_fallback(self, body: dict, parse_event, *,
                                     idle_timeout: float | None = None,
-                                    total_timeout: float | None = None):
+                                    total_timeout: float | None = None,
+                                    socket_timeout: float | None = None):
         keys = self._keys()
         start = min(self._active_key_idx, len(keys) - 1)
         order = list(range(start, len(keys))) + list(range(0, start))
@@ -783,6 +790,8 @@ class OpenAICompatProvider(Provider):
         idle = float(idle_timeout if idle_timeout is not None else self.timeout)
         total = float(total_timeout if total_timeout is not None
                       else max(60.0, idle * 4.0))
+        sock_timeout = (float(socket_timeout)
+                        if socket_timeout and float(socket_timeout) > 0 else self.timeout)
         for idx in order:
             queue: asyncio.Queue = asyncio.Queue()
 
@@ -791,7 +800,7 @@ class OpenAICompatProvider(Provider):
                     data = json.dumps(body).encode()
                     req = Request(self._endpoint(), data=data, method="POST",
                                   headers={"Content-Type": "application/json", **self._headers(key)})
-                    with _open(req, self.timeout, self.proxy) as r:
+                    with _open(req, sock_timeout, self.proxy) as r:
                         for raw in r:
                             line = raw.decode(errors="replace").strip()
                             if not line.startswith("data:"):
@@ -879,7 +888,7 @@ class OpenAICompatProvider(Provider):
         raise last_err or RuntimeError("all providers failed (stream)")
 
     async def chat_stream(self, messages, *, temperature=0.2, max_tokens=1024,
-                          effort: str | None = None, **kw):
+                          effort: str | None = None, timeout: float | None = None, **kw):
         """SSE streaming with key fallback before the first token."""
         model = await self._resolve_model()
         if self.wire_format == "anthropic":
@@ -896,7 +905,8 @@ class OpenAICompatProvider(Provider):
                               effort=effort, stream=True)
             parse = self._openai_event_text
         body["model"] = model
-        async for chunk in self._stream_with_fallback(body, parse):
+        async for chunk in self._stream_with_fallback(
+                body, parse, idle_timeout=timeout, socket_timeout=timeout):
             yield chunk
 
 

@@ -105,11 +105,16 @@ class Settings:
         self.llm_planner_max_tokens = max(256, env_int("AGENTIC_KALI_LLM_PLANNER_MAX_TOKENS", 3000))
         # Conversational tool-calling loop (chat.py): round/time budgets so long tasks
         # keep working instead of silently stopping, and no single call can hang forever.
-        self.chat_max_rounds = max(1, env_int("AGENTIC_KALI_CHAT_MAX_ROUNDS", 12))
+        # Long pentest/analysis tasks need many tool steps (a local model often
+        # issues one tool call per round): 40 rounds / 30 min per turn, with the
+        # WebUI watchdog above the wall clock + one wrap-up call.
+        self.chat_max_rounds = max(1, env_int("AGENTIC_KALI_CHAT_MAX_ROUNDS", 40))
         self.chat_call_timeout = max(5.0, env_float("AGENTIC_KALI_CHAT_CALL_TIMEOUT", 150.0))
-        self.chat_wall_clock = max(30.0, env_float("AGENTIC_KALI_CHAT_WALL_CLOCK", 600.0))
-        self.chat_job_timeout = max(30.0, env_float("AGENTIC_KALI_CHAT_JOB_TIMEOUT", 900.0))
-        self.chat_max_tokens = max(512, env_int("AGENTIC_KALI_CHAT_MAX_TOKENS", 4096))
+        self.chat_wall_clock = max(30.0, env_float("AGENTIC_KALI_CHAT_WALL_CLOCK", 1800.0))
+        self.chat_job_timeout = max(30.0, env_float("AGENTIC_KALI_CHAT_JOB_TIMEOUT", 2400.0))
+        # Reasoning tokens share this budget at xhigh/max effort — keep headroom
+        # so the visible answer is not cut off / empty.
+        self.chat_max_tokens = max(512, env_int("AGENTIC_KALI_CHAT_MAX_TOKENS", 8192))
         # Context-window management: auto-compact/summarize at 85% of the model's
         # advertised context window for every agent (planner, sub-agents, chat).
         self.context_compact_threshold = min(

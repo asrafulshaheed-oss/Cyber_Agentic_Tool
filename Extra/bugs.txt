@@ -1,4 +1,4 @@
 now I got another problem , for unknown reason, model get stuck . I don't know why . [Image #1] just like this image, I see llm 
   model sometimes gets stuck without giving proper response , also I observe, long task , some task model stuck , it shuts off , though I see proper 
-  connection already stablished . YOu need to find bugs and reason first , then tell me what are the root cause , then ask my permission again to fix , then 
-  again to update github repo , make it best read Extra/unfin.txt again .
+  connection already stablished . YOu need to find bugs and reason first , fix , then 
+   update github repo , make it best read Extra/unfin.txt again .

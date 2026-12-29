@@ -1,6 +1,6 @@
 # Implementation Status (latest round)
 
-Verified on Python 3.14.11 (Kali host), offline test suite **516 passed in ~95 s**. CI matrix:
+Verified on Python 3.14.11 (Kali host), offline test suite **537 passed in ~92 s**. CI matrix:
 Python 3.11 / 3.12 / 3.13. Docs describe only implemented + tested behavior; limitations are explicit.
 Final docs/benchmark pass: added the missing im.md/imi.md deliverables (ref architecture audit, defensive
 gap analysis, integration architecture, implementation roadmap/plan, blue/purple architecture, detection
@@ -189,6 +189,31 @@ as the final answer) and fixed with regression tests in `tests/test_chat_resilie
 - **Config**: `chat_max_rounds`, `chat_call_timeout`, `chat_wall_clock`, `chat_job_timeout`,
   `chat_max_tokens` in `config.py` + `.env.example`; README documents the behaviour.
 - Full offline suite: **516 passed** (~95 s).
+
+### Follow-up: long-task "stuck / shuts off" root causes (bugs.txt round 2)
+
+Live DB evidence (`~/Music/Cyber_Agentic_Tool`, 13:42–13:44 turn): usage 67–78 were exactly 12
+`chat` calls (the old 12-round cap), usage 79 was the forced wrap-up; the stored reply stopped
+mid-task ("What Remains Unverified"). usage 66 was a compaction LLM call (21.6 s, completion
+exactly 700 = truncated). Fixed and covered by `tests/test_chat_resilience.py` +
+`tests/test_effort_and_context.py`:
+
+- **Premature compaction** (`chat.py::should_compact`): the 16k-char `AGENTIC_KALI_COMPACT_CHARS`
+  fallback was ORed in even when the model advertised a window (server-1 reports 229,376 tokens),
+  compacting at ~1.8% of context. It now applies **only when the model advertises no window**;
+  advertised windows compact at the 85% token threshold. New
+  `_advertised_context_window()` separates advertised vs fallback.
+- **Budgets raised for long tasks**: `AGENTIC_KALI_CHAT_MAX_ROUNDS` 12→40,
+  `AGENTIC_KALI_CHAT_WALL_CLOCK` 600→1800 s, `AGENTIC_KALI_CHAT_JOB_TIMEOUT` 900→2400 s,
+  `AGENTIC_KALI_CHAT_MAX_TOKENS` 4096→8192 (reasoning tokens share the output budget).
+- **Transport timeout aligned with the call budget**: `OpenAICompatProvider.chat/chat_stream`
+  accept a per-request `timeout` (passed by the chat loop as `min(chat_call_timeout, remaining)`);
+  the transport no longer cuts a slow xhigh call at the shorter `model_timeout` (90 s) and
+  silently fails over.
+- **Failover surfaced**: `ChatSession._note_route` records a `Model failover` activity and the
+  reply ends with a note when a non-preferred provider answers or the model changes mid-turn.
+- **Compaction summary budget**: 700→1400 output tokens, stored summary cap 2200→4000 chars.
+- Full offline suite: **537 passed** (~92 s).
 
 ## Remaining gaps (honest)
 

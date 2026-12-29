@@ -388,3 +388,43 @@ def test_webui_job_timeout_releases_session_lock():
         assert not lock.locked()  # the session is usable again
 
     asyncio.run(main())
+
+
+def test_per_call_timeout_is_passed_to_provider_and_failover_is_surfaced(tmp_path, monkeypatch):
+    """The chat call budget must bound the HTTP transport too (not the shorter
+    model_timeout), and an answer from a non-preferred provider is never silent."""
+    async def main():
+        ctx = _ctx(tmp_path, monkeypatch)
+        ctx.settings.chat_call_timeout = 42.0
+        router = FakeRouter([ChatResult(text="answer from backup", provider="backup", model="m2",
+                                        finish_reason="stop")])
+        router.preferred = "server-1"
+        ctx.router = router
+        s = _session(ctx)
+        out = await s.handle("hello there")
+        assert "answer from backup" in out
+        assert router.calls[0]["kw"].get("timeout") == 42.0
+        assert "Model failover" in out and "server-1" in out and "backup" in out
+        ctx.store.close()
+    asyncio.run(main())
+
+
+def test_provider_chat_honours_per_request_timeout(monkeypatch):
+    import agentic_kali.models_gateway as MG
+
+    seen = {}
+
+    def fake_http(method, url, body, headers, timeout, proxy=""):
+        seen["timeout"] = timeout
+        return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {}}
+
+    monkeypatch.setattr(MG, "_http", fake_http)
+
+    async def main():
+        p = OpenAICompatProvider("x", "http://127.0.0.1:1/v1", api_key="k", model="m", timeout=90.0)
+        p._resolve_model = lambda: asyncio.sleep(0, result="m")  # no /models round-trip
+        r = await p.chat([{"role": "user", "content": "hi"}], timeout=150.0)
+        assert r.text == "ok" and seen["timeout"] == 150.0
+        await p.chat([{"role": "user", "content": "hi"}])
+        assert seen["timeout"] == 90.0  # falls back to the provider's own timeout
+    asyncio.run(main())

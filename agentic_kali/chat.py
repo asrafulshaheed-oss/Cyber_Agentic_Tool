@@ -327,8 +327,9 @@ class ChatSession:
     def history_chars(self) -> int:
         return sum(len(m.get("content", "")) for m in self.history)
 
-    def context_window(self) -> int:
-        """Context window of the preferred/active/healthy real model (0 = unknown)."""
+    def _advertised_context_window(self) -> int:
+        """Context window advertised by the preferred/active/healthy real model
+        (0 when the model reports none — do not confuse with the fallback)."""
         router = getattr(self.ctx, "router", None)
         if router is None:
             return 0
@@ -351,6 +352,13 @@ class ChatSession:
                 window = int(getattr(p, "context_window_hint", 0) or 0)
             if window > 0:
                 return window
+        return 0
+
+    def context_window(self) -> int:
+        """Usable context window: advertised window, else the configured fallback."""
+        window = self._advertised_context_window()
+        if window > 0:
+            return window
         return int(getattr(getattr(self.ctx, "settings", None), "context_fallback_tokens", 0) or 0)
 
     def context_threshold(self) -> float:
@@ -378,10 +386,13 @@ class ChatSession:
     def should_compact(self, extra_text: str = "") -> bool:
         if len(self.history) < 4:
             return False
-        window = self.context_window()
+        window = self._advertised_context_window()
         threshold = self.context_threshold()
-        if window > 0 and self.history_tokens(extra_text) >= int(window * threshold):
-            return True
+        if window > 0:
+            # Advertised window: compact only at the 85% token threshold (the
+            # model's real capacity — never the small char fallback).
+            return self.history_tokens(extra_text) >= int(window * threshold)
+        # Unknown window: conservative char-based fallback only.
         s = getattr(self.ctx, "settings", None)
         limit = int(getattr(s, "compact_chars", 16000) or 16000)
         return self.history_chars() > limit and len(self.history) > 8
@@ -589,10 +600,11 @@ class ChatSession:
             ]
             r = await asyncio.wait_for(
                 self.ctx.router.chat(prompt, req=RouteRequest(complexity="medium", purpose="compact"),
-                                     max_tokens=700, _no_compact=True),
+                                     max_tokens=1400, _no_compact=True,
+                                     timeout=self._chat_limits()[1]),
                 timeout=self._chat_limits()[1])
             if getattr(r, "provider", "") != "mock" and r.text.strip():
-                summary = r.text.strip()[:2200]
+                summary = r.text.strip()[:4000]
         except Exception:
             summary = ""
         if not summary:
@@ -1176,11 +1188,37 @@ class ChatSession:
 
     def _chat_limits(self) -> tuple[int, float, float, int]:
         s = getattr(self.ctx, "settings", None)
-        rounds = int(getattr(s, "chat_max_rounds", 12) or 12)
+        rounds = int(getattr(s, "chat_max_rounds", 40) or 40)
         call_timeout = float(getattr(s, "chat_call_timeout", 150.0) or 150.0)
-        wall = float(getattr(s, "chat_wall_clock", 600.0) or 600.0)
-        max_tokens = int(getattr(s, "chat_max_tokens", 4096) or 4096)
+        wall = float(getattr(s, "chat_wall_clock", 1800.0) or 1800.0)
+        max_tokens = int(getattr(s, "chat_max_tokens", 8192) or 8192)
         return max(1, rounds), max(0.5, call_timeout), max(5.0, wall), max(512, max_tokens)
+
+    def _note_route(self, result) -> None:
+        """Surface provider failover: the Models page can say 'connected' while
+        a call is actually answered by another provider (silent model switch)."""
+        used = str(getattr(result, "provider", "") or "")
+        if not used or used == "mock":
+            return
+        notes = getattr(self, "_turn_failover", None)
+        if notes is None:
+            return
+        router = getattr(self.ctx, "router", None)
+        preferred = str(getattr(router, "preferred", "") or
+                        getattr(router, "active_profile", "") or "")
+        first = str(getattr(self, "_turn_provider", "") or "")
+        if not first:
+            self._turn_provider = used
+            if preferred and used != preferred:
+                msg = (f"Model failover: '{preferred}' did not answer — this reply is "
+                       f"from '{used}'.")
+                notes.append(msg)
+                self.activity("action", "Model failover", msg)
+        elif used != first:
+            msg = f"Model switched mid-task: '{first}' → '{used}'."
+            if msg not in notes:
+                notes.append(msg)
+                self.activity("action", "Model failover", msg)
 
     def _real_model_configured(self) -> bool:
         provs = getattr(getattr(self.ctx, "router", None), "providers", []) or []
@@ -1221,15 +1259,15 @@ class ChatSession:
                 if remaining <= 1.0:
                     stop_reason = "time"
                     break
+                limit = min(call_timeout, max(1.0, remaining))
                 try:
                     r = await asyncio.wait_for(
                         self.ctx.router.chat(
                             messages, tools=tools, tool_choice="auto",
                             req=RouteRequest(complexity="medium", purpose="chat"),
-                            max_tokens=max_tokens),
-                        timeout=min(call_timeout, max(1.0, remaining)))
+                            max_tokens=max_tokens, timeout=limit),
+                        timeout=limit)
                 except asyncio.TimeoutError:
-                    limit = min(call_timeout, remaining)
                     self.activity("error", "Chat model timeout", f"no reply within {limit:.1f}s")
                     if last_text:
                         return (last_text + f"\n\n_(Model timed out after {limit:.1f}s — "
@@ -1246,6 +1284,7 @@ class ChatSession:
                         self.activity("error", "Chat model unavailable", detail)
                         return self._model_error_reply(detail)
                     return None
+                self._note_route(r)
                 rsn = str(getattr(r, "reasoning", "") or "").strip()
                 if rsn:
                     self.activity("reasoning", "Reasoning", rsn)
@@ -1334,14 +1373,16 @@ class ChatSession:
             self.activity("action", "Wrapping up",
                           f"Tool budget reached ({stop_reason}); requesting a final answer without tools.")
             remaining = max(5.0, deadline - time.monotonic())
+            wrap_limit = min(call_timeout, remaining)
             try:
                 r = await asyncio.wait_for(
                     self.ctx.router.chat(
                         wrap, tools=None, tool_choice=None,
                         req=RouteRequest(complexity="medium", purpose="chat"),
-                        max_tokens=max_tokens),
-                    timeout=min(call_timeout, remaining))
+                        max_tokens=max_tokens, timeout=wrap_limit),
+                    timeout=wrap_limit)
                 if getattr(r, "provider", "") != "mock":
+                    self._note_route(r)
                     rsn = str(getattr(r, "reasoning", "") or "").strip()
                     if rsn:
                         self.activity("reasoning", "Reasoning", rsn)
@@ -1457,9 +1498,13 @@ class ChatSession:
         text = _redact_command_secrets(raw)
         self._in_handle = True
         self._history_compacted_this_turn = False
+        self._turn_provider = ""
+        self._turn_failover = []
         try:
             self.history.append({"role": "user", "content": text})
             reply = await self._handle(raw)
+            if self._turn_failover:
+                reply = (reply or "") + "\n\n_(" + " ".join(self._turn_failover) + ")_"
             self.history.append({"role": "assistant", "content": reply})
             if self.store and text:
                 try:
