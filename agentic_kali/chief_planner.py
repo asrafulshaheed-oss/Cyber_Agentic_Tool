@@ -354,8 +354,10 @@ class ChiefPlanner:
     """LLM-backed intent proposer with deterministic validation + fallback."""
 
     def __init__(self, router=None, *, scope_manager=None, mode: str = "auto",
-                 timeout: float = 20.0, max_intents: int = 6, max_tokens: int = 3000):
+                 timeout: float = 20.0, max_intents: int = 6, max_tokens: int = 3000,
+                 ctx=None):
         self.router = router
+        self.ctx = ctx
         self.scope_manager = scope_manager
         self.mode = (mode or "auto").strip().lower()   # auto | on | off
         self.timeout = max(1.0, float(timeout or 20.0))
@@ -373,10 +375,19 @@ class ChiefPlanner:
         mi = int(getattr(s, "llm_planner_max_intents", 6) or 6)
         mt = int(getattr(s, "llm_planner_max_tokens", 3000) or 3000)
         return cls(getattr(ctx, "router", None), scope_manager=getattr(ctx, "scope_manager", None),
-                   mode=m, timeout=t, max_intents=mi, max_tokens=mt)
+                   mode=m, timeout=t, max_intents=mi, max_tokens=mt, ctx=ctx)
+
+    def _active_router(self):
+        # Resolve dynamically so a model switch (ctx.router replacement or pin)
+        # immediately applies to the cached planner too.
+        if self.ctx is not None:
+            current = getattr(self.ctx, "router", None)
+            if current is not None:
+                return current
+        return self.router
 
     async def _provider_ready(self) -> tuple[bool, str]:
-        return await provider_ready(self.router, self.timeout)
+        return await provider_ready(self._active_router(), self.timeout)
 
     def _fallback(self, deterministic: list[dict], reason: str) -> PlannerDecision:
         self.fallbacks += 1
@@ -402,8 +413,9 @@ class ChiefPlanner:
         self.calls += 1
         try:
             from .models_gateway import RouteRequest
+            router = self._active_router()
             res = await asyncio.wait_for(
-                self.router.chat(messages, req=RouteRequest(complexity="complex", purpose="plan"),
+                router.chat(messages, req=RouteRequest(complexity="complex", purpose="plan"),
                                  temperature=0.1, max_tokens=self.max_tokens),
                 timeout=self.timeout)
             text = str(getattr(res, "text", res) or "")

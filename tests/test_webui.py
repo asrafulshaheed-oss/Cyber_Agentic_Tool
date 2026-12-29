@@ -829,3 +829,70 @@ def test_gui_chat_attachments_and_busy_controls(gui_server):
     code, err = _req(base, "POST", "/api/chat", {
         "text": "bad", "attachments": [{"name": "bad.bin", "data": "!!!!"}]})
     assert code == 400
+
+
+def test_gui_model_change_auto_compacts_sessions_and_all_agents(gui_server):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    base, aid, tmp_path, _ = gui_server
+
+    class FakeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{
+                    "id": "New-Model", "context_length": 131072,
+                    "supported_parameters": ["reasoning_effort"],
+                    "reasoning": {"efforts": ["low", "mid", "high", "xhigh", "max"]}}]}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            else:
+                self.send_response(404); self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # Build a conversation with several turns (slash commands need no LLM).
+        code, res = _req(base, "POST", "/api/chat", {"text": "/help"})
+        job = _poll_job(base, res["job_id"])
+        assert job["status"] == "done"
+        sid = job["session_id"]
+        for _ in range(3):
+            code, res = _req(base, "POST", "/api/chat", {"session_id": sid, "text": "/help"})
+            job = _poll_job(base, res["job_id"])
+            assert job["status"] == "done"
+        code, detail = _req(base, "GET", "/api/sessions/" + sid)
+        before = len(detail["messages"])
+        assert before >= 6
+
+        # Switching/connecting a model triggers handoff compaction for all sessions.
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        code, conn = _req(base, "POST", "/api/models/connect",
+                          {"url": url, "name": "handoff-model", "api_key": "k"})
+        assert code == 200 and conn["ok"]
+        assert conn["handoff"]["applied"] is True
+        assert conn["handoff"]["to"]["provider"] == "handoff-model"
+        assert conn["handoff"]["to"]["model"] == "New-Model"
+        assert any(x["session_id"] == sid for x in conn["handoff"]["sessions"])
+        code, detail = _req(base, "GET", "/api/sessions/" + sid)
+        msgs = detail["messages"]
+        assert len(msgs) < before
+        assert "Model handoff summary" in msgs[0]["content"]
+
+        # Switching preferred back to mock also compacts + publishes a new brief.
+        code, pref = _req(base, "POST", "/api/models/prefer", {"name": "mock"})
+        assert code == 200 and pref["handoff"]["applied"] is True
+        assert pref["handoff"]["to"]["provider"] == "mock"
+        code, m = _req(base, "GET", "/api/models?force=1")
+        assert m["last_handoff"]["applied"] is True
+        assert m["last_handoff"]["to"]["provider"] == "mock"
+        code, detail = _req(base, "GET", "/api/sessions/" + sid)
+        assert "Model handoff summary" in detail["messages"][0]["content"]
+
+        # The same session keeps working after the switch (new model active).
+        code, res = _req(base, "POST", "/api/chat", {"session_id": sid, "text": "/help"})
+        job = _poll_job(base, res["job_id"])
+        assert job["status"] == "done" and "Talk normally" in job["reply"]
+    finally:
+        srv.shutdown()

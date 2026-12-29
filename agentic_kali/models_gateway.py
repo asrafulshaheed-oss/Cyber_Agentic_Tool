@@ -1112,6 +1112,59 @@ class ModelRouter:
         self.last_compaction: dict = {}
         self.compaction_log: list[dict] = []
         self.on_compact = None  # optional callback(info) for UI/audit events
+        # Model-change handoff brief injected into every LLM call (chat, planner,
+        # sub-agents, nested sub-agents) so the new model starts with the context.
+        self.handoff_brief: str = ""
+        self.handoff_meta: dict = {}
+
+    def model_identity(self) -> dict:
+        """Identity of the model this router will actually use next."""
+        names: list[str] = []
+        for name in (self.preferred, self.active_profile):
+            if name and name not in names:
+                names.append(name)
+        for p in self.providers:
+            if p.name != "mock" and p.name not in names:
+                names.append(p.name)
+        chosen = None
+        for name in names:
+            p = next((x for x in self.providers if x.name == name), None)
+            if p is None:
+                continue
+            if name in (self.preferred, self.active_profile):
+                chosen = p
+                break
+            caps = self._health.get(p.name) or getattr(p, "caps", None)
+            if not self._health or (caps is not None and caps.reachable):
+                chosen = p
+                break
+        if chosen is None:
+            chosen = next((p for p in self.providers if p.name != "mock"),
+                          self.providers[0] if self.providers else None)
+        if chosen is None:
+            return {"provider": "", "model": "", "base_url": ""}
+        caps = self._health.get(chosen.name) or getattr(chosen, "caps", None)
+        model = ((getattr(caps, "model", "") if caps is not None else "")
+                 or getattr(chosen, "model", "") or "")
+        return {"provider": chosen.name, "model": str(model),
+                "base_url": str(getattr(chosen, "base_url", "") or "")}
+
+    def _with_handoff(self, messages):
+        """Prepend/merge the model-change handoff brief into the prompt."""
+        brief = str(getattr(self, "handoff_brief", "") or "").strip()
+        if not brief:
+            return messages
+        msgs = list(messages or [])
+        marker = "[Model handoff brief"
+        if any(isinstance(m, dict) and marker in str(m.get("content") or "") for m in msgs):
+            return msgs
+        block = brief if marker in brief else marker + "]\n" + brief
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            first = dict(msgs[0])
+            first["content"] = block + "\n\n" + str(first.get("content") or "")
+            msgs[0] = first
+            return msgs
+        return [{"role": "system", "content": block}] + msgs
 
     def best_available_effort(self) -> str:
         """Strongest effort tier advertised by the preferred/active/healthy model."""
@@ -1288,8 +1341,9 @@ class ModelRouter:
                 continue
             try:
                 pkw = self._call_kw(req, kw, p)
-                pmsgs = (messages if no_compact else
-                         self._fit_context(messages, p, tools=pkw.get("tools"), purpose=req.purpose))
+                base = messages if no_compact else self._with_handoff(messages)
+                pmsgs = (base if no_compact else
+                         self._fit_context(base, p, tools=pkw.get("tools"), purpose=req.purpose))
                 r = await p.chat(pmsgs, **pkw)
                 self.breakers.record_success(p.name)
                 caps = self._health.get(p.name)
@@ -1320,8 +1374,9 @@ class ModelRouter:
             got = False
             try:
                 pkw = self._call_kw(req, kw, p)
-                pmsgs = (messages if no_compact else
-                         self._fit_context(messages, p, tools=pkw.get("tools"), purpose=req.purpose))
+                base = messages if no_compact else self._with_handoff(messages)
+                pmsgs = (base if no_compact else
+                         self._fit_context(base, p, tools=pkw.get("tools"), purpose=req.purpose))
                 async for chunk in p.chat_stream(pmsgs, **pkw):
                     got = True
                     yield chunk

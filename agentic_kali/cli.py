@@ -53,6 +53,13 @@ def build_runtime(settings: Settings, scope: Scope | None = None):
         router.on_usage = store.add_usage  # durable token/latency metrics for `stats`
     except Exception:
         pass
+    try:
+        from .model_handoff import apply_brief_to_router, load_global_brief
+        _brief, _bmeta = load_global_brief(store)
+        if _brief:
+            apply_brief_to_router(router, _brief, _bmeta)
+    except Exception:
+        pass
     research = ResearchManager(build_web_client(settings), TTLCache(settings.cache_max, settings.cache_ttl),
                                max_parallel=settings.max_parallel)
     info = envdetect.detect()
@@ -1267,6 +1274,10 @@ def cmd_connect(args) -> int:
     reg = ModelRegistry(ctx.settings.data_dir)
     url = _normalize_url(args.url)
     name = args.name or f"server-{len(reg.load())+1}"
+    try:
+        old_identity = ctx.router.model_identity()
+    except Exception:
+        old_identity = {}
     reg.add(ModelServer(name=name, base_url=url, api_key=args.api_key or ""))
     from .models_gateway import build_router
     ctx.router = build_router(ctx.settings)
@@ -1279,11 +1290,31 @@ def cmd_connect(args) -> int:
         if c.model or chosen_effort:
             reg.add(ModelServer(name=name, base_url=url, model=c.model or "",
                                 api_key=args.api_key or "", effort=chosen_effort))
+    handoff = {"applied": False}
+    try:
+        new_identity = ctx.router.model_identity()
+        if old_identity != new_identity:
+            import time as _time
+            from .model_handoff import (apply_brief_to_router, build_handoff_brief,
+                                        model_label, save_global_brief)
+            brief = build_handoff_brief(ctx.store, from_identity=old_identity,
+                                        to_identity=new_identity,
+                                        reason=f"CLI connected model server {name}")
+            meta = {"from": old_identity, "to": new_identity, "ts": _time.time(),
+                    "reason": f"CLI connected model server {name}",
+                    "from_label": model_label(old_identity), "to_label": model_label(new_identity)}
+            apply_brief_to_router(ctx.router, brief, meta)
+            save_global_brief(ctx.store, brief, meta)
+            handoff = {"applied": True, "from_label": meta["from_label"],
+                       "to_label": meta["to_label"], "brief_chars": len(brief)}
+    except Exception as e:
+        handoff = {"applied": False, "error": f"{type(e).__name__}: {e}"[:120]}
     _print({"server": name, "url": url, "reachable": bool(c and c.reachable),
             "model": c.model if c else "", "context": c.context_window if c else 0,
             "vision": c.vision if c else False, "efforts": c.efforts if c else [],
             "effort": chosen_effort or (c.efforts[-1] if c and c.efforts else ""),
-            "latency_ms": c.latency_ms if c else 0, "error": c.error if c else ""})
+            "latency_ms": c.latency_ms if c else 0, "error": c.error if c else "",
+            "handoff": handoff})
     return 0
 
 

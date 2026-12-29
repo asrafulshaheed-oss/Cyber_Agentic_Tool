@@ -349,6 +349,10 @@ class TUI:
         srv = ModelServer(name=name, base_url=url, api_key=opts.get("api_key", ""))
         self.registry.add(srv)
         from .models_gateway import build_router
+        try:
+            old_identity = self.ctx.router.model_identity()
+        except Exception:
+            old_identity = {}
         old_effort = getattr(self.ctx.router, "effort_override", "")
         self.ctx.router = build_router(self.ctx.settings)
         self.ctx.router.effort_override = old_effort
@@ -367,9 +371,13 @@ class TUI:
                 srv.model = c.model or srv.model
                 srv.effort = best
                 self.registry.add(srv)
+            h = self.session.apply_model_handoff(old_identity, reason=f"connected model server {name}")
+            note = (f"\ncontext compacted for the new model ({h.get('messages_before', 0)} -> "
+                    f"{h.get('messages_after', 0)} messages)" if h.get("applied") else "")
             return (f"Connected {name} → {url}\nmodel={c.model or '-'} context={c.context_window} "
                     f"vision={'yes' if c.vision else 'no'} effort={','.join(c.efforts) or '-'} "
-                    f"default_effort={best or 'provider default'} latency={c.latency_ms}ms")
+                    f"default_effort={best or 'provider default'} latency={c.latency_ms}ms" + note)
+        self.session.apply_model_handoff(old_identity, reason=f"connected model server {name}")
         return (f"Saved {name} → {url}, probe failed: {(c.error if c else 'no result')[:200]}\n"
                 f"(Colab tunnels expire when the runtime stops — paste the fresh URL and /connect again.)")
 
@@ -499,6 +507,10 @@ class TUI:
             return await self.cmd_connect(args, opts)
         if cmd == "/disconnect":
             if args:
+                try:
+                    old_identity = self.ctx.router.model_identity()
+                except Exception:
+                    old_identity = {}
                 self.registry.remove(args[0])
                 from .models_gateway import build_router
                 old_effort = getattr(self.ctx.router, "effort_override", "")
@@ -508,6 +520,7 @@ class TUI:
                     self.ctx.router.on_usage = self.ctx.store.add_usage
                 except Exception:
                     pass
+                self.session.apply_model_handoff(old_identity, reason=f"model server removed: {args[0]}")
                 return f"Removed {args[0]}"
             return "Usage: /disconnect <name>"
         if cmd == "/servers":
@@ -520,11 +533,23 @@ class TUI:
         if cmd == "/models":
             names = [p.name for p in self.ctx.router.providers]
             if args and args[0] in names:
+                try:
+                    old_identity = self.ctx.router.model_identity()
+                except Exception:
+                    old_identity = {}
                 self.ctx.router.preferred = args[0]
-                return f"Pinned preferred server: {args[0]} (failover still applies)"
+                h = self.session.apply_model_handoff(old_identity, reason=f"preferred model pinned to {args[0]}")
+                note = (f" — context compacted for the new model ({h.get('messages_before', 0)} -> "
+                        f"{h.get('messages_after', 0)} messages)" if h.get("applied") else "")
+                return f"Pinned preferred server: {args[0]} (failover still applies){note}"
             if args:
                 return f"Unknown server '{args[0]}'. Known: {', '.join(names)}"
+            try:
+                old_identity = self.ctx.router.model_identity()
+            except Exception:
+                old_identity = {}
             self.ctx.router.preferred = ""
+            self.session.apply_model_handoff(old_identity, reason="preferred model cleared")
             return f"Servers: {', '.join(names)}. Pin one with /models <name>."
         if cmd == "/websearch":
             return await self._web("websearch", rest)
@@ -998,7 +1023,14 @@ class TUI:
             names = [p.name for p in self.ctx.router.providers]
             cur = getattr(self.ctx.router, "preferred", "")
             nxt = names[(names.index(cur) + 1) % len(names)] if cur in names and names else (names[0] if names else "")
+            try:
+                old_identity = self.ctx.router.model_identity()
+            except Exception:
+                old_identity = {}
             self.ctx.router.preferred = nxt
+            h = self.session.apply_model_handoff(old_identity, reason=f"preferred model pinned to {nxt}")
+            if h.get("applied"):
+                self._append(f"● model → {nxt} · context compacted for the new model")
             invalidate()
 
         @kb.add("c-l")

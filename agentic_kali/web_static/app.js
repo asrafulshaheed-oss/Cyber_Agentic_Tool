@@ -94,6 +94,11 @@ const S = {
   socIncident: null,
 };
 
+function handoffSuffix(res) {
+  return (res && res.handoff && res.handoff.applied)
+    ? ' · context auto-compacted/summarized for the new model (all agents)' : '';
+}
+
 function toast(msg, isError = false) {
   const el = $('#toast');
   el.textContent = msg;
@@ -1826,7 +1831,7 @@ async function saveProfileForm(activate) {
   try {
     const res = await api('/api/llm/profiles', {method: 'POST', body: payload});
     closeProfileModal();
-    toast((activate ? 'Saved & activated ' : 'Saved profile ') + res.profile.name);
+    toast((activate ? 'Saved & activated ' : 'Saved profile ') + res.profile.name + handoffSuffix(res));
     applyProfilesResponse(res);
     loadModels(false);
   } catch (e) {
@@ -1914,7 +1919,7 @@ async function activateProfile(id) {
   try {
     const res = await api('/api/llm/profiles/active', {method: 'POST', body: {id}});
     applyProfilesResponse(res);
-    toast('Using model: ' + ((res.profile && res.profile.name) || id));
+    toast('Using model: ' + ((res.profile && res.profile.name) || id) + handoffSuffix(res));
     loadModels(false);
   } catch (e) { toast(e.message, true); }
 }
@@ -1926,7 +1931,7 @@ async function deleteProfile(id) {
     const res = await api('/api/llm/profiles/' + encodeURIComponent(id), {method: 'DELETE'});
     delete S.profileResults[id];
     applyProfilesResponse(res);
-    toast('Deleted profile ' + (p ? p.name : id));
+    toast('Deleted profile ' + (p ? p.name : id) + handoffSuffix(res));
     loadModels(false);
   } catch (e) { toast(e.message, true); }
 }
@@ -2845,11 +2850,11 @@ function bindGlobalUI() {
   const selModel = $('#sel-model');
   if (selModel) selModel.addEventListener('change', async () => {
     try {
-      await api('/api/models/prefer', {method: 'POST', body: {name: selModel.value}});
+      const res = await api('/api/models/prefer', {method: 'POST', body: {name: selModel.value}});
       S.models.preferred = selModel.value;
       (S.models.providers || []).forEach((p) => { p.preferred = p.name === selModel.value; });
       if (S.state) S.state.models.preferred = selModel.value;
-      toast('Pinned preferred model: ' + selModel.value + ' (failover still applies)');
+      toast('Pinned preferred model: ' + selModel.value + ' (failover still applies)' + handoffSuffix(res));
       renderSidebar();
       if (S.route === 'models') renderModelsPage();
     } catch (e) { toast(e.message, true); }
@@ -2982,8 +2987,8 @@ function bindGlobalUI() {
     const pref = ev.target.closest('[data-model-prefer]');
     if (pref) {
       try {
-        await api('/api/models/prefer', {method: 'POST', body: {name: pref.dataset.modelPrefer}});
-        toast('Pinned preferred model: ' + pref.dataset.modelPrefer);
+        const res = await api('/api/models/prefer', {method: 'POST', body: {name: pref.dataset.modelPrefer}});
+        toast('Pinned preferred model: ' + pref.dataset.modelPrefer + handoffSuffix(res));
         await loadModels(false);
       } catch (e) { toast(e.message, true); }
       return;
@@ -3010,7 +3015,7 @@ function bindGlobalUI() {
     btn.disabled = true; btn.textContent = 'Probing…';
     try {
       const res = await api('/api/models/connect', {method: 'POST', body: {url, name, api_key: key}});
-      if (res.ok) toast('Connected ' + (res.provider.name || name) + ' — ' + (res.provider.model || 'model detected'));
+      if (res.ok) toast('Connected ' + (res.provider.name || name) + ' — ' + (res.provider.model || 'model detected') + handoffSuffix(res));
       else toast('Saved, but probe failed: ' + ((res.provider && res.provider.error) || 'no response'), true);
       connectForm.reset();
       S.models = res.models || S.models;

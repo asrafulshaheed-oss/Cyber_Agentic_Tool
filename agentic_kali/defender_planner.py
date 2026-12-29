@@ -87,9 +87,10 @@ class DefenderPlanner:
 
     def __init__(self, store, router=None, *, scope: ScopeResolver | None = None,
                  mode: str = "auto", timeout: float = 20.0, max_intents: int = 6,
-                 max_tokens: int = 3000):
+                 max_tokens: int = 3000, ctx=None):
         self.store = store
         self.router = router
+        self.ctx = ctx
         self.scope = scope or ScopeResolver(ctx=None, store=store)
         self.mode = (mode or "auto").strip().lower()
         self.timeout = max(1.0, float(timeout or 20.0))
@@ -106,10 +107,18 @@ class DefenderPlanner:
                    mode=str(getattr(s, "llm_planner", "auto") or "auto"),
                    timeout=float(getattr(s, "llm_planner_timeout", 20.0) or 20.0),
                    max_intents=int(getattr(s, "llm_planner_max_intents", 6) or 6),
-                   max_tokens=int(getattr(s, "llm_planner_max_tokens", 3000) or 3000))
+                   max_tokens=int(getattr(s, "llm_planner_max_tokens", 3000) or 3000),
+                   ctx=ctx)
+
+    def _active_router(self):
+        if self.ctx is not None:
+            current = getattr(self.ctx, "router", None)
+            if current is not None:
+                return current
+        return self.router
 
     async def _provider_ready(self) -> tuple[bool, str]:
-        r = self.router
+        r = self._active_router()
         if r is None:
             return False, "no model router"
         providers = list(getattr(r, "providers", []) or [])
@@ -233,9 +242,10 @@ class DefenderPlanner:
         self.calls += 1
         try:
             from .models_gateway import RouteRequest
+            router = self._active_router()
             res = await asyncio.wait_for(
-                self.router.chat([{"role": "system", "content": sys_msg},
-                                  {"role": "user", "content": user_msg}],
+                router.chat([{"role": "system", "content": sys_msg},
+                             {"role": "user", "content": user_msg}],
                                  req=RouteRequest(complexity="complex", purpose="defend_plan"),
                                  temperature=0.1, max_tokens=self.max_tokens),
                 timeout=self.timeout)

@@ -377,6 +377,13 @@ class UnifiedPlanner:
         self.fallbacks = 0
         self.last_error = ""
 
+    def _active_router(self):
+        if self.ctx is not None:
+            current = getattr(self.ctx, "router", None)
+            if current is not None:
+                return current
+        return self.router
+
     @classmethod
     def from_context(cls, store, ctx) -> "UnifiedPlanner":
         s = getattr(ctx, "settings", None)
@@ -422,7 +429,8 @@ class UnifiedPlanner:
         if self.mode == "off":
             return {"source": "deterministic", "reason": "llm planner disabled",
                     "subplans": det["subplans"], "dropped": []}
-        ready, why = await provider_ready(self.router, self.timeout)
+        router = self._active_router()
+        ready, why = await provider_ready(router, self.timeout)
         if not ready:
             self.fallbacks += 1
             return {"source": "deterministic", "reason": f"llm unavailable: {why}",
@@ -440,8 +448,8 @@ class UnifiedPlanner:
         try:
             from .models_gateway import RouteRequest
             res = await asyncio.wait_for(
-                self.router.chat([{"role": "system", "content": _SYSTEM_PROMPT},
-                                  {"role": "user", "content": user_msg}],
+                router.chat([{"role": "system", "content": _SYSTEM_PROMPT},
+                             {"role": "user", "content": user_msg}],
                                  req=RouteRequest(complexity="complex", purpose="plan"),
                                  temperature=0.1, max_tokens=self.max_tokens),
                 timeout=self.timeout)

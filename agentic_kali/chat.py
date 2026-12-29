@@ -229,6 +229,9 @@ class ChatSession:
         self.session_id: str = ""
         self.permission: str = "auto"
         self.confirmed_targets: list[str] = []
+        self._in_handle: bool = False
+        self._history_compacted_this_turn: bool = False
+        self._pending_handoff: dict | None = None
         if session_id:
             self.load_session(session_id)
 
@@ -281,6 +284,22 @@ class ChatSession:
                 pass
             if str(t) not in self.confirmed_targets:
                 self.confirmed_targets.append(str(t))
+        # A model switch may have happened while this session was closed: apply
+        # the persisted handoff compaction once on load.
+        try:
+            from .model_handoff import load_global_brief
+            gtext, gmeta = load_global_brief(self.store)
+            applied_ts = float(meta.get("model_handoff_ts") or 0)
+            gts = float(gmeta.get("ts") or 0)
+            created = float(sess.get("created") or 0)
+            if gtext and gts > applied_ts and (not created or gts >= created):
+                self.compact_for_handoff(
+                    gmeta.get("from") or "previous model",
+                    gmeta.get("to") or "current model",
+                    reason=str(gmeta.get("reason") or "model changed while session was closed"),
+                    save_global=False)
+        except Exception:
+            pass
         return True
 
     def _persist_meta(self) -> None:
@@ -410,6 +429,135 @@ class ChatSession:
         out.extend(hist)
         return out
 
+    def _session_handoff_meta(self) -> dict:
+        todos: list = []
+        if self.store and self.session_id:
+            try:
+                todos = self.store.get_session_meta(self.session_id, "todos", []) or []
+            except Exception:
+                todos = []
+        return {"targets": list(self.confirmed_targets),
+                "last_assessment_id": self.last_assessment_id,
+                "last_objective": self.last_objective,
+                "assessment_ids": list(self.assessment_ids),
+                "permission": self.permission, "todos": todos}
+
+    def _persist_compacted_history(self) -> None:
+        """Persist the compacted in-memory history to SQLite when safe."""
+        if self._in_handle:
+            self._history_compacted_this_turn = True
+            return
+        if self.store and self.session_id:
+            try:
+                self.store.replace_messages(self.session_id, self.history)
+            except Exception:
+                pass
+
+    def compact_for_handoff(self, old_identity, new_identity, *, reason: str = "model change",
+                            keep_recent: int | None = None, save_global: bool = False) -> dict:
+        """Deterministically compact everything for a model switch (sync, no network).
+
+        Replaces conversation history with a handoff summary + recent turns,
+        saves a checkpoint, stores session meta and attaches a handoff brief to
+        the session router so the new model (and every planner/sub-agent call)
+        receives the context.
+        """
+        from .model_handoff import (apply_brief_to_router, build_handoff_brief,
+                                    model_label, save_global_brief, summarize_history)
+        history = [dict(m) for m in (self.history or []) if isinstance(m, dict)]
+        meta = self._session_handoff_meta()
+        summary = summarize_history(history) if history else ""
+        before_chars = sum(len(str(m.get("content") or "")) for m in history)
+        before_msgs = len(history)
+        # Summarize the older turns; keep only the newest turns verbatim so the
+        # compacted transcript is genuinely smaller (and still covers everything
+        # in the handoff brief).
+        keep_n = (4 if len(history) >= 10 else 2) if keep_recent is None else max(0, int(keep_recent))
+        checkpoint = ""
+        if history:
+            window = self.context_window()
+            if keep_recent is None and window > 0:
+                from .context_budget import estimate_messages_tokens
+                if estimate_messages_tokens(history[-4:]) > int(window * 0.30):
+                    keep_n = 2
+            if len(history) <= 1:
+                keep_n = 0
+            else:
+                keep_n = min(keep_n, len(history) - 1)
+            recent = history[-keep_n:] if keep_n else []
+            older = history[:-keep_n] if keep_n else history
+            older_summary = summarize_history(older) if older else ""
+            summary_body = older_summary or "No earlier turns (recent messages kept verbatim below)."
+            self.history = [{
+                "role": "assistant",
+                "content": ("[Model handoff summary — conversation compacted automatically because "
+                            "the active model changed]\n" + summary_body),
+            }] + recent
+            try:
+                cdir = self.ctx.settings.data_dir / "compactions"
+                cdir.mkdir(parents=True, exist_ok=True)
+                prefix = (self.session_id or "session") + "-handoff-"
+                checkpoint = str(cdir / f"{prefix}{int(time.time())}.json")
+                with open(checkpoint, "w") as fh:
+                    json.dump({"session_id": self.session_id, "created": time.time(),
+                               "reason": reason, "from": old_identity, "to": new_identity,
+                               "compacted_messages": history}, fh, indent=1, default=str)
+                old_files = sorted(cdir.glob(prefix + "*.json"))
+                for old_file in old_files[:-5]:
+                    try:
+                        old_file.unlink()
+                    except OSError:
+                        pass
+            except Exception:
+                checkpoint = ""
+            self._persist_compacted_history()
+        brief = build_handoff_brief(self.store, from_identity=old_identity,
+                                    to_identity=new_identity, session_summary=summary,
+                                    session_meta=meta, reason=reason)
+        info = {"ts": time.time(), "from": old_identity, "to": new_identity, "reason": reason,
+                "from_label": model_label(old_identity), "to_label": model_label(new_identity),
+                "messages_before": before_msgs, "messages_after": len(self.history),
+                "chars_before": before_chars,
+                "chars_after": sum(len(str(m.get("content") or "")) for m in self.history),
+                "summary": summary[:4000], "checkpoint": checkpoint, "brief_chars": len(brief)}
+        brief_meta = {"from": old_identity, "to": new_identity,
+                      "from_label": info["from_label"], "to_label": info["to_label"],
+                      "ts": info["ts"], "reason": reason}
+        apply_brief_to_router(getattr(self.ctx, "router", None), brief, brief_meta)
+        if save_global:
+            save_global_brief(self.store, brief, brief_meta)
+        if self.store and self.session_id:
+            try:
+                self.store.set_session_meta(self.session_id, "model_handoff", info)
+                self.store.set_session_meta(self.session_id, "model_handoff_ts", info["ts"])
+            except Exception:
+                pass
+        if history:
+            self.activity("action", "Model handoff compaction",
+                          f"Model changed ({reason}); compacted {before_msgs} message(s) into a "
+                          f"handoff summary + {max(0, len(self.history) - 1)} recent message(s) "
+                          f"for the new model.")
+        return info
+
+    def apply_model_handoff(self, old_identity, new_identity=None, *, reason: str = "model change",
+                            save_global: bool = True) -> dict:
+        """Compact context + attach a handoff brief after the active model changes."""
+        if new_identity is None:
+            try:
+                new_identity = self.ctx.router.model_identity()
+            except Exception:
+                new_identity = {}
+        if old_identity == new_identity:
+            return {"applied": False, "reason": "model unchanged"}
+        try:
+            info = self.compact_for_handoff(old_identity, new_identity, reason=reason,
+                                            save_global=save_global)
+            return {"applied": True, **{k: info.get(k) for k in (
+                "messages_before", "messages_after", "chars_before", "chars_after",
+                "brief_chars", "from_label", "to_label")}}
+        except Exception as e:
+            return {"applied": False, "error": f"{type(e).__name__}: {e}"[:160]}
+
     async def compact(self, force: bool = False) -> str:
         """Summarize older turns, retain recent turns, keep a checkpoint on disk."""
         if not force and not self.should_compact():
@@ -474,6 +622,7 @@ class ChatSession:
         self.history = [{"role": "assistant",
                          "content": "[Conversation summary — earlier turns were compacted]\n" + summary}
                         ] + recent
+        self._persist_compacted_history()
         self.activity("action", "Compacting conversation",
                       f"{'Manual' if force else 'Automatic (85% context threshold)'} compaction: "
                       f"{len(old)} earlier message(s) ({kept_chars} chars) summarized; "
@@ -548,6 +697,10 @@ class ChatSession:
             pass
         reg.add(ModelServer(name=name, base_url=url, api_key=key or ""))
         old = self.ctx.router
+        try:
+            old_identity = old.model_identity()
+        except Exception:
+            old_identity = {}
         new = build_router(self.ctx.settings)
         new.effort_override = getattr(old, "effort_override", "")
         new.preferred = name
@@ -568,22 +721,31 @@ class ChatSession:
             if c.model or best:
                 reg.add(ModelServer(name=name, base_url=url, model=c.model or "",
                                     api_key=key or "", effort=best))
+            handoff_note = ""
             if hook:
                 try:
                     hook(name)
                 except Exception:
                     pass
+            else:
+                h = self.apply_model_handoff(old_identity, reason=f"connected model server {name}")
+                if h.get("applied"):
+                    handoff_note = ("\nContext compacted/summarized for the new model "
+                                    f"({h.get('messages_before', 0)} -> {h.get('messages_after', 0)} messages).")
             return (f"Connected {name} → {url}\n"
                     f"model={c.model or '-'} · context={c.context_window} · vision={'yes' if c.vision else 'no'} · "
                     f"effort={','.join(c.efforts) or '-'} · default_effort={best or 'provider default'} · "
                     f"latency={c.latency_ms}ms\n"
-                    f"Pinned preferred model: {name} (saved in data/model_servers.json; api_key hidden).")
+                    f"Pinned preferred model: {name} (saved in data/model_servers.json; api_key hidden)."
+                    + handoff_note)
         err = (c.error if c else "no probe result")
         if hook:
             try:
                 hook(name)
             except Exception:
                 pass
+        else:
+            self.apply_model_handoff(old_identity, reason=f"connected model server {name}")
         return (f"Saved {name} → {url}, but probe failed: {str(err)[:200]}\n"
                 "Colab tunnels expire when the runtime stops — paste the fresh URL and /connect again.")
 
@@ -600,6 +762,10 @@ class ChatSession:
             return f"'{name}' is not a manually connected server. Connected: {', '.join(sorted(existing)) or 'none'}"
         reg.remove(name)
         old = self.ctx.router
+        try:
+            old_identity = old.model_identity()
+        except Exception:
+            old_identity = {}
         new = build_router(self.ctx.settings)
         new.effort_override = getattr(old, "effort_override", "")
         names = {p.name for p in new.providers}
@@ -616,6 +782,8 @@ class ChatSession:
                 hook(new.preferred or None)
             except Exception:
                 pass
+        else:
+            self.apply_model_handoff(old_identity, reason=f"model server removed: {name}")
         return f"Removed model server: {name}"
 
     async def _cmd_models(self, text: str) -> str:
@@ -628,14 +796,24 @@ class ChatSession:
             names = [p.name for p in router.providers]
             if name not in names:
                 return f"Unknown model server '{name}'. Known: {', '.join(names)}"
+            try:
+                old_identity = router.model_identity()
+            except Exception:
+                old_identity = {}
             router.preferred = name
             hook = getattr(self.ctx, "on_preferred_model_changed", None)
+            handoff_note = ""
             if hook:
                 try:
                     hook(name)
                 except Exception:
                     pass
-            return f"Pinned preferred model: {name} (failover still applies)"
+            else:
+                h = self.apply_model_handoff(old_identity, reason=f"preferred model pinned to {name}")
+                if h.get("applied"):
+                    handoff_note = (f" — context compacted for the new model "
+                                    f"({h.get('messages_before', 0)} -> {h.get('messages_after', 0)} messages)")
+            return f"Pinned preferred model: {name} (failover still applies){handoff_note}"
         try:
             health = await asyncio.wait_for(router.refresh_health(), timeout=25)
         except Exception:
@@ -1277,19 +1455,37 @@ class ChatSession:
     async def handle(self, user_text: str) -> str:
         raw = (user_text or "").strip()
         text = _redact_command_secrets(raw)
-        self.history.append({"role": "user", "content": text})
-        reply = await self._handle(raw)
-        self.history.append({"role": "assistant", "content": reply})
-        if self.store and text:
-            try:
-                self._ensure_session(text)
-                if self.session_id:
-                    self.store.add_message(self.session_id, "user", text)
-                    self.store.add_message(self.session_id, "assistant", reply)
-                    self._persist_meta()
-            except Exception:
-                pass
-        return reply
+        self._in_handle = True
+        self._history_compacted_this_turn = False
+        try:
+            self.history.append({"role": "user", "content": text})
+            reply = await self._handle(raw)
+            self.history.append({"role": "assistant", "content": reply})
+            if self.store and text:
+                try:
+                    self._ensure_session(text)
+                    if self.session_id:
+                        if self._history_compacted_this_turn:
+                            self.store.replace_messages(self.session_id, self.history)
+                        else:
+                            self.store.add_message(self.session_id, "user", text)
+                            self.store.add_message(self.session_id, "assistant", reply)
+                        self._persist_meta()
+                except Exception:
+                    pass
+            return reply
+        finally:
+            self._in_handle = False
+            pending = self._pending_handoff
+            self._pending_handoff = None
+            if pending:
+                try:
+                    self.compact_for_handoff(
+                        pending.get("from"), pending.get("to"),
+                        reason=str(pending.get("reason") or "model change"),
+                        save_global=False)
+                except Exception:
+                    pass
 
     async def _handle(self, text: str) -> str:
         low = text.lower()

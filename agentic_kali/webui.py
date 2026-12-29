@@ -124,12 +124,14 @@ class WebUIService:
             self.root_ctx.router.effort_override = self.effort
         self.store = self.root_ctx.store
         self.sessions: dict[str, dict] = {}
+        self._ephemeral: dict[int, dict] = {}  # in-flight new sessions (no sid yet)
         self.jobs: dict[str, dict] = {}
         self.preferred = getattr(self.root_ctx.router, "preferred", "") or ""
         self._models_cache = {"ts": 0.0, "data": None}
         self._models_lock = asyncio.Lock()
         self._tools_cache = {"ts": 0.0, "data": None}
         self._job_tasks: dict[str, asyncio.Task] = {}
+        self._last_handoff: dict | None = None
 
     # -- helpers -----------------------------------------------------------
     def run_async(self, coro, timeout: float = 60.0):
@@ -155,11 +157,93 @@ class WebUIService:
             except Exception:
                 pass
 
+    def _model_identity(self) -> dict:
+        try:
+            return self.root_ctx.router.model_identity()
+        except Exception:
+            return {"provider": "", "model": "", "base_url": ""}
+
+    def _session_brief_for_locked(self, chat, old_identity, new_identity, reason: str) -> str:
+        from .model_handoff import build_handoff_brief, summarize_history
+        try:
+            history = [dict(m) for m in (getattr(chat, "history", None) or [])
+                       if isinstance(m, dict)]
+            meta = (chat._session_handoff_meta()
+                    if hasattr(chat, "_session_handoff_meta") else {})
+            summary = summarize_history(history) if history else ""
+            store = getattr(self.root_ctx, "store", None) or getattr(self, "store", None)
+            return build_handoff_brief(store, from_identity=old_identity,
+                                       to_identity=new_identity, session_summary=summary,
+                                       session_meta=meta, reason=reason)
+        except Exception:
+            return ""
+
+    def _run_model_handoff(self, old_identity, new_identity, reason: str = "model change") -> dict:
+        """Compact every session + publish a handoff brief on every router."""
+        from .model_handoff import (apply_brief_to_router, build_handoff_brief,
+                                    model_label, save_global_brief)
+        if old_identity == new_identity:
+            return {"applied": False, "reason": "model unchanged"}
+        store = getattr(self.root_ctx, "store", None) or getattr(self, "store", None)
+        ts = time.time()
+        meta = {"from": old_identity, "to": new_identity, "ts": ts, "reason": reason,
+                "from_label": model_label(old_identity), "to_label": model_label(new_identity)}
+        global_brief = build_handoff_brief(store, from_identity=old_identity,
+                                           to_identity=new_identity, reason=reason)
+        apply_brief_to_router(self.root_ctx.router, global_brief, meta)
+        save_global_brief(store, global_brief, meta)
+        sessions_done = []
+        entries = []
+        try:
+            for sid, entry in list(getattr(self, "sessions", {}).items()):
+                entries.append((sid, entry))
+            for entry in list(getattr(self, "_ephemeral", {}).values()):
+                if all(entry is not e for _, e in entries):
+                    entries.append((str(getattr(entry["session"], "session_id", "") or ""), entry))
+        except Exception:
+            entries = []
+        for sid, entry in entries:
+            try:
+                chat = entry["session"]
+                lock = entry.get("lock")
+                if lock is not None and lock.locked():
+                    # Mid-turn: defer history compaction until ChatSession.handle's
+                    # finally block; still give this session's router a brief now.
+                    chat._pending_handoff = {"from": old_identity, "to": new_identity,
+                                             "reason": reason}
+                    brief = self._session_brief_for_locked(chat, old_identity, new_identity, reason)
+                    if brief:
+                        apply_brief_to_router(entry["ctx"].router, brief, meta)
+                    sessions_done.append({"session_id": sid, "deferred": True})
+                else:
+                    info = chat.compact_for_handoff(old_identity, new_identity,
+                                                    reason=reason, save_global=False)
+                    sessions_done.append({"session_id": sid, **{
+                        k: info.get(k) for k in ("messages_before", "messages_after",
+                                                 "chars_before", "chars_after", "brief_chars")}})
+            except Exception as e:
+                sessions_done.append({"session_id": sid,
+                                      "error": f"{type(e).__name__}: {e}"[:140]})
+        result = {"applied": True, "from": old_identity, "to": new_identity, "reason": reason,
+                  "from_label": meta["from_label"], "to_label": meta["to_label"], "ts": ts,
+                  "sessions": sessions_done, "brief_chars": len(global_brief)}
+        self._last_handoff = result
+        self._models_cache["ts"] = 0.0
+        return result
+
+    def _maybe_model_handoff(self, old_identity, reason: str = "model change") -> dict:
+        try:
+            return self._run_model_handoff(old_identity, self._model_identity(), reason=reason)
+        except Exception as e:
+            return {"applied": False, "error": f"{type(e).__name__}: {e}"[:160]}
+
     def _chat_model_changed(self, prefer: str | None = None) -> None:
         """Called by ChatSession after /connect or /disconnect (keeps GUI + all sessions in sync)."""
+        old_identity = self._model_identity()
         if prefer:
             self.preferred = prefer
         self._rebuild_routers(prefer=self.preferred or None)
+        self._maybe_model_handoff(old_identity, reason="chat model configuration changed")
 
     def _fresh_scope(self) -> Scope:
         t = self._scope_template
@@ -167,6 +251,16 @@ class WebUIService:
                      allowed_urls=list(t.allowed_urls), allow_localhost=t.allow_localhost,
                      rate_limit_per_sec=t.rate_limit_per_sec, exclusions=list(t.exclusions),
                      window_start=t.window_start, window_end=t.window_end)
+
+    def _all_entries(self) -> list[dict]:
+        """Every live chat entry (saved sessions + in-flight new sessions)."""
+        entries = list(self.sessions.values())
+        seen = {id(e) for e in entries}
+        for entry in list(getattr(self, "_ephemeral", {}).values()):
+            if id(entry) not in seen:
+                entries.append(entry)
+                seen.add(id(entry))
+        return entries
 
     def _new_ctx(self):
         ctx = self._build_runtime(self.settings, self._fresh_scope())
@@ -200,6 +294,8 @@ class WebUIService:
         entry = {"ctx": ctx, "session": chat, "lock": asyncio.Lock()}
         if session_id:
             self.sessions[session_id] = entry
+        else:
+            self._ephemeral[id(entry)] = entry
         return entry
 
     def _rebuild_routers(self, prefer: str | None = None) -> None:
@@ -207,6 +303,17 @@ class WebUIService:
             old = ctx.router
             new = build_router(self.settings, breakers=self.breakers)
             new.effort_override = self.effort or getattr(old, "effort_override", "")
+            new.handoff_brief = getattr(old, "handoff_brief", "") or ""
+            new.handoff_meta = dict(getattr(old, "handoff_meta", {}) or {})
+            if not new.handoff_brief:
+                try:
+                    from .model_handoff import load_global_brief
+                    _gb, _gm = load_global_brief(
+                        getattr(ctx, "store", None) or getattr(self, "store", None))
+                    if _gb:
+                        new.handoff_brief, new.handoff_meta = _gb, _gm
+                except Exception:
+                    pass
             # Never keep a stale pin to a server that no longer exists (bug fix:
             # removing the preferred server used to re-pin the removed name).
             names = {p.name for p in new.providers}
@@ -218,7 +325,7 @@ class WebUIService:
                 pass
             ctx.router = new
         rebuild(self.root_ctx)
-        for entry in list(self.sessions.values()):
+        for entry in self._all_entries():
             try:
                 rebuild(entry["ctx"])
             except Exception:
@@ -331,6 +438,7 @@ class WebUIService:
                 "effort_options": list(EFFORT_LEVELS),
                 "compact_threshold": float(getattr(router, "compact_threshold", 0.85) or 0.85),
                 "compactions": int(getattr(router, "compactions", 0) or 0),
+                "last_handoff": getattr(self, "_last_handoff", None),
                 "permission": self.permission,
                 "search": sprov,
                 "profiles": self._public_profiles(),
@@ -373,6 +481,7 @@ class WebUIService:
         url = _normalize_url(url)
         if not url.startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
+        old_identity = self._model_identity()
         reg = ModelRegistry(self.settings.data_dir)
         name = (name or "").strip() or f"server-{len(reg.load()) + 1}"
         self._assert_name_free(name, kind="registry")
@@ -395,20 +504,27 @@ class WebUIService:
                 prov["resolved_effort"] = srv.effort
                 data["default_effort"] = self._provider_default_effort(data["providers"])
                 data["effort"] = self.effort or data["default_effort"]
-        return {"ok": bool(prov and prov["reachable"]), "provider": prov, "models": data}
+        handoff = self._maybe_model_handoff(old_identity,
+                                            reason=f"connected model server {name}")
+        return {"ok": bool(prov and prov["reachable"]), "provider": prov, "models": data,
+                "handoff": handoff}
 
     def prefer_model(self, name: str) -> dict:
         names = [p.name for p in self.root_ctx.router.providers]
         if name not in names:
             raise ValueError(f"unknown model server: {name}")
+        old_identity = self._model_identity()
         self.preferred = name
         self.root_ctx.router.preferred = name
-        for entry in self.sessions.values():
+        for entry in self._all_entries():
             entry["ctx"].router.preferred = name
         self._models_cache["ts"] = 0.0
-        return {"preferred": name}
+        handoff = self._maybe_model_handoff(old_identity,
+                                            reason=f"preferred model pinned to {name}")
+        return {"preferred": name, "handoff": handoff}
 
     def remove_model(self, name: str) -> dict:
+        old_identity = self._model_identity()
         reg = ModelRegistry(self.settings.data_dir)
         before = {s.name for s in reg.load()}
         if name not in before:
@@ -417,7 +533,9 @@ class WebUIService:
         if self.preferred == name:
             self.preferred = ""
         self._rebuild_routers(prefer=self.preferred or None)
-        return {"removed": name}
+        handoff = self._maybe_model_handoff(old_identity,
+                                            reason=f"model server removed: {name}")
+        return {"removed": name, "handoff": handoff}
 
     # -- Connected servers & environment providers: edit / delete / restore --
     async def update_provider(self, payload: dict) -> dict:
@@ -430,6 +548,7 @@ class WebUIService:
             raise ValueError("the offline mock provider cannot be edited")
         if kind == "profile":
             raise ValueError("edit LLM profiles with the profile editor")
+        old_identity = self._model_identity()
         if kind == "env":
             specs = self._env_specs()
             spec = next((s for s in specs if s.get("env_name") == pid), None)
@@ -473,7 +592,8 @@ class WebUIService:
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             prov = next((p for p in data["providers"] if p["name"] == new_name), None)
-            return {"ok": True, "provider": prov, "models": data}
+            handoff = self._maybe_model_handoff(old_identity, reason="provider updated")
+            return {"ok": True, "provider": prov, "models": data, "handoff": handoff}
         if kind == "registry":
             reg = ModelRegistry(self.settings.data_dir)
             servers = reg.load()
@@ -503,7 +623,8 @@ class WebUIService:
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
             prov = next((p for p in data["providers"] if p["name"] == updated.name), None)
-            return {"ok": True, "provider": prov, "models": data}
+            handoff = self._maybe_model_handoff(old_identity, reason="provider updated")
+            return {"ok": True, "provider": prov, "models": data, "handoff": handoff}
         raise ValueError("unknown provider kind")
 
     async def delete_provider(self, payload: dict) -> dict:
@@ -516,6 +637,7 @@ class WebUIService:
             raise ValueError("the offline mock provider cannot be removed — it is the offline fallback")
         if kind == "profile":
             raise ValueError("delete LLM profiles from their profile card")
+        old_identity = self._model_identity()
         if kind == "env":
             spec = next((s for s in self._env_specs()
                          if s.get("env_name") == pid or s["name"] == pid), None)
@@ -526,7 +648,8 @@ class WebUIService:
                 self.preferred = ""
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
-            return {"ok": True, "deleted": spec["name"], "models": data}
+            handoff = self._maybe_model_handoff(old_identity, reason="provider deleted")
+            return {"ok": True, "deleted": spec["name"], "models": data, "handoff": handoff}
         if kind == "registry":
             reg = ModelRegistry(self.settings.data_dir)
             if not any(s.name == pid for s in reg.load()):
@@ -536,15 +659,18 @@ class WebUIService:
                 self.preferred = ""
             self._rebuild_routers(prefer=self.preferred or None)
             data = await self.get_models(force=True)
-            return {"ok": True, "deleted": pid, "models": data}
+            handoff = self._maybe_model_handoff(old_identity, reason="provider deleted")
+            return {"ok": True, "deleted": pid, "models": data, "handoff": handoff}
         raise ValueError("unknown provider kind")
 
     async def restore_env_providers(self, payload: dict) -> dict:
+        old_identity = self._model_identity()
         name = str((payload or {}).get("provider_id") or (payload or {}).get("env_name") or "").strip()
         restored = self.env_provider_store.restore(name)
         self._rebuild_routers(prefer=self.preferred or None)
         data = await self.get_models(force=True)
-        return {"ok": True, "restored": restored, "models": data}
+        handoff = self._maybe_model_handoff(old_identity, reason="environment provider restored")
+        return {"ok": True, "restored": restored, "models": data, "handoff": handoff}
 
     def set_effort(self, effort: str) -> dict:
         e = normalize_effort(effort)
@@ -552,7 +678,7 @@ class WebUIService:
             raise ValueError("effort must be off|low|medium|high|xhigh|max")
         self.effort = e
         self.root_ctx.router.effort_override = e
-        for entry in self.sessions.values():
+        for entry in self._all_entries():
             entry["ctx"].router.effort_override = e
         self._models_cache["ts"] = 0.0
         return {"effort": e, "applies_to": "main agent + all sub-agents"}
@@ -561,7 +687,7 @@ class WebUIService:
         if mode not in ("ask", "auto", "full"):
             raise ValueError("permission must be ask|auto|full")
         self.permission = mode
-        for entry in self.sessions.values():
+        for entry in self._all_entries():
             chat = entry["session"]
             chat.permission = mode
             chat._persist_meta()
@@ -622,6 +748,7 @@ class WebUIService:
     def save_profile(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("profile payload must be an object")
+        old_identity = self._model_identity()
         pid = str(payload.get("id") or "").strip()
         existing = self.profile_store.get(pid) if pid else None
         cand_name = str(payload.get("name") or (existing.name if existing else "")).strip()
@@ -637,12 +764,14 @@ class WebUIService:
             # Auto-pin the newly activated profile so the GUI selector reflects it.
             self.preferred = profile.name
         self._rebuild_routers(prefer=self.preferred or None)
+        handoff = self._maybe_model_handoff(old_identity, reason="LLM profile saved")
         return {"ok": True, "profile": profile.public(),
                 "profiles": self._public_profiles(),
                 "active_profile": self.profile_store.active_id(),
-                "pool": self.pool_status()}
+                "pool": self.pool_status(), "handoff": handoff}
 
     def delete_profile(self, profile_id: str) -> dict:
+        old_identity = self._model_identity()
         pid = str(profile_id or "").strip()
         existing = self.profile_store.get(pid)
         if not self.profile_store.remove(pid):
@@ -650,16 +779,22 @@ class WebUIService:
         if existing and self.preferred == existing.name:
             self.preferred = ""
         self._rebuild_routers(prefer=self.preferred or None)
+        handoff = self._maybe_model_handoff(old_identity, reason="LLM profile deleted")
         return {"ok": True, "deleted": pid, "profiles": self._public_profiles(),
-                "active_profile": self.profile_store.active_id(), "pool": self.pool_status()}
+                "active_profile": self.profile_store.active_id(), "pool": self.pool_status(),
+                "handoff": handoff}
 
     def activate_profile(self, profile_id: str) -> dict:
+        old_identity = self._model_identity()
         profile = self.profile_store.activate(str(profile_id or "").strip())
         # Pin preferred to the activated profile so the GUI selector reflects it.
         self.preferred = profile.name
         self._rebuild_routers(prefer=self.preferred or None)
+        handoff = self._maybe_model_handoff(old_identity,
+                                            reason=f"LLM profile activated: {profile.name}")
         return {"ok": True, "active": profile.id, "profile": profile.public(),
-                "profiles": self._public_profiles(), "pool": self.pool_status()}
+                "profiles": self._public_profiles(), "pool": self.pool_status(),
+                "handoff": handoff}
 
     def _stored_for(self, payload: dict):
         pid = str((payload or {}).get("profile_id") or (payload or {}).get("id") or "").strip()
@@ -740,7 +875,7 @@ class WebUIService:
         value = False if sel in ("false", "off") else sel
         svc.set_selection(value)
         os.environ["SEARCH_PROVIDER"] = sel  # persist across new runtimes in this process
-        for entry in list(self.sessions.values()):
+        for entry in self._all_entries():
             try:
                 s2 = entry["ctx"].research.web.service
                 s2.set_selection(value)
@@ -903,6 +1038,7 @@ class WebUIService:
             job["assessment_id"] = chat.last_assessment_id
             if chat.session_id:
                 self.sessions.setdefault(chat.session_id, entry)
+                getattr(self, "_ephemeral", {}).pop(id(entry), None)
             job["status"] = "done"
         except asyncio.CancelledError:
             job["status"] = "cancelled"
@@ -913,6 +1049,10 @@ class WebUIService:
         finally:
             job["finished"] = time.time()
             getattr(self, "_job_tasks", {}).pop(job["id"], None)
+            _entry = locals().get("entry")
+            _chat = locals().get("chat")
+            if _entry is not None and not getattr(_chat, "session_id", ""):
+                getattr(self, "_ephemeral", {}).pop(id(_entry), None)
             if len(self.jobs) > 80:
                 old = sorted(self.jobs, key=lambda k: self.jobs[k]["created"])[:-60]
                 for k in old:
@@ -1014,6 +1154,7 @@ class WebUIService:
             except Exception:
                 pass
         self.sessions.clear()
+        self._ephemeral.clear()
         self.jobs.clear()
         counts = self.store.clear_history()
         self._models_cache["ts"] = 0.0

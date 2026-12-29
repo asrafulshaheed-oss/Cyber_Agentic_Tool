@@ -1568,6 +1568,29 @@ class Store(BlueStoreMixin, ThreatIntelStoreMixin, CmdbMixin):
             self.conn.execute("UPDATE sessions SET updated=? WHERE id=?", (now, sid))
             self.conn.commit()
 
+    def replace_messages(self, sid: str, messages: list[dict]) -> None:
+        """Replace a session transcript with compacted messages (atomic, preserves order)."""
+        now = _now()
+        with self._lock:
+            exists = self.conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+            if not exists:
+                first = next((str(m.get("content") or "") for m in (messages or [])
+                              if str(m.get("role") or "") == "user"), "New session")
+                self.conn.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                                  (sid, first[:60] or "New session", now, now))
+            self.conn.execute("DELETE FROM messages WHERE session_id=?", (sid,))
+            for m in messages or []:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "assistant")
+                if role not in ("user", "assistant"):
+                    role = "assistant"
+                self.conn.execute(
+                    "INSERT INTO messages(session_id, role, content, created) VALUES (?,?,?,?)",
+                    (sid, role, str(m.get("content") or ""), now))
+            self.conn.execute("UPDATE sessions SET updated=? WHERE id=?", (now, sid))
+            self.conn.commit()
+
     def rename_session(self, sid: str, title: str) -> bool:
         with self._lock:
             cur = self.conn.execute("UPDATE sessions SET title=? WHERE id=?", (title[:160], sid))
